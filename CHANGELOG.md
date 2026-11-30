@@ -17,6 +17,7 @@ Generated from the conventional-commit subjects merged since the last release ta
 - **install:** install v1.8.1 by default (#118)
 
 ### Documentation
+- **readme:** quickstart pins forge-ui v3.5.9 (#126)
 - **readme:** surface NXTG-Forge UI preview and pinned v3.5.8 quickstart (#120)
 <!-- changelog:end -->
 
