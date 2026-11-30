@@ -16,6 +16,7 @@ Generated from the conventional-commit subjects merged since the last release ta
 - **install:** install v1.8.2 by default (#128)
 
 ### Documentation
+- contributor readiness: DCO sign-off instead of the CLA, AI-assisted contributions, first-PR path (#131)
 - **readme:** quickstart pins forge-ui v3.5.10 (#130)
 <!-- changelog:end -->
 
