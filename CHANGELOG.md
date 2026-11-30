@@ -12,6 +12,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 Generated from the conventional-commit subjects merged since the last release tag (`.github/scripts/changelog.py`); CI fails if this block drifts from them.
 
 <!-- changelog:generated unreleased -->
+<!-- changelog:end -->
+
+## [1.8.2] - 2026-11-30
+
+**Licence:** forge-orchestrator 1.8.2 and later are released under the Apache License 2.0 (`LICENSE.md`, with `NOTICE`). 1.8.1 and earlier keep the licence they shipped with, FSL-1.1-ALv2.
+
+<!-- changelog:generated v1.8.2 -->
 ### Fixed
 - **deps:** bump url, anyhow, rustix, tokio (RUSTSEC-2026-0592) (#122)
 - **install:** install v1.8.1 by default (#118)
@@ -630,7 +637,8 @@ Forge 1.0 is the first release where you can type `forge init && forge plan --ge
 - Animated SVG banner for README
 - 51 tests (30 unit + 9 CLI + 12 MCP integration)
 
-[Unreleased]: https://github.com/nxtg-ai/forge-orchestrator/compare/v1.8.1...HEAD
+[Unreleased]: https://github.com/nxtg-ai/forge-orchestrator/compare/v1.8.2...HEAD
+[1.8.2]: https://github.com/nxtg-ai/forge-orchestrator/compare/v1.8.1...v1.8.2
 [1.8.1]: https://github.com/nxtg-ai/forge-orchestrator/compare/v1.8.0...v1.8.1
 [1.8.0]: https://github.com/nxtg-ai/forge-orchestrator/compare/v1.7.1...v1.8.0
 [1.7.1]: https://github.com/nxtg-ai/forge-orchestrator/compare/v1.7.0...v1.7.1
