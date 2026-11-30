@@ -14,6 +14,9 @@ Generated from the conventional-commit subjects merged since the last release ta
 <!-- changelog:generated unreleased -->
 ### Fixed
 - **install:** install v1.8.2 by default (#128)
+
+### Documentation
+- **readme:** quickstart pins forge-ui v3.5.10 (#130)
 <!-- changelog:end -->
 
 ## [1.8.2] - 2026-11-30
