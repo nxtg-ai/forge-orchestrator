@@ -28,3 +28,4 @@ case_ "non-JSON input is refused"           2 "not json"
 
 [ "$fail" = 0 ] && echo "dco red controls: all pass" || echo "dco red controls: FAILED"
 exit "$fail"
+
