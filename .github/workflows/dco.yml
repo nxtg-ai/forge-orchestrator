@@ -1,0 +1,29 @@
+name: DCO
+
+# Every commit in a pull request must carry a Developer Certificate of Origin sign-off
+# (`Signed-off-by:`, added by `git commit -s`). See CONTRIBUTING.md and https://developercertificate.org.
+# The check reads the PR's commits through the API, so it needs no write access and works for forks.
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+
+permissions:
+  contents: read
+  pull-requests: read
+
+jobs:
+  dco:
+    name: DCO sign-off
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          sparse-checkout: .github/scripts
+      - name: Every commit is signed off
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+        run: |
+          set -o pipefail
+          gh api --paginate "repos/$REPO/pulls/$PR/commits" --jq '.[] | @json' | python3 .github/scripts/dco-check.py
