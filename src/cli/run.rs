@@ -613,4 +613,69 @@ mod tests {
             completed_by_source: None,
         }
     }
+
+    /// `git` in a scratch repo for test setup and checks. The inherited git environment
+    /// (`GIT_DIR` from a hook, and the like) is cleared so it can never reach the caller's repo.
+    fn scratch_git(dir: &Path, args: &[&str]) -> std::process::Output {
+        std::process::Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_INDEX_FILE")
+            .output()
+            .expect("run git")
+    }
+
+    /// A fresh repo with a local identity and no signing or global hooks, so commits work on CI.
+    fn scratch_repo(tag: &str) -> std::path::PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("forge-auto-commit-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for args in [
+            vec!["init", "-q"],
+            vec!["config", "user.name", "Forge Test"],
+            vec!["config", "user.email", "forge-test@example.com"],
+            vec!["config", "commit.gpgsign", "false"],
+            vec!["config", "core.hooksPath", ".git/hooks"],
+        ] {
+            assert!(scratch_git(&dir, &args).status.success(), "git {args:?}");
+        }
+        dir
+    }
+
+    fn commit_count(dir: &Path) -> usize {
+        let out = scratch_git(dir, &["rev-list", "--count", "--all"]);
+        String::from_utf8_lossy(&out.stdout)
+            .trim()
+            .parse()
+            .unwrap_or(0)
+    }
+
+    /// Headless `forge run` announces a per-task commit; it must actually make it. Up to v1.8.2
+    /// the commit carried `--allow-empty=false`, which git rejects (exit 129), so nothing was
+    /// committed and the failure was swallowed.
+    #[test]
+    fn headless_auto_commit_commits_a_changed_file() {
+        let dir = scratch_repo("changed");
+        std::fs::write(dir.join("hello.txt"), "hello\n").unwrap();
+        let task = make_test_task("T-001");
+
+        git_auto_commit_headless(&dir.join(".forge"), &dir, &task, &AgentType::Claude);
+
+        assert_eq!(commit_count(&dir), 1, "the auto-commit made no commit");
+        let subject = scratch_git(&dir, &["log", "-1", "--format=%s"]);
+        assert_eq!(
+            String::from_utf8_lossy(&subject.stdout).trim(),
+            "feat(T-001): Test task T-001"
+        );
+        let status = scratch_git(&dir, &["status", "--porcelain"]);
+        assert!(
+            status.stdout.is_empty(),
+            "the tree should be clean after the commit: {}",
+            String::from_utf8_lossy(&status.stdout)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

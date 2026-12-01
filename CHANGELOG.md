@@ -13,6 +13,7 @@ Generated from the conventional-commit subjects merged since the last release ta
 
 <!-- changelog:generated unreleased -->
 ### Fixed
+- **run:** headless auto-commit actually commits (drop --allow-empty=false) (#140)
 - **install:** install v1.8.2 by default (#128)
 
 ### Documentation
