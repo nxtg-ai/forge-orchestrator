@@ -190,6 +190,60 @@ fn build_adapter_command(
     }
 }
 
+/// What one auto-commit attempt did.
+#[derive(Debug, PartialEq)]
+enum AutoCommit {
+    Committed,
+    /// The tree had nothing to commit; not an error.
+    NothingToCommit,
+    /// git failed; holds git's stderr (or the spawn error).
+    Failed(String),
+}
+
+/// `git` in `project_root`. The inherited `GIT_DIR`, `GIT_WORK_TREE` and `GIT_INDEX_FILE` are
+/// cleared, so the commit always lands in the project's own repo, even when forge runs inside a
+/// git hook or another tool that sets them.
+fn project_git(project_root: &Path) -> std::process::Command {
+    let mut cmd = std::process::Command::new("git");
+    cmd.current_dir(project_root)
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE");
+    cmd
+}
+
+fn stderr_of(output: &std::process::Output) -> String {
+    String::from_utf8_lossy(&output.stderr).trim().to_string()
+}
+
+/// Stage everything in `project_root` and commit it with `message`.
+fn auto_commit(project_root: &Path, message: &str) -> AutoCommit {
+    match project_git(project_root).args(["add", "-A"]).output() {
+        Ok(o) if o.status.success() => {}
+        Ok(o) => return AutoCommit::Failed(format!("git add: {}", stderr_of(&o))),
+        Err(e) => return AutoCommit::Failed(format!("git add: {e}")),
+    }
+    // `diff --cached --quiet` exits 0 when nothing is staged, 1 when something is. Checking it
+    // first tells "nothing to commit" apart from a real failure without parsing git's messages.
+    match project_git(project_root)
+        .args(["diff", "--cached", "--quiet"])
+        .status()
+    {
+        Ok(st) if st.success() => return AutoCommit::NothingToCommit,
+        Ok(st) if st.code() == Some(1) => {}
+        Ok(st) => return AutoCommit::Failed(format!("git diff --cached exited {st}")),
+        Err(e) => return AutoCommit::Failed(format!("git diff --cached: {e}")),
+    }
+    match project_git(project_root)
+        .args(["commit", "-m", message])
+        .output()
+    {
+        Ok(o) if o.status.success() => AutoCommit::Committed,
+        Ok(o) => AutoCommit::Failed(format!("git commit: {}", stderr_of(&o))),
+        Err(e) => AutoCommit::Failed(format!("git commit: {e}")),
+    }
+}
+
 /// Run git auto-commit for a completed task (headless mode).
 fn git_auto_commit_headless(forge_dir: &Path, project_root: &Path, task: &Task, agent: &AgentType) {
     let state_mgr = StateManager::new(forge_dir);
@@ -210,27 +264,19 @@ fn git_auto_commit_headless(forge_dir: &Path, project_root: &Path, task: &Task, 
         agent
     );
 
-    let add_result = std::process::Command::new("git")
-        .args(["add", "-A"])
-        .current_dir(project_root)
-        .output();
-
-    if let Err(e) = add_result {
-        eprintln!("  git add failed for {}: {}", task.id, e);
-        return;
-    }
-
-    let commit_result = std::process::Command::new("git")
-        .args(["commit", "-m", &message, "--allow-empty=false"])
-        .current_dir(project_root)
-        .output();
-
-    match commit_result {
-        Ok(output) if output.status.success() => {
+    match auto_commit(project_root, &message) {
+        AutoCommit::Committed => {
             println!("  {} committed: {}", "⟳".green(), message.dimmed());
         }
-        Ok(_) => {} // Nothing to commit (clean tree)
-        Err(e) => eprintln!("  git commit failed for {}: {}", task.id, e),
+        AutoCommit::NothingToCommit => {}
+        AutoCommit::Failed(err) => {
+            eprintln!(
+                "  {} auto-commit failed for {}: {}",
+                "✗".red(),
+                task.id,
+                err
+            );
+        }
     }
 }
 
@@ -612,5 +658,112 @@ mod tests {
             completed_by: None,
             completed_by_source: None,
         }
+    }
+
+    /// `git` in a scratch repo for test setup and checks. The inherited git environment
+    /// (`GIT_DIR` from a hook, and the like) is cleared so it can never reach the caller's repo.
+    fn scratch_git(dir: &Path, args: &[&str]) -> std::process::Output {
+        std::process::Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_INDEX_FILE")
+            .output()
+            .expect("run git")
+    }
+
+    /// A fresh repo with a local identity and no signing or global hooks, so commits work on CI.
+    fn scratch_repo(tag: &str) -> std::path::PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("forge-auto-commit-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for args in [
+            vec!["init", "-q"],
+            vec!["config", "user.name", "Forge Test"],
+            vec!["config", "user.email", "forge-test@example.com"],
+            vec!["config", "commit.gpgsign", "false"],
+            vec!["config", "core.hooksPath", ".git/hooks"],
+        ] {
+            assert!(scratch_git(&dir, &args).status.success(), "git {args:?}");
+        }
+        dir
+    }
+
+    fn commit_count(dir: &Path) -> usize {
+        let out = scratch_git(dir, &["rev-list", "--count", "--all"]);
+        String::from_utf8_lossy(&out.stdout)
+            .trim()
+            .parse()
+            .unwrap_or(0)
+    }
+
+    /// Headless `forge run` announces a per-task commit; it must actually make it. Up to v1.8.2
+    /// the commit carried `--allow-empty=false`, which git rejects (exit 129), so nothing was
+    /// committed and the failure was swallowed.
+    #[test]
+    fn headless_auto_commit_commits_a_changed_file() {
+        let dir = scratch_repo("changed");
+        std::fs::write(dir.join("hello.txt"), "hello\n").unwrap();
+        let task = make_test_task("T-001");
+
+        git_auto_commit_headless(&dir.join(".forge"), &dir, &task, &AgentType::Claude);
+
+        assert_eq!(commit_count(&dir), 1, "the auto-commit made no commit");
+        let subject = scratch_git(&dir, &["log", "-1", "--format=%s"]);
+        assert_eq!(
+            String::from_utf8_lossy(&subject.stdout).trim(),
+            "feat(T-001): Test task T-001"
+        );
+        let status = scratch_git(&dir, &["status", "--porcelain"]);
+        assert!(
+            status.stdout.is_empty(),
+            "the tree should be clean after the commit: {}",
+            String::from_utf8_lossy(&status.stdout)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A clean tree makes no commit and reports no error.
+    #[test]
+    fn auto_commit_on_a_clean_tree_makes_no_commit() {
+        let dir = scratch_repo("clean");
+        std::fs::write(dir.join("a.txt"), "a\n").unwrap();
+        assert_eq!(auto_commit(&dir, "chore: first"), AutoCommit::Committed);
+        assert_eq!(commit_count(&dir), 1);
+
+        assert_eq!(
+            auto_commit(&dir, "chore: second"),
+            AutoCommit::NothingToCommit
+        );
+        assert_eq!(commit_count(&dir), 1, "a clean tree must not get a commit");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A real git failure is reported with git's own stderr, never swallowed.
+    #[test]
+    fn auto_commit_reports_a_real_git_failure() {
+        let dir = scratch_repo("hook");
+        let hook = dir.join(".git/hooks/pre-commit");
+        std::fs::write(&hook, "#!/bin/sh\necho 'pre-commit says no' >&2\nexit 1\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        std::fs::write(dir.join("b.txt"), "b\n").unwrap();
+
+        match auto_commit(&dir, "feat(T-002): refused") {
+            AutoCommit::Failed(err) => {
+                assert!(
+                    err.contains("pre-commit says no"),
+                    "stderr not reported: {err}"
+                )
+            }
+            other => panic!("expected Failed, got {other:?}"),
+        }
+        assert_eq!(commit_count(&dir), 0);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
