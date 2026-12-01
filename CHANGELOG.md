@@ -12,6 +12,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 Generated from the conventional-commit subjects merged since the last release tag (`.github/scripts/changelog.py`); CI fails if this block drifts from them.
 
 <!-- changelog:generated unreleased -->
+<!-- changelog:end -->
+
+## [1.8.3] - 2026-12-01
+
+**Fixed:** headless `forge run` now makes the per-task auto-commit it announces (#139). The commit used `--allow-empty=false`, which git rejects, and the failure was silent, so no commit was made. Affected v1.7.1 to v1.8.2.
+
+<!-- changelog:generated v1.8.3 -->
 ### Fixed
 - **run:** headless auto-commit actually commits (drop --allow-empty=false) (#140)
 - **install:** install v1.8.2 by default (#128)
@@ -644,7 +651,8 @@ Forge 1.0 is the first release where you can type `forge init && forge plan --ge
 - Animated SVG banner for README
 - 51 tests (30 unit + 9 CLI + 12 MCP integration)
 
-[Unreleased]: https://github.com/nxtg-ai/forge-orchestrator/compare/v1.8.2...HEAD
+[Unreleased]: https://github.com/nxtg-ai/forge-orchestrator/compare/v1.8.3...HEAD
+[1.8.3]: https://github.com/nxtg-ai/forge-orchestrator/compare/v1.8.2...v1.8.3
 [1.8.2]: https://github.com/nxtg-ai/forge-orchestrator/compare/v1.8.1...v1.8.2
 [1.8.1]: https://github.com/nxtg-ai/forge-orchestrator/compare/v1.8.0...v1.8.1
 [1.8.0]: https://github.com/nxtg-ai/forge-orchestrator/compare/v1.7.1...v1.8.0
