@@ -2,41 +2,47 @@
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
   "name": "io.github.nxtg-ai/forge-orchestrator",
   "title": "Forge Orchestrator",
-  "description": "Forge orchestrator MCP server for Claude Code (alpha). Codex/Gemini runners are not in the alpha.",
+  "description": "Claude Code orchestration MCP server; Codex CLI and Antigravity CLI run as task runners (alpha).",
   "repository": {
     "url": "https://github.com/nxtg-ai/forge-orchestrator",
     "source": "github"
   },
-  "version": "1.6.0",
+  "version": "1.8.3",
   "packages": [
     {
       "registryType": "mcpb",
-      "identifier": "https://github.com/nxtg-ai/forge-orchestrator/releases/download/v1.6.0/forge-mcp-server-linux-x86_64.tar.gz",
-      "fileSha256": "7c188db5ab414e09a9debc745dbfe01cdfbb932547fd9fc73ad714e6826418c6",
+      "identifier": "https://github.com/nxtg-ai/forge-orchestrator/releases/download/v1.8.3/forge-mcp-server-linux-x86_64.tar.gz",
+      "fileSha256": "3b4e965508c6998969ebaecb5a6f7ac5b48760cbc9c741539712de59ebb579b1",
       "transport": {
         "type": "stdio",
         "command": "forge",
-        "args": ["mcp"]
+        "args": [
+          "mcp"
+        ]
       }
     },
     {
       "registryType": "mcpb",
-      "identifier": "https://github.com/nxtg-ai/forge-orchestrator/releases/download/v1.6.0/forge-mcp-server-macos-aarch64.tar.gz",
-      "fileSha256": "0c8f808fc2513870b51f97fa059dfa5edb3dd21537f9be796b0ac97ad1f8ca3e",
+      "identifier": "https://github.com/nxtg-ai/forge-orchestrator/releases/download/v1.8.3/forge-mcp-server-macos-aarch64.tar.gz",
+      "fileSha256": "573371a2b968d124ded58954ecfce44d69e3b1e6881d1bc75839e411e4afc9ba",
       "transport": {
         "type": "stdio",
         "command": "forge",
-        "args": ["mcp"]
+        "args": [
+          "mcp"
+        ]
       }
     },
     {
       "registryType": "mcpb",
-      "identifier": "https://github.com/nxtg-ai/forge-orchestrator/releases/download/v1.6.0/forge-mcp-server-windows-x86_64.zip",
-      "fileSha256": "0afbc6bef375d84abe22eff6910ad66a59564a356f78fe769d1b6f96ac08a19c",
+      "identifier": "https://github.com/nxtg-ai/forge-orchestrator/releases/download/v1.8.3/forge-mcp-server-windows-x86_64.zip",
+      "fileSha256": "b6f40893e164de99625520f7fff5e32bf4c9ca19fb837161eb8017277dfc3d48",
       "transport": {
         "type": "stdio",
         "command": "forge",
-        "args": ["mcp"]
+        "args": [
+          "mcp"
+        ]
       }
     }
   ]
