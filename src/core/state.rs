@@ -434,31 +434,33 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let mgr = StateManager::new(tmp.path());
 
-        let mut state = ForgeState::default();
-        state.project_name = "roundtrip-project".to_string();
-        state.version = "2.0.0".to_string();
-        state.task_summary = TaskSummary {
-            total: 10,
-            pending: 3,
-            in_progress: 2,
-            completed: 4,
-            failed: 1,
-            blocked: 0,
+        let mut state = ForgeState {
+            project_name: "roundtrip-project".to_string(),
+            version: "2.0.0".to_string(),
+            task_summary: TaskSummary {
+                total: 10,
+                pending: 3,
+                in_progress: 2,
+                completed: 4,
+                failed: 1,
+                blocked: 0,
+            },
+            brain: BrainConfig {
+                provider: "openai".to_string(),
+                model: Some("gpt-5".to_string()),
+            },
+            git: GitConfig {
+                auto_commit: false,
+                strategy: "worktree".to_string(),
+            },
+            scheduler: SchedulerConfig {
+                rotation: true,
+                pacing_min_secs: 30,
+                pacing_max_secs: 120,
+            },
+            dashboard_mode: "pty".to_string(),
+            ..Default::default()
         };
-        state.brain = BrainConfig {
-            provider: "openai".to_string(),
-            model: Some("gpt-5".to_string()),
-        };
-        state.git = GitConfig {
-            auto_commit: false,
-            strategy: "worktree".to_string(),
-        };
-        state.scheduler = SchedulerConfig {
-            rotation: true,
-            pacing_min_secs: 30,
-            pacing_max_secs: 120,
-        };
-        state.dashboard_mode = "pty".to_string();
         state
             .agent_auth
             .insert("claude".to_string(), "api".to_string());
@@ -813,7 +815,7 @@ mod tests {
     #[test]
     fn test_scheduler_config_default_values() {
         let config = SchedulerConfig::default();
-        assert_eq!(config.rotation, false);
+        assert!(!config.rotation);
         assert_eq!(config.pacing_min_secs, 64);
         assert_eq!(config.pacing_max_secs, 179);
     }
@@ -994,7 +996,7 @@ mod tests {
         assert!(state.agent_permissions.is_empty());
         assert!(state.git.auto_commit);
         assert_eq!(state.git.strategy, "single");
-        assert_eq!(state.scheduler.rotation, false);
+        assert!(!state.scheduler.rotation);
         assert_eq!(state.scheduler.pacing_min_secs, 64);
         assert_eq!(state.scheduler.pacing_max_secs, 179);
         assert_eq!(state.dashboard_mode, "piped");
