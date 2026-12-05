@@ -105,6 +105,15 @@ jobs:
               body += `| ${k} | ${icon(v.result)} |\n`;
             body += '\n';
             try { body += fs.readFileSync('security-report.txt', 'utf8'); } catch {}
+            // Every gate is reported in the job summary, whoever opened the PR.
+            await core.summary.addRaw(body).write();
+            // A pull request from a fork gets a read-only GITHUB_TOKEN, so commenting returns 403
+            // (#145, run 47270412140). The job summary above is the report there.
+            const head = context.payload.pull_request?.head?.repo?.full_name;
+            if (head !== `${context.repo.owner}/${context.repo.repo}`) {
+              core.notice(`PR from ${head ?? 'a deleted fork'}: no comment (read-only token); see the job summary.`);
+              return;
+            }
             const {data: comments} = await github.rest.issues.listComments({
               owner: context.repo.owner, repo: context.repo.repo,
               issue_number: context.issue.number });
