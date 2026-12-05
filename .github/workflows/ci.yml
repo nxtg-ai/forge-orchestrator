@@ -113,6 +113,19 @@ jobs:
       # The DCO check (dco.yml) passes signed-off commits and fails unsigned ones.
       - name: DCO check red controls
         run: bash tests/dco/red-controls.sh
+      # PR Summary (pr-protection.yml) passes on a fork PR, whose token cannot comment, and reports every gate.
+      - name: PR Summary passes on fork PRs
+        run: bash tests/pr-summary/fork.sh
+      # Red control: the step before #146 (84ba93b) commented from a fork and got 403; it must fail.
+      - name: PR Summary fork check red control
+        run: |
+          git fetch -q --depth=1 origin 84ba93b37744e870d822e1e9a510ebc0d921ab80
+          git show FETCH_HEAD:.github/workflows/pr-protection.yml > "$RUNNER_TEMP/pr-protection-before.yml"
+          if bash tests/pr-summary/fork.sh "$RUNNER_TEMP/pr-protection-before.yml" > red.txt 2>&1; then
+            cat red.txt; echo "::error::the fork check passed the step that comments from a fork"; exit 1
+          fi
+          cat red.txt
+          grep -qF 'FAIL fork PR: the script failed: 403' red.txt
       # Red control: the installer before the pin (de67cdb) followed releases/latest and must fail.
       - name: Pin check red control
         run: |
