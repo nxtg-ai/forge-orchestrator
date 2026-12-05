@@ -119,8 +119,10 @@ jobs:
       # Red control: the step before #146 (84ba93b) commented from a fork and got 403; it must fail.
       - name: PR Summary fork check red control
         run: |
-          git fetch -q --depth=1 origin 84ba93b37744e870d822e1e9a510ebc0d921ab80
-          git show FETCH_HEAD:.github/workflows/pr-protection.yml > "$RUNNER_TEMP/pr-protection-before.yml"
+          # Read the old file over HTTPS: a shallow fetch of a commit newer than the last tag would hide
+          # that tag from the git describe in later steps (the #107 failure).
+          curl -fsSL -o "$RUNNER_TEMP/pr-protection-before.yml" \
+            https://raw.githubusercontent.com/nxtg-ai/forge-orchestrator/84ba93b37744e870d822e1e9a510ebc0d921ab80/.github/workflows/pr-protection.yml
           if bash tests/pr-summary/fork.sh "$RUNNER_TEMP/pr-protection-before.yml" > red.txt 2>&1; then
             cat red.txt; echo "::error::the fork check passed the step that comments from a fork"; exit 1
           fi
