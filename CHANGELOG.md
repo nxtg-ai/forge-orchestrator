@@ -13,6 +13,7 @@ Generated from the conventional-commit subjects merged since the last release ta
 
 <!-- changelog:generated unreleased -->
 ### Fixed
+- **deps:** serde_json 1.0.157 (RUSTSEC-2026-0649, RUSTSEC-2026-0650) (#149)
 - **install:** install v1.8.3 by default (#142)
 
 ### Documentation
