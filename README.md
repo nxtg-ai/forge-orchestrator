@@ -252,7 +252,7 @@ Decisions, patterns, learnings and research captured through `forge_capture_know
 To run the pinned release from source (requires Node.js `>=22.12` plus `python3`, `make`, and `g++` for `node-pty`):
 
 ```bash
-git clone --branch v3.5.11 https://github.com/nxtg-ai/forge-ui
+git clone --branch v3.5.12 https://github.com/nxtg-ai/forge-ui
 cd forge-ui && npm install && npm run dev
 
 # In a second terminal, generate a single-use 60-second browser sign-in link:
