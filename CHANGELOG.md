@@ -16,6 +16,7 @@ Generated from the conventional-commit subjects merged since the last release ta
 - **install:** install v1.8.3 by default (#142)
 
 ### Documentation
+- **readme:** quickstart pins forge-ui v3.5.12 (#148)
 - server.json names Codex CLI and agy as task runners; Glama badge (#144)
 - **readme:** quickstart pins forge-ui v3.5.11 (#143)
 <!-- changelog:end -->
