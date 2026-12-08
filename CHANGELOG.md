@@ -12,6 +12,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 Generated from the conventional-commit subjects merged since the last release tag (`.github/scripts/changelog.py`); CI fails if this block drifts from them.
 
 <!-- changelog:generated unreleased -->
+<!-- changelog:end -->
+
+## [1.8.4] - 2026-12-08
+
+**Security:** serde_json 1.0.157 fixes RUSTSEC-2026-0650 (parsing a JSON value from untrusted input can overflow the stack; forge parses JSON from MCP stdin) and RUSTSEC-2026-0649 (deserializing `RawValue` from a map skips JSON validation). Releases up to 1.8.3 ship an affected serde_json; upgrade.
+
+<!-- changelog:generated v1.8.4 -->
 ### Fixed
 - **deps:** serde_json 1.0.157 (RUSTSEC-2026-0649, RUSTSEC-2026-0650) (#149)
 - **install:** install v1.8.3 by default (#142)
@@ -659,7 +666,8 @@ Forge 1.0 is the first release where you can type `forge init && forge plan --ge
 - Animated SVG banner for README
 - 51 tests (30 unit + 9 CLI + 12 MCP integration)
 
-[Unreleased]: https://github.com/nxtg-ai/forge-orchestrator/compare/v1.8.3...HEAD
+[Unreleased]: https://github.com/nxtg-ai/forge-orchestrator/compare/v1.8.4...HEAD
+[1.8.4]: https://github.com/nxtg-ai/forge-orchestrator/compare/v1.8.3...v1.8.4
 [1.8.3]: https://github.com/nxtg-ai/forge-orchestrator/compare/v1.8.2...v1.8.3
 [1.8.2]: https://github.com/nxtg-ai/forge-orchestrator/compare/v1.8.1...v1.8.2
 [1.8.1]: https://github.com/nxtg-ai/forge-orchestrator/compare/v1.8.0...v1.8.1
