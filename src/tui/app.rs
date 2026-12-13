@@ -711,7 +711,7 @@ impl App {
                         // Log captured PTY output for crash diagnosis
                         if let Some(ref output) = crash_output {
                             let truncated = if output.len() > 200 {
-                                &output[..200]
+                                &output[..output.floor_char_boundary(200)]
                             } else {
                                 output
                             };

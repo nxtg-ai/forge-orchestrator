@@ -735,7 +735,7 @@ fn scan_codebase(project_root: &Path) -> (String, usize) {
                     let trimmed = line.trim();
                     // Truncate long lines
                     if trimmed.len() > 80 {
-                        format!("{}...", &trimmed[..77])
+                        format!("{}...", &trimmed[..trimmed.floor_char_boundary(77)])
                     } else {
                         trimmed.to_string()
                     }
@@ -792,6 +792,17 @@ fn scan_codebase(project_root: &Path) -> (String, usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_scan_codebase_long_export_with_accents() {
+        // Byte 77 of this export line falls inside a two-byte accented letter.
+        let tmp = tempfile::tempdir().unwrap();
+        let line = format!("export const label = \"{}\";\n", "\u{e9}".repeat(40));
+        std::fs::write(tmp.path().join("a.ts"), line).unwrap();
+        let (inventory, files) = scan_codebase(tmp.path());
+        assert_eq!(files, 1);
+        assert!(inventory.contains("export const label"));
+    }
     use crate::core::finding::{Finding, FindingSeverity, FindingType};
 
     fn setup_forge_project(tmp: &std::path::Path) {

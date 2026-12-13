@@ -107,12 +107,16 @@ pub fn detect_gates(project_root: &Path) -> Vec<QualityGate> {
     gates
 }
 
-/// Keep the last `max` characters of a string, prepending a truncation marker.
+/// Keep the last `max` bytes of a string, prepending a truncation marker. The cut moves
+/// forward to the next character boundary so a multi-byte character is never split.
 fn truncate_tail(s: &str, max: usize) -> String {
     if s.len() <= max {
         s.to_string()
     } else {
-        format!("...truncated...\n{}", &s[s.len() - max..])
+        format!(
+            "...truncated...\n{}",
+            &s[s.ceil_char_boundary(s.len() - max)..]
+        )
     }
 }
 
@@ -328,6 +332,15 @@ mod tests {
         let result = truncate_tail(&s, 2000);
         assert!(result.starts_with("...truncated..."));
         assert!(result.len() <= 2020); // 2000 + marker
+    }
+
+    #[test]
+    fn test_truncate_tail_keeps_whole_characters() {
+        // 3,001 bytes of test-runner check marks: the 2,000-byte cut lands inside one.
+        let s = format!("{}a", "\u{2713}".repeat(1000));
+        let result = truncate_tail(&s, 2000);
+        assert!(result.ends_with("\u{2713}a"));
+        assert!(result.len() <= 2016); // 2000 + marker
     }
 
     #[test]
