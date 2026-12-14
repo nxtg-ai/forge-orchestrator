@@ -3653,7 +3653,7 @@ mod tests {
         assert_eq!(app.shell_output[0], "hello world");
         // Should NOT be in agent_outputs
         assert!(
-            app.agent_outputs.get(&AgentType::Any).is_none()
+            !app.agent_outputs.contains_key(&AgentType::Any)
                 || app.agent_outputs.get(&AgentType::Any).unwrap().is_empty()
         );
     }
