@@ -508,11 +508,7 @@ mod tests {
     fn test_screen_clear() {
         // Write text, then clear screen — old parser would keep old text
         let lines = parse_to_lines(b"old text\x1b[2J\x1b[Hnew text", 24, 80);
-        let all_text: String = lines
-            .iter()
-            .map(|l| line_text(l))
-            .collect::<Vec<_>>()
-            .join("");
+        let all_text: String = lines.iter().map(line_text).collect::<Vec<_>>().join("");
         assert!(!all_text.contains("old text"), "Screen should be cleared");
         assert!(all_text.contains("new text"), "New text should be visible");
     }
@@ -680,7 +676,7 @@ mod tests {
         let lines = session.snapshot();
         assert_eq!(lines.len(), 40, "After resize, should have 40 rows");
 
-        let _ = session.kill();
+        session.kill();
     }
 
     #[test]
