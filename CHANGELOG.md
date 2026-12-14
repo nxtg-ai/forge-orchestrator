@@ -13,6 +13,7 @@ Generated from the conventional-commit subjects merged since the last release ta
 
 <!-- changelog:generated unreleased -->
 ### Fixed
+- cut truncated output on a character boundary (#152)
 - **install:** install v1.8.4 by default (#151)
 <!-- changelog:end -->
 

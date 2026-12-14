@@ -794,18 +794,30 @@ fn pick_different_agent(builder: &AgentType) -> AgentType {
     }
 }
 
-/// Keep the last `max` characters of output for task descriptions.
+/// Keep the last `max` bytes of output for task descriptions, cut on a character boundary.
 fn truncate_output(s: &str, max: usize) -> String {
     if s.len() <= max {
         s.to_string()
     } else {
-        format!("...truncated...\n{}", &s[s.len() - max..])
+        format!(
+            "...truncated...\n{}",
+            &s[s.ceil_char_boundary(s.len() - max)..]
+        )
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_truncate_output_keeps_whole_characters() {
+        // 3,001 bytes: the 1,500-byte cut lands inside a 3-byte check mark.
+        let s = format!("{}a", "\u{2713}".repeat(1000));
+        let result = truncate_output(&s, 1500);
+        assert!(result.ends_with("\u{2713}a"));
+        assert!(result.len() <= 1516); // 1500 + marker
+    }
 
     #[test]
     fn test_next_task_number_empty_dir() {
