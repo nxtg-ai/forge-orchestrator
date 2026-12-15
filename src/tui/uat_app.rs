@@ -594,7 +594,7 @@ mod tests {
 
         let task_mgr = TaskManager::new(&forge_dir);
         for i in 1..=3 {
-            let mut t = Task::new(&format!("T-{i:03}"), &format!("Task {i}"), "desc");
+            let mut t = Task::new(format!("T-{i:03}"), format!("Task {i}"), "desc");
             t.status = TaskStatus::Completed;
             task_mgr.create_task(&t).unwrap();
         }
@@ -664,7 +664,7 @@ mod tests {
 
         let task_mgr = TaskManager::new(&forge_dir);
         for i in 1..=3 {
-            let mut t = Task::new(&format!("T-{i:03}"), &format!("Task {i}"), "desc");
+            let mut t = Task::new(format!("T-{i:03}"), format!("Task {i}"), "desc");
             t.status = TaskStatus::Completed;
             task_mgr.create_task(&t).unwrap();
         }
@@ -747,7 +747,7 @@ mod tests {
 
         let task_mgr = TaskManager::new(&forge_dir);
         for i in 1..=5 {
-            let mut t = Task::new(&format!("T-{i:03}"), &format!("Task {i}"), "desc");
+            let mut t = Task::new(format!("T-{i:03}"), format!("Task {i}"), "desc");
             t.status = TaskStatus::Completed;
             task_mgr.create_task(&t).unwrap();
         }
