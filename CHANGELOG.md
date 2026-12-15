@@ -12,6 +12,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 Generated from the conventional-commit subjects merged since the last release tag (`.github/scripts/changelog.py`); CI fails if this block drifts from them.
 
 <!-- changelog:generated unreleased -->
+<!-- changelog:end -->
+
+## [1.8.5] - 2026-12-15
+
+Thanks to Jeetu SK (@JeetuSK0808) for two fixes in this release. #152 stops the quality gates from crashing when long test output is cut in the middle of a multi-byte character, such as a test runner's check mark. #153 clears the clippy findings in the TUI tests.
+
+Building from source now needs Rust 1.91 or newer (`rust-version` in `Cargo.toml`, #154). The prebuilt binaries are unaffected.
+
+<!-- changelog:generated v1.8.5 -->
 ### Fixed
 - **cargo:** declare the minimum Rust version (1.91) (#154)
 - cut truncated output on a character boundary (#152)
@@ -670,7 +679,8 @@ Forge 1.0 is the first release where you can type `forge init && forge plan --ge
 - Animated SVG banner for README
 - 51 tests (30 unit + 9 CLI + 12 MCP integration)
 
-[Unreleased]: https://github.com/nxtg-ai/forge-orchestrator/compare/v1.8.4...HEAD
+[Unreleased]: https://github.com/nxtg-ai/forge-orchestrator/compare/v1.8.5...HEAD
+[1.8.5]: https://github.com/nxtg-ai/forge-orchestrator/compare/v1.8.4...v1.8.5
 [1.8.4]: https://github.com/nxtg-ai/forge-orchestrator/compare/v1.8.3...v1.8.4
 [1.8.3]: https://github.com/nxtg-ai/forge-orchestrator/compare/v1.8.2...v1.8.3
 [1.8.2]: https://github.com/nxtg-ai/forge-orchestrator/compare/v1.8.1...v1.8.2
