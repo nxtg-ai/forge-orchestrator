@@ -157,7 +157,7 @@ forge-orchestrator          ──headless──►   runs CLI or TUI dashboard 
 
 ## Key Dimensions
 
-- **Language:** Rust 1.93.0, Edition 2024
+- **Language:** Rust, Edition 2024. Minimum Rust 1.91 (`rust-version` in `Cargo.toml`); CI builds on current stable
 - **Binary:** ~4 MB (release, LTO, stripped)
 - **Tests:** run `cargo test --locked` for the current count (not hardcoded here; it goes stale)
 - **Version:** see `version` in `Cargo.toml` (the single source of truth)
