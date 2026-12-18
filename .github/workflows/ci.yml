@@ -96,7 +96,23 @@ jobs:
           toolchain: stable
           components: clippy, rustfmt
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - run: cargo clippy -- -D warnings
+      # --all-targets lints test code too (#133, #135, #157, #158 cleared the last findings).
+      - run: cargo clippy --all-targets -- -D warnings
+      # Red control: a finding only in test code must fail the line above and pass the
+      # library-only lint, or --all-targets is not doing its job.
+      - name: clippy --all-targets red control
+        run: |
+          cp src/lib.rs "$RUNNER_TEMP/lib.rs"
+          printf '\n#[cfg(test)]\nmod clippy_red_control {\n    #[test]\n    fn finding_in_test_code() {\n        let x = true;\n        assert_eq!(x, true);\n    }\n}\n' >> src/lib.rs
+          set +e
+          cargo clippy --all-targets -- -D warnings > red.txt 2>&1; all_targets=$?
+          cargo clippy -- -D warnings > lib.txt 2>&1; lib_only=$?
+          set -e
+          cp "$RUNNER_TEMP/lib.rs" src/lib.rs
+          grep -E 'bool_assert_comparison|literal bool' red.txt || { cat red.txt; echo '::error::clippy did not report the planted finding'; exit 1; }
+          [ "$all_targets" -ne 0 ] || { echo '::error::clippy --all-targets passed a finding in test code'; exit 1; }
+          [ "$lib_only" -eq 0 ] || { cat lib.txt; echo '::error::the planted finding is not test-only'; exit 1; }
+          git diff --exit-code src/lib.rs
       - run: cargo fmt --check
       # install.sh is piped to `sh`: any CR breaks it. Reject CR in every tracked *.sh, then parse it.
       - name: Shell scripts are LF and install.sh parses
