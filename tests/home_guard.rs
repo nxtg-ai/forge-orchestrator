@@ -107,13 +107,13 @@ fn forge_sync_writes_agy_settings_only_under_the_test_home() {
         "test HOME agy settings do not list the project"
     );
 
-    if let Some(real_home) = std::env::var_os("HOME") {
-        if let Ok(real) = fs::read_to_string(Path::new(&real_home).join(rel)) {
-            assert!(
-                !real.contains(&name),
-                "a test wrote its project into the real HOME's agy settings"
-            );
-        }
+    if let Some(real_home) = std::env::var_os("HOME")
+        && let Ok(real) = fs::read_to_string(Path::new(&real_home).join(rel))
+    {
+        assert!(
+            !real.contains(&name),
+            "a test wrote its project into the real HOME's agy settings"
+        );
     }
 
     let state = fs::read_to_string(dir.path().join(".forge/state.json")).unwrap();

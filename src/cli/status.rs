@@ -332,7 +332,7 @@ mod tests {
 
     #[test]
     fn test_ready_vs_blocked_counting() {
-        let tasks = vec![
+        let tasks = [
             make_task("T-001", TaskStatus::Completed, vec![]),
             make_task("T-002", TaskStatus::Pending, vec!["T-001".into()]), // ready (T-001 done)
             make_task("T-003", TaskStatus::Pending, vec!["T-002".into()]), // blocked (T-002 not done)
