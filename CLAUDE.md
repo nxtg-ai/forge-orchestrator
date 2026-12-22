@@ -10,7 +10,7 @@ cargo build --release          # Optimized binary (4 MB, LTO + strip)
 
 # Test
 cargo test                     # Full suite; the summary lines print the current count
-cargo clippy -- -W clippy::all # Lint
+cargo clippy --all-targets -- -D warnings # Lint, as CI runs it
 
 # Run
 cargo run -- init              # Initialize .forge/ in a project

@@ -14,7 +14,7 @@ We welcome contributions, from first-time contributors, from people new to Rust,
    ```bash
    cargo test --locked
    cargo fmt --check
-   cargo clippy -- -D warnings
+   cargo clippy --all-targets -- -D warnings
    ```
 3. **Pick an issue.** Issues labelled [`good first issue`](https://github.com/nxtg-ai/forge-orchestrator/issues?q=is%3Aissue+is%3Aopen+label%3A%22good+first+issue%22) are each scoped to one file or area, with acceptance criteria and the command that proves the fix. Comment on the issue to say you are taking it.
 4. **Ask.** Questions are welcome in [Discussions](https://github.com/nxtg-ai/forge-orchestrator/discussions) (Q&A), or on the issue itself.
@@ -41,7 +41,7 @@ Every commit must be signed off. Signing off certifies the [Developer Certificat
 ## Pull Request Requirements
 
 1. **Tests pass** - `cargo test --locked` must pass with all tests green
-2. **Lint clean** - `cargo fmt --check` and `cargo clippy -- -D warnings` must pass
+2. **Lint clean** - `cargo fmt --check` and `cargo clippy --all-targets -- -D warnings` must pass
 3. **Conventional commits** - use `feat:`, `fix:`, `docs:`, `chore:` prefixes; the PR title becomes the CHANGELOG line
 4. **Signed off** - every commit carries a DCO sign-off (`git commit -s`)
 
