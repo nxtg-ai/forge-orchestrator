@@ -48,8 +48,16 @@ jobs:
       - run: cargo clippy --all-targets -- -D warnings
       - name: Run tests and verify count
         run: |
-          OUTPUT=$(cargo test 2>&1)
+          # Keep the exit code: under `bash -e` a failing `OUTPUT=$(cargo test)` ends the step before
+          # anything is printed, so the log never named the failing test (runs 50242689990, 51164522188).
+          STATUS=0
+          OUTPUT=$(cargo test 2>&1) || STATUS=$?
           echo "$OUTPUT"
+          if [ "$STATUS" -ne 0 ]; then
+            FAILED=$(echo "$OUTPUT" | sed -n 's/^test \(.*\) \.\.\. FAILED$/\1/p' | sort -u | paste -sd ' ')
+            echo "::error::cargo test failed (exit $STATUS): ${FAILED:-no test named, see the output above}"
+            exit "$STATUS"
+          fi
           PASSED=$(echo "$OUTPUT" | grep -oP '\d+ passed' | grep -oP '\d+' | awk '{s+=$1} END{print s+0}')
           echo "Tests passed: ${PASSED:-0}"
           if [ "${PASSED:-0}" -lt "$MIN_TEST_COUNT" ]; then
