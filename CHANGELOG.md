@@ -14,6 +14,9 @@ Generated from the conventional-commit subjects merged since the last release ta
 <!-- changelog:generated unreleased -->
 ### Fixed
 - **install:** install v1.8.5 by default (#156)
+
+### Documentation
+- contributor lint command matches CI (--all-targets) (#164)
 <!-- changelog:end -->
 
 ## [1.8.5] - 2026-12-15
