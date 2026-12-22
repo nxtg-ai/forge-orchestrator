@@ -17,6 +17,7 @@ Generated from the conventional-commit subjects merged since the last release ta
 
 ### Documentation
 - contributor lint command matches CI (--all-targets) (#164)
+- **readme:** quickstart pins forge-ui v3.5.13 (#165)
 <!-- changelog:end -->
 
 ## [1.8.5] - 2026-12-15
