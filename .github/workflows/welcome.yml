@@ -1,14 +1,13 @@
 name: Welcome
 
+# Issues only. GitHub blocks pull_request_target by default on public repos, and a maintainer
+# answers each outside pull request in person.
 on:
   issues:
-    types: [opened]
-  pull_request_target:
     types: [opened]
 
 permissions:
   issues: write
-  pull-requests: write
 
 jobs:
   welcome:
@@ -19,7 +18,4 @@ jobs:
           repo-token: ${{ secrets.GITHUB_TOKEN }}
           issue-message: >
             Thanks for opening your first issue! A maintainer will review it shortly.
-            Please check our [contributing guidelines](CONTRIBUTING.md) in the meantime.
-          pr-message: >
-            Thanks for your first pull request! A maintainer will review it shortly.
-            Please ensure CI passes and you've read our [contributing guidelines](CONTRIBUTING.md).
+            Please check our [contributing guidelines](https://github.com/nxtg-ai/forge-orchestrator/blob/main/CONTRIBUTING.md) in the meantime.
