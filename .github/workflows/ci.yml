@@ -123,6 +123,11 @@ jobs:
       # install.sh installs the release its TAG pins, never releases/latest.
       - name: install.sh installs the pinned release
         run: sh tests/install/pin.sh
+      # forge.nxtg.ai may lag install.sh for 12 hours after a release; lasting drift fails (install-sync.yml).
+      - name: Install sync allows a release lag, not lasting drift
+        run: bash tests/install/sync.sh
+      - name: Install sync red controls
+        run: bash tests/install/sync-red-controls.sh
       # The stale bot never marks an outside author's issue or PR stale.
       - name: Stale bot exempts outside authors
         run: bash tests/stale/community.sh
