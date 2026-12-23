@@ -16,6 +16,7 @@ Generated from the conventional-commit subjects merged since the last release ta
 - **install:** install v1.8.5 by default (#156)
 
 ### Documentation
+- **readme:** quickstart pins forge-ui v3.5.14 (#168)
 - contributor lint command matches CI (--all-targets) (#164)
 - **readme:** quickstart pins forge-ui v3.5.13 (#165)
 <!-- changelog:end -->
