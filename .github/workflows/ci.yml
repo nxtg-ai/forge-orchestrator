@@ -28,6 +28,13 @@ jobs:
           toolchain: stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo test --locked
+      # The docs state the numbers this build has, and the release step that writes counts.json works.
+      - name: Counts in the docs match the build
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          cargo test --locked -- --list > "$RUNNER_TEMP/tests.txt"
+          python3 .github/scripts/counts.py --forge target/debug/forge --test-list "$RUNNER_TEMP/tests.txt" --check
+          bash tests/counts/run.sh target/debug/forge "$RUNNER_TEMP/tests.txt"
 
       - name: Create issue on CI failure
         uses: jayqi/failed-build-issue-action@20c082d7b8ad9e32464211b83fe07b1175164335 # v1.4.0

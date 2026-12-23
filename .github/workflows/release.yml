@@ -160,6 +160,15 @@ jobs:
           cp artifacts/forge-macos-aarch64.tar.gz artifacts/forge-mcp-server-macos-aarch64.tar.gz
           cp artifacts/forge-windows-x86_64.zip   artifacts/forge-mcp-server-windows-x86_64.zip
 
+      # The website reads these numbers from releases/latest/download/counts.json.
+      # tests/counts/run.sh runs this step on every PR.
+      - name: Write counts.json
+        run: |
+          mv artifacts/tests.txt "$RUNNER_TEMP/tests.txt"  # an input, not an asset
+          python3 .github/scripts/counts.py --archive artifacts/forge-linux-x86_64.tar.gz \
+            --test-list "$RUNNER_TEMP/tests.txt" > artifacts/counts.json
+          cat artifacts/counts.json
+
       # Signed SLSA build provenance for every release archive (the forge-mcp-server-* copies
       # included), stored in GitHub's attestation store. Verify a downloaded asset with
       #   gh attestation verify <archive> --repo nxtg-ai/forge-orchestrator \
@@ -257,5 +266,11 @@ jobs:
         with:
           toolchain: stable
       - run: cargo test --locked
+      # The release job counts these for counts.json.
+      - run: cargo test --locked -- --list > tests.txt
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: test-list
+          path: tests.txt
       - run: cargo clippy -- -D warnings
       - run: cargo fmt --check
