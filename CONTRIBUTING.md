@@ -45,6 +45,17 @@ Every commit must be signed off. Signing off certifies the [Developer Certificat
 3. **Conventional commits** - use `feat:`, `fix:`, `docs:`, `chore:` prefixes; the PR title becomes the CHANGELOG line
 4. **Signed off** - every commit carries a DCO sign-off (`git commit -s`)
 
+## Counts
+
+`.github/scripts/counts.py` is the one place that counts the MCP tools, the tests and the binary size. Every release carries its output as the asset `counts.json`, written by `release.yml` from the released Linux binary and the test list. Do not commit that file.
+
+If you add an MCP tool, CI names each line in the docs that still states the old number. To check on your machine:
+
+```bash
+cargo test --locked -- --list > /tmp/tests.txt
+python3 .github/scripts/counts.py --forge target/debug/forge --test-list /tmp/tests.txt --check
+```
+
 ## Code Style
 
 - Run `cargo fmt` before committing

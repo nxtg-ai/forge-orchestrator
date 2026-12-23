@@ -6,7 +6,7 @@ Universal orchestration engine for AI-powered development. Single Rust binary (`
 
 ```bash
 # Build
-cargo build --release          # Optimized binary (4 MB, LTO + strip)
+cargo build --release          # Optimized binary (LTO + strip)
 
 # Test
 cargo test                     # Full suite; the summary lines print the current count
@@ -143,7 +143,7 @@ forge-plugin                ──spawns──►     forge-ui (http://localhost
 forge-orchestrator          ──headless──►   runs CLI or TUI dashboard independently
 ```
 
-- **forge-plugin** (`../forge-plugin/`): Claude Code plugin with 21 commands, 22 agents, 29 skills. Calls this repo's MCP tools via stdio.
+- **forge-plugin** (`../forge-plugin/`): Claude Code plugin (commands, agents, skills). Calls this repo's MCP tools via stdio.
 - **forge-ui** (`../v3/`): React dashboard + Infinity Terminal. Visual layer, no code dependency on this repo.
 - **MCP is the only integration layer.** No direct imports or shared code between repos.
 
@@ -158,7 +158,7 @@ forge-orchestrator          ──headless──►   runs CLI or TUI dashboard 
 ## Key Dimensions
 
 - **Language:** Rust, Edition 2024. Minimum Rust 1.91 (`rust-version` in `Cargo.toml`); CI builds on current stable
-- **Binary:** ~4 MB (release, LTO, stripped)
+- **Binary:** release build, LTO, stripped; `binary_bytes` in the release asset `counts.json` is its size
 - **Tests:** run `cargo test --locked` for the current count (not hardcoded here; it goes stale)
 - **Version:** see `version` in `Cargo.toml` (the single source of truth)
 - **Repo:** github.com/nxtg-ai/forge-orchestrator
