@@ -51,7 +51,7 @@ pub fn links_stay_inside(project: &Path) -> anyhow::Result<()> {
     while let Some(path) = to_check.pop() {
         let Some(target) = target_inside(&root, &path) else {
             anyhow::bail!(
-                "{} is a link that leads out of this project. Replace it with a real file or \
+                "{} is a link that leads out of this project, or nowhere. Replace it with a real file or \
                  folder, or use --project with the project it belongs to.",
                 path.display()
             );
@@ -178,11 +178,13 @@ mod tests {
         symlink("T-001.json", forge.join("tasks/T-001.md")).unwrap();
         links_stay_inside(&project).unwrap();
 
-        // Two links in a row, the second one out and to nothing.
-        symlink(tmp.path().join("missing"), forge.join("tasks/x")).unwrap();
-        symlink("x", forge.join("tasks/y")).unwrap();
+        // Two links in a row, the second one out and to nothing. The second is not below
+        // `.forge/`, so only following the first one finds it.
+        let hop = project.join("hop");
+        symlink(tmp.path().join("missing"), &hop).unwrap();
+        symlink(&hop, forge.join("tasks/x")).unwrap();
         assert!(links_stay_inside(&project).is_err());
-        std::fs::remove_file(forge.join("tasks/x")).unwrap();
+        std::fs::remove_file(&hop).unwrap();
         links_stay_inside(&project).unwrap();
 
         let c = tmp.path().join("c");

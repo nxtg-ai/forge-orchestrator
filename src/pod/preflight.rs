@@ -16,7 +16,7 @@
 
 use super::config::{PodConfig, resolve_pod_path};
 use super::error::{PodError, Result};
-use crate::core::file_name::plain;
+use crate::core::file_name::folder;
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -220,7 +220,7 @@ pub fn run(pod_scope: Option<&str>, against: Option<&Path>) -> Result<Report> {
         // `--pod` may be a path. A session read from the heartbeat script is only a name.
         let found = match pod_scope {
             Some(_) => resolve_pod_path(session),
-            None => plain(session)
+            None => folder(session)
                 .map_err(PodError::Other)
                 .and_then(resolve_pod_path),
         };
