@@ -48,15 +48,26 @@ pub fn name_ignored(project_root: &Path) {
     );
 }
 
-/// The entries up to the first line that cannot be read. Only a real file: reading a folder or a
-/// pipe would never end.
+/// The entries up to the first line that cannot be read.
+///
+/// The parser puts the user's own settings in place of `$NAME`. A project must not get at those, so
+/// every `$` goes before it reads the text: escaping would leave ways around it, and a key holds none.
 fn entries(project_root: &Path) -> impl Iterator<Item = (String, String)> {
-    let file = project_root.join(".env");
-    let entries = file
-        .is_file()
-        .then(|| dotenvy::from_path_iter(&file).ok())
-        .flatten();
-    entries.into_iter().flatten().map_while(Result::ok)
+    let text = read(&project_root.join(".env")).unwrap_or_default();
+    let text = String::from_utf8_lossy(&text).replace('$', "");
+    dotenvy::from_read_iter(std::io::Cursor::new(text)).map_while(Result::ok)
+}
+
+/// The start of `file`. Only of a real file: reading a pipe would never end.
+fn read(file: &Path) -> Option<Vec<u8>> {
+    use std::io::Read;
+    const MOST: u64 = 1024 * 1024;
+    let mut text = Vec::new();
+    if file.is_file() {
+        let file = std::fs::File::open(file).ok()?;
+        file.take(MOST).read_to_end(&mut text).ok()?;
+    }
+    Some(text)
 }
 
 /// `name` as it is safe to show: it comes from the project.
@@ -78,7 +89,39 @@ fn printable(name: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::printable;
+    use super::*;
+
+    /// `PATH` stands for any setting of the user's. A key never holds a `$`, so it is dropped.
+    #[test]
+    fn a_value_never_takes_in_another_setting_of_the_users() {
+        let project = tempfile::TempDir::new().unwrap();
+        let path = std::env::var("PATH").unwrap();
+        for value in [
+            "$PATH",
+            "${PATH}",
+            "\"$PATH\"",
+            "\\$PATH",
+            "\\\\$PATH",
+            "$$PATH",
+            "a${PATH}b",
+            "'$PATH'",
+        ] {
+            let line = format!("OPENAI_API_KEY={value}\n");
+            std::fs::write(project.path().join(".env"), line).unwrap();
+            for (_, value) in entries(project.path()) {
+                assert!(!value.contains(&path), "{value}");
+            }
+        }
+        for line in [
+            "OPENAI_API_KEY=sk-proj-a_B-1",
+            "export OPENAI_API_KEY='sk-proj-a_B-1' # mine",
+            "OPENAI_API_KEY=\"sk-proj-a_B-1\"\r",
+        ] {
+            std::fs::write(project.path().join(".env"), format!("A=b\n{line}\n")).unwrap();
+            let (name, value) = entries(project.path()).nth(1).unwrap();
+            assert_eq!((name.as_str(), value.as_str()), (KEY, "sk-proj-a_B-1"));
+        }
+    }
 
     #[test]
     fn a_name_is_shown_short_and_plain() {
