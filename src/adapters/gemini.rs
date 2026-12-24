@@ -1,4 +1,5 @@
 use super::ToolAdapter;
+use crate::core::file_name::project_file;
 use crate::core::state::ForgeState;
 use crate::core::task::{AgentType, Task};
 use std::path::Path;
@@ -76,7 +77,7 @@ impl ToolAdapter for GeminiAdapter {
         content.push_str("- Run tests before marking a task complete\n");
         content.push_str("- Check `.forge/state.json` for current orchestration state\n");
 
-        std::fs::write(project_root.join("ANTIGRAVITY.md"), content)?;
+        std::fs::write(project_file(project_root, "ANTIGRAVITY.md")?, content)?;
 
         // Pre-register this directory as a trusted workspace so agy's PTY session
         // doesn't block on the folder-trust dialog (--dangerously-skip-permissions

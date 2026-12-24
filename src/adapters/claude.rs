@@ -1,4 +1,5 @@
 use super::ToolAdapter;
+use crate::core::file_name::project_file;
 use crate::core::state::ForgeState;
 use crate::core::task::Task;
 use regex::Regex;
@@ -121,8 +122,7 @@ impl ToolAdapter for ClaudeAdapter {
         content.push_str("- Run tests before marking task complete\n");
         content.push_str("- Check `.forge/state.json` for current orchestration state\n\n");
 
-        let claude_md_path = project_root.join("CLAUDE.md");
-        std::fs::write(claude_md_path, content)?;
+        std::fs::write(project_file(project_root, "CLAUDE.md")?, content)?;
         Ok(())
     }
 

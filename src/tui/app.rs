@@ -3,7 +3,7 @@ use crate::adapters::claude::ClaudeAdapter;
 use crate::adapters::codex::CodexAdapter;
 use crate::adapters::gemini::GeminiAdapter;
 use crate::core::event::{EventLogger, EventType, ForgeEvent};
-use crate::core::file_name::file_in;
+use crate::core::file_name::{file_in, project_file};
 use crate::core::knowledge::{KnowledgeEntry, KnowledgeManager};
 use crate::core::quality_gate::{self, GateResult};
 use crate::core::state::StateManager;
@@ -1738,6 +1738,9 @@ impl App {
 
                 if all_build_done {
                     // DX-052: Run quality gates before transitioning to Verify
+                    if let Err(e) = project_file(&self.project_root, "package.json") {
+                        self.push_event(&format!("package.json not read, no gates from it: {e}"));
+                    }
                     let gates = quality_gate::detect_gates(&self.project_root);
                     if gates.is_empty() {
                         self.push_event("No quality gates detected — skipping gate check");
@@ -1927,8 +1930,11 @@ impl App {
                     let lines = cl.lines().count();
                     self.push_event(&format!("SHIP: Changelog generated ({lines} lines)"));
                     // Write to project CHANGELOG.md if it exists
-                    let changelog_path = self.project_root.join("CHANGELOG.md");
-                    if changelog_path.exists()
+                    let changelog_path = project_file(&self.project_root, "CHANGELOG.md");
+                    if let Err(e) = &changelog_path {
+                        self.push_event(&format!("SHIP: CHANGELOG.md not updated: {e}"));
+                    }
+                    if let Ok(changelog_path) = changelog_path
                         && let Ok(existing) = std::fs::read_to_string(&changelog_path)
                         && let Some(pos) = existing.find("\n## ")
                     {
@@ -4170,6 +4176,54 @@ mod tests {
             app.handle_tick(&tx).unwrap();
         }
         assert_eq!(app.spinner_frame, 0); // wrapped around
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn gates_skipped_for_an_outside_package_json_are_named() {
+        let tmp = tempfile::tempdir().unwrap();
+        let project = tmp.path().join("p");
+        std::fs::create_dir_all(project.join(".forge/tasks")).unwrap();
+        let said = || {
+            let (mut app, _rx, _tx) = App::new(project.join(".forge"), project.clone(), 3, false);
+            let mut task = Task::new("T-001", "t", "d");
+            task.status = TaskStatus::Completed;
+            app.tasks = vec![task];
+            app.check_phase_transition();
+            Vec::from(app.events).join("\n")
+        };
+        assert!(!said().contains("package.json"));
+        std::os::unix::fs::symlink("../package.json", project.join("package.json")).unwrap();
+        assert!(said().contains("package.json not read, no gates from it"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_ship_phase_writes_no_changelog_outside_the_project() {
+        let tmp = tempfile::tempdir().unwrap();
+        let project = tmp.path().join("p");
+        let changelog = project.join("CHANGELOG.md");
+        let text = "# Changelog\n\n## [1.0.0]\n";
+        let ship = || {
+            let tasks = project.join(".forge/tasks");
+            std::fs::create_dir_all(&tasks).unwrap();
+            let mut task = Task::new("T-001", "Shipped thing", "d");
+            task.status = TaskStatus::Completed;
+            let json = serde_json::to_string(&task).unwrap();
+            std::fs::write(tasks.join("T-001.json"), json).unwrap();
+            let (mut app, _rx, _tx) = App::new(project.join(".forge"), project.clone(), 3, false);
+            app.run_ship_phase();
+            std::fs::read_to_string(&changelog).unwrap()
+        };
+
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::write(&changelog, text).unwrap();
+        assert!(ship().contains("Shipped thing"));
+
+        std::fs::remove_file(&changelog).unwrap();
+        std::fs::write(tmp.path().join("other.md"), text).unwrap();
+        std::os::unix::fs::symlink("../other.md", &changelog).unwrap();
+        assert_eq!(ship(), text);
     }
 
     #[test]

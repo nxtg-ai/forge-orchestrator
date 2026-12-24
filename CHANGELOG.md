@@ -12,6 +12,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 Generated from the conventional-commit subjects merged since the last release tag (`.github/scripts/changelog.py`); CI fails if this block drifts from them.
 
 <!-- changelog:generated unreleased -->
+<!-- changelog:end -->
+
+## [1.8.7] - 2026-12-24
+
+<!-- changelog:generated v1.8.7 -->
 ### Fixed
 - **install:** install v1.8.6 by default (#171)
 <!-- changelog:end -->

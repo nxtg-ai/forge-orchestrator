@@ -2,6 +2,7 @@ use crate::brain::ForgeBrain;
 use crate::brain::openai::OpenAIBrain;
 use crate::brain::rule_based::RuleBasedBrain;
 use crate::core::event::{EventLogger, EventType, ForgeEvent};
+use crate::core::file_name::project_file;
 use crate::core::finding::{FindingManager, FindingSeverity, FindingType};
 use crate::core::plan::PlanManager;
 use crate::core::state::StateManager;
@@ -489,6 +490,8 @@ fn resolve_plan_input(
         .or_else(|| find_spec_by_glob(project_root));
 
     if let Some(spec_file) = found {
+        project_file(project_root, spec_file.strip_prefix(project_root)?)
+            .map_err(|e| anyhow::anyhow!("{e} Or name the file you want with --spec."))?;
         let content = std::fs::read_to_string(&spec_file)?;
         let label = spec_file
             .file_name()
@@ -513,7 +516,7 @@ fn gather_project_context(project_root: &Path) -> anyhow::Result<String> {
 
     // 1. README.md — primary context
     let readme = project_root.join("README.md");
-    if readme.exists() {
+    if readme.exists() && stays_inside(project_root, &readme) {
         let content = std::fs::read_to_string(&readme)?;
         if !content.trim().is_empty() {
             sections.push(format!("# README.md\n\n{content}"));
@@ -529,6 +532,7 @@ fn gather_project_context(project_root: &Path) -> anyhow::Result<String> {
     ] {
         let path = project_root.join(name);
         if path.exists()
+            && stays_inside(project_root, &path)
             && let Ok(content) = std::fs::read_to_string(&path)
         {
             let truncated: String = content.lines().take(80).collect::<Vec<_>>().join("\n");
@@ -552,7 +556,8 @@ fn gather_project_context(project_root: &Path) -> anyhow::Result<String> {
 
         for entry in md_files {
             let name = entry.file_name().to_string_lossy().to_string();
-            if let Ok(content) = std::fs::read_to_string(entry.path())
+            if stays_inside(project_root, &entry.path())
+                && let Ok(content) = std::fs::read_to_string(entry.path())
                 && !content.trim().is_empty()
             {
                 let truncated: String = content.lines().take(100).collect::<Vec<_>>().join("\n");
@@ -574,7 +579,8 @@ fn gather_project_context(project_root: &Path) -> anyhow::Result<String> {
 
         for entry in doc_files.into_iter().take(5) {
             let name = entry.file_name().to_string_lossy().to_string();
-            if let Ok(content) = std::fs::read_to_string(entry.path())
+            if stays_inside(project_root, &entry.path())
+                && let Ok(content) = std::fs::read_to_string(entry.path())
                 && !content.trim().is_empty()
             {
                 let truncated: String = content.lines().take(80).collect::<Vec<_>>().join("\n");
@@ -584,6 +590,18 @@ fn gather_project_context(project_root: &Path) -> anyhow::Result<String> {
     }
 
     Ok(sections.join("\n\n---\n\n"))
+}
+
+/// False, with a note to the user, for a file that a link takes out of the project.
+fn stays_inside(project_root: &Path, path: &Path) -> bool {
+    let name = path.strip_prefix(project_root).unwrap_or(path);
+    match project_file(project_root, name) {
+        Ok(_) => true,
+        Err(e) => {
+            eprintln!("  {} Skipped: {e}", "!".yellow());
+            false
+        }
+    }
 }
 
 fn find_spec_by_glob(project_root: &Path) -> Option<std::path::PathBuf> {
