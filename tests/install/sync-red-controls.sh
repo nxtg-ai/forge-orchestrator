@@ -18,5 +18,7 @@ control "no grace, as before #129" "lag 50 minutes after a release" 's/GRACE_HOU
 control "grace never ends" "drift that lasts past 12 hours" 's/GRACE_HOURS:-12/GRACE_HOURS:-99999/'
 control "clock restarts at each release" "lasting drift, then another release" 's/%ct "\$replaced_by"/%ct HEAD/'
 control "unknown bytes pass" "bytes main never had, right after a release" '$ s/exit 1/exit 0/'
+control "the released file is not read" "the site forwards to a release that main does not pin yet" 's/ && cmp -s .*; then/ \&\& false; then/'
+control "any bytes pass once a release has the file" "bytes of no release and not of main" 's/ && cmp -s .*; then/; then/'
 [ "$fail" = 0 ] && echo "install sync red controls: PASS" || echo "install sync red controls: FAIL"
 exit "$fail"
