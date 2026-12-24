@@ -182,6 +182,18 @@ jobs:
           cat red.txt
           grep -A1 -F '== checksum file missing' red.txt | grep -qF 'FAIL exits 0'
           grep -A1 -F '== no SHA-256 tool' red.txt | grep -qF 'FAIL exits 0'
+      # install.sh checks the file it wrote, not the forge the shell finds first, and names that one.
+      - name: install.sh checks its own forge
+        run: sh tests/install/path.sh
+      # Red control: the installer before this check (00ceaa7) said "Verified" for the other one.
+      - name: Installed-file check red control
+        run: |
+          git show 00ceaa788f6b833ef7cbd2bbcd6e5ad26e138e0b:install.sh > "$RUNNER_TEMP/install-before-path.sh"
+          if sh tests/install/path.sh "$RUNNER_TEMP/install-before-path.sh" > red.txt 2>&1; then
+            cat red.txt; echo "::error::the check passed the installer that asks the shell for forge"; exit 1
+          fi
+          cat red.txt
+          grep -A2 -F '== another forge first' red.txt | grep -qF 'FAIL missing: Verified: forge new'
       # The release stage lives in one root file, STAGE; every surface must agree with it.
       - name: Stage surfaces match STAGE
         run: cargo build --locked && bash .github/scripts/check-stage.sh target/debug/forge

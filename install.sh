@@ -127,21 +127,32 @@ case ":$PATH:" in
     ;;
 esac
 
-# Verify
-if command -v forge >/dev/null 2>&1; then
-  INSTALLED_VERSION=$(forge --version 2>/dev/null || echo "unknown")
-  echo ""
-  echo "Verified: $INSTALLED_VERSION"
-  echo ""
-  echo "Get started:"
-  echo "  cd your-project"
-  echo "  forge init"
-  echo "  forge plan --generate"
-  echo "  forge status"
-else
-  echo ""
-  echo "Run 'forge --version' to verify (you may need to restart your shell)."
+# Verify the file this script has just written, not whichever forge the shell finds.
+NEW="$INSTALL_DIR/$BINARY_NAME"
+echo ""
+if ! INSTALLED_VERSION=$("$NEW" --version 2>&1 </dev/null); then
+  echo "Error: $NEW was installed but does not start: $INSTALLED_VERSION" >&2
+  exit 1
 fi
+echo "Verified: $INSTALLED_VERSION ($NEW)"
+
+# Another program called forge that the shell would start instead. It is only named, never changed.
+FIRST=$(command -v "$BINARY_NAME" 2>/dev/null || true)
+if [ -n "$FIRST" ] && ! [ "$FIRST" -ef "$NEW" ]; then
+  FIRST_VERSION=$("$FIRST" --version 2>/dev/null </dev/null | head -n 1) || true
+  echo ""
+  echo "WARNING: 'forge' starts another file here: $FIRST (${FIRST_VERSION:-version unknown})."
+  echo "To start the one just installed, put its folder first in your PATH:"
+  echo "  export PATH=\"$INSTALL_DIR:\$PATH\""
+  echo "If a new terminal still starts the other one, put that line at the end of your shell startup file,"
+  echo "or remove $FIRST if you do not need it. An AI tool that has that path in its settings keeps using it."
+fi
+echo ""
+echo "Get started:"
+echo "  cd your-project"
+echo "  forge init"
+echo "  forge plan --generate"
+echo "  forge status"
 
 # Claude Code: the companion plugin nxtg-forge-orchestrator registers forge's MCP server
 # (orchestrator-mcp). Everything goes through the claude CLI; this script writes no Claude config

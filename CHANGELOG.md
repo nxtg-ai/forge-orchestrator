@@ -13,6 +13,7 @@ Generated from the conventional-commit subjects merged since the last release ta
 
 <!-- changelog:generated unreleased -->
 ### Fixed
+- **install:** check the forge just installed, and name another one that starts first (#177)
 - **install:** install v1.8.8 by default (#174)
 
 ### Documentation
