@@ -1148,6 +1148,15 @@ mod tests {
     use super::*;
 
     #[test]
+    fn save_result_takes_a_plain_task_id() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        save_result(tmp.path(), "T-001", "out").unwrap();
+        assert!(tmp.path().join("results/T-001.txt").exists());
+        assert!(save_result(tmp.path(), "../x", "out").is_err());
+        assert!(!tmp.path().join("x.txt").exists());
+    }
+
+    #[test]
     fn test_complete_task_records_engine_agent() {
         let dir = tempfile::tempdir().unwrap();
         let task_mgr = TaskManager::new(dir.path());

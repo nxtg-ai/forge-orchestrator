@@ -2827,6 +2827,15 @@ fn truncate_str(s: &str, max: usize) -> String {
 mod tests {
     use super::*;
 
+    #[test]
+    fn save_pty_result_takes_a_plain_task_id() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        save_pty_result(tmp.path(), "T-001", "out");
+        assert!(tmp.path().join("results/T-001.txt").exists());
+        save_pty_result(tmp.path(), "../x", "out");
+        assert!(!tmp.path().join("x.txt").exists());
+    }
+
     /// Native Windows has no `SHELL`; the pane must open the user's
     /// shell (`%COMSPEC%`, else `cmd.exe`), not /bin/bash. Unix is unchanged.
     #[test]

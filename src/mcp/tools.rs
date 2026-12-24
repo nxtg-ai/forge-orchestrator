@@ -251,6 +251,10 @@ pub fn call_tool(name: &str, args: &Value, project_root: &Path) -> CallToolResul
         );
     }
 
+    if let Err(e) = crate::core::file_name::links_stay_inside(project_root) {
+        return CallToolResult::error(e.to_string());
+    }
+
     tracing::debug!(tool = name, "MCP tool call");
     match name {
         "forge_get_tasks" => handle_get_tasks(args, &forge_dir),

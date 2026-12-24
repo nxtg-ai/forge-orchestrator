@@ -175,6 +175,7 @@ fn names_that_existing_projects_use_keep_working() {
         "patterns",
         "uncategorized",
         "my_notes.v2",
+        "release notes",
     ] {
         let dir = b.join(".forge/knowledge").join(category);
         std::fs::create_dir_all(&dir).unwrap();
@@ -190,8 +191,27 @@ fn names_that_existing_projects_use_keep_working() {
         "patterns",
         "uncategorized",
         "my_notes.v2",
+        "release notes",
     ] {
         let reply = call(&b, "forge_get_knowledge", json!({"category": category})).unwrap();
         assert!(reply.contains("ONLY-IN-B"), "{category}: {reply}");
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_link_out_of_the_project_is_refused() {
+    let root = projects();
+    let a = root.path().join("a");
+    let research = a.join(".forge/knowledge/research");
+    let _ = std::fs::remove_dir_all(&research);
+    std::os::unix::fs::symlink(root.path().join("b/.forge/knowledge/research"), &research).unwrap();
+    for arguments in [json!({"category": "research"}), json!({})] {
+        let reply = call(&a, "forge_get_knowledge", arguments);
+        assert!(reply.is_err(), "{reply:?}");
+    }
+    common::forge()
+        .args(["--project", a.to_str().unwrap(), "status"])
+        .assert()
+        .failure();
 }

@@ -42,6 +42,15 @@ async fn main() -> anyhow::Result<()> {
         dotenvy::from_path(PathBuf::from(&home).join(".forge").join(".env")).ok();
     }
 
+    // `mcp` checks on every call, so the client gets the reason. `pod` and `uninstall` do not work
+    // on this project's `.forge/` files.
+    if !matches!(
+        cli.command,
+        Commands::Mcp | Commands::Pod { .. } | Commands::Uninstall { .. }
+    ) {
+        forge_orchestrator::core::file_name::links_stay_inside(&project_root)?;
+    }
+
     match cli.command {
         Commands::Init { name } => {
             cli::init::execute(&project_root, name)?;
@@ -286,7 +295,11 @@ fn init_tracing() {
     };
 
     // File appender: writes to .forge/debug.log (non-blocking)
-    let forge_dir = std::env::current_dir().unwrap_or_default().join(".forge");
+    let project = std::env::current_dir().unwrap_or_default();
+    if forge_orchestrator::core::file_name::links_stay_inside(&project).is_err() {
+        return;
+    }
+    let forge_dir = project.join(".forge");
     std::fs::create_dir_all(&forge_dir).ok();
     let file_appender = tracing_appender::rolling::never(&forge_dir, "debug.log");
     let (non_blocking, _guard) = tracing_appender::non_blocking(file_appender);

@@ -821,6 +821,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn get_task_checks_the_id_inside_the_file() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mgr = TaskManager::new(tmp.path());
+        mgr.create_task(&Task::new("T-001", "t", "d")).unwrap();
+        let path = tmp.path().join("tasks/T-001.json");
+        let text = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(&path, text.replace("\"T-001\"", "\"../../x\"")).unwrap();
+        assert!(mgr.get_task("T-001").is_err());
+        assert!(mgr.list_tasks().unwrap().is_empty());
+        let bad = Task::new("../x", "t", "d");
+        assert!(bad.write_json(tmp.path()).is_err());
+        assert!(bad.write_to_file(tmp.path()).is_err());
+    }
+
+    #[test]
     fn test_truncate_output_keeps_whole_characters() {
         // 3,001 bytes: the 1,500-byte cut lands inside a 3-byte check mark.
         let s = format!("{}a", "\u{2713}".repeat(1000));
