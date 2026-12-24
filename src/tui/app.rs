@@ -1738,6 +1738,9 @@ impl App {
 
                 if all_build_done {
                     // DX-052: Run quality gates before transitioning to Verify
+                    if let Err(e) = project_file(&self.project_root, "package.json") {
+                        self.push_event(&format!("package.json not read, no gates from it: {e}"));
+                    }
                     let gates = quality_gate::detect_gates(&self.project_root);
                     if gates.is_empty() {
                         self.push_event("No quality gates detected — skipping gate check");
@@ -4173,6 +4176,25 @@ mod tests {
             app.handle_tick(&tx).unwrap();
         }
         assert_eq!(app.spinner_frame, 0); // wrapped around
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn gates_skipped_for_an_outside_package_json_are_named() {
+        let tmp = tempfile::tempdir().unwrap();
+        let project = tmp.path().join("p");
+        std::fs::create_dir_all(project.join(".forge/tasks")).unwrap();
+        let said = || {
+            let (mut app, _rx, _tx) = App::new(project.join(".forge"), project.clone(), 3, false);
+            let mut task = Task::new("T-001", "t", "d");
+            task.status = TaskStatus::Completed;
+            app.tasks = vec![task];
+            app.check_phase_transition();
+            Vec::from(app.events).join("\n")
+        };
+        assert!(!said().contains("package.json"));
+        std::os::unix::fs::symlink("../package.json", project.join("package.json")).unwrap();
+        assert!(said().contains("package.json not read, no gates from it"));
     }
 
     #[cfg(unix)]
