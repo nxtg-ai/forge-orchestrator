@@ -1,5 +1,5 @@
-//! Ids and categories are plain names. Anything else is refused by every tool and command that
-//! uses one, and the ids and categories of existing projects keep working.
+//! An id or a category stays inside its own folder. One that could lead out is refused, and what
+//! existing projects use keeps working.
 #![allow(deprecated)]
 
 use std::collections::BTreeMap;
@@ -77,7 +77,7 @@ fn files(dir: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
 }
 
 #[test]
-fn knowledge_category_must_be_a_plain_name() {
+fn knowledge_category_must_stay_in_its_folder() {
     let root = projects();
     let a = root.path().join("a");
     let other = root.path().join("b/.forge/knowledge/research");
@@ -94,7 +94,7 @@ fn knowledge_category_must_be_a_plain_name() {
 }
 
 #[test]
-fn task_id_must_be_a_plain_name() {
+fn task_id_must_stay_in_its_folder() {
     let root = projects();
     let a = root.path().join("a");
     let before = files(root.path());
@@ -127,7 +127,7 @@ fn task_id_must_be_a_plain_name() {
 }
 
 #[test]
-fn a_stored_task_with_another_kind_of_id_is_left_alone() {
+fn a_stored_task_whose_id_leads_out_is_left_alone() {
     let root = projects();
     let a = root.path().join("a");
     let stored = std::fs::read_to_string(root.path().join("b/.forge/tasks/T-001.json")).unwrap();
@@ -216,4 +216,42 @@ fn a_link_out_of_the_project_is_refused() {
         .args(["--project", a.to_str().unwrap(), "status"])
         .assert()
         .failure();
+}
+
+/// As in v1.8.5: a task id with a space, and a pod whose name has one.
+#[test]
+fn names_with_a_space_keep_working() {
+    let root = projects();
+    let b = root.path().join("b");
+    let stored = std::fs::read_to_string(b.join(".forge/tasks/T-001.json")).unwrap();
+    std::fs::write(
+        b.join(".forge/tasks/release candidate.json"),
+        stored.replace("\"T-001\"", "\"release candidate\""),
+    )
+    .unwrap();
+    assert!(
+        call(&b, "forge_get_tasks", json!({}))
+            .unwrap()
+            .contains("release candidate")
+    );
+    let id = json!({"task_id": "release candidate", "agent": "claude"});
+    call(&b, "forge_claim_task", id).unwrap();
+
+    let home = root.path().join("home");
+    let pods = home.join(".config/cosmux/pods");
+    std::fs::create_dir_all(&pods).unwrap();
+    std::fs::write(
+        pods.join("Release Notes.yaml"),
+        "name: Release Notes\nwindows:\n  - name: main\n    panes:\n      - command: x\n",
+    )
+    .unwrap();
+    let heartbeat = root.path().join("heartbeat.sh");
+    std::fs::write(&heartbeat, "  [\"Release Notes:main.0\"]=1\n").unwrap();
+    let output = common::forge()
+        .env("HOME", &home)
+        .args(["pod", "preflight", "--against", heartbeat.to_str().unwrap()])
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&output.stdout).into_owned();
+    assert!(said.contains("all 1 target(s) covered"), "{said}");
 }

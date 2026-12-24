@@ -2,7 +2,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
-use super::file_name::{file_in, plain};
+use super::file_name::{file_in, stays_below};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "snake_case")]
@@ -92,7 +92,7 @@ impl FindingManager {
             if path.extension().is_some_and(|ext| ext == "json") {
                 let content = std::fs::read_to_string(&path)?;
                 if let Ok(finding) = serde_json::from_str::<Finding>(&content)
-                    && plain(&finding.id).is_ok()
+                    && stays_below(&finding.id).is_ok()
                 {
                     findings.push(finding);
                 }

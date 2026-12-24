@@ -4,7 +4,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
-use super::file_name::{file_in, folder};
+use super::file_name::{file_in, stays_below};
 
 /// One entry in the knowledge base, stored as a file under `.forge/knowledge/<category>/`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -99,7 +99,7 @@ impl KnowledgeManager {
 
     /// Store a knowledge entry — writes both .md and .json files
     pub fn capture(&self, entry: &KnowledgeEntry) -> anyhow::Result<()> {
-        let cat_dir = self.knowledge_dir().join(folder(&entry.category)?);
+        let cat_dir = self.knowledge_dir().join(stays_below(&entry.category)?);
         let json_path = file_in(&cat_dir, &entry.id, "json")?;
         let md_path = file_in(&cat_dir, &entry.id, "md")?;
         std::fs::create_dir_all(&cat_dir)?;
@@ -117,7 +117,7 @@ impl KnowledgeManager {
 
     /// List all knowledge entries, optionally filtered by category
     pub fn list(&self, category: Option<&str>) -> anyhow::Result<Vec<KnowledgeEntry>> {
-        let category = category.map(folder).transpose()?;
+        let category = category.map(stays_below).transpose()?;
         let knowledge_dir = self.knowledge_dir();
         if !knowledge_dir.exists() {
             return Ok(Vec::new());

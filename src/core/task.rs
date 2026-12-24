@@ -2,7 +2,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
-use super::file_name::{file_in, plain};
+use super::file_name::{file_in, stays_below};
 
 /// The lifecycle phase a task belongs to.
 ///
@@ -307,7 +307,7 @@ impl Task {
         let path = file_in(&forge_dir.join("tasks"), task_id, "json")?;
         let content = std::fs::read_to_string(path)?;
         let task: Self = serde_json::from_str(&content)?;
-        plain(&task.id)?;
+        stays_below(&task.id)?;
         Ok(task)
     }
 
@@ -392,8 +392,8 @@ impl TaskManager {
         }
     }
 
-    /// List all tasks from JSON files on disk, sorted by ID. A file whose task id is not a plain
-    /// name (letters, digits, `-`, `_` and `.`) is skipped, like a file that does not parse.
+    /// List all tasks from JSON files on disk, sorted by ID. A file whose task id could lead
+    /// out of the folder (`../x`) is skipped, like a file that does not parse.
     pub fn list_tasks(&self) -> anyhow::Result<Vec<Task>> {
         let tasks_dir = self.forge_dir.join("tasks");
         if !tasks_dir.exists() {
@@ -407,7 +407,7 @@ impl TaskManager {
             if path.extension().is_some_and(|ext| ext == "json") {
                 let content = std::fs::read_to_string(&path)?;
                 if let Ok(task) = serde_json::from_str::<Task>(&content) {
-                    if let Err(e) = plain(&task.id) {
+                    if let Err(e) = stays_below(&task.id) {
                         tracing::warn!("skipped {}: {e}", path.display());
                         continue;
                     }

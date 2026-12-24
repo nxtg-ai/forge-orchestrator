@@ -1,35 +1,26 @@
 use std::collections::HashSet;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
-/// The path `<dir>/<name>.<ext>`, or an error when `name` is not a plain name.
+/// The path `<dir>/<name>.<ext>`, or an error when `name` could lead out of `dir`.
 ///
 /// Every task, finding and knowledge id goes through here before it becomes part of a path, whether
 /// it came from a caller or from a file on disk.
 pub fn file_in(dir: &Path, name: &str, ext: &str) -> anyhow::Result<PathBuf> {
-    Ok(dir.join(format!("{}.{ext}", plain(name)?)))
+    Ok(dir.join(format!("{}.{ext}", stays_below(name)?)))
 }
 
-/// `name` itself when it is plain: letters, digits, `-`, `_` and `.`, and it does not start with
-/// `.` or `-`. All ids forge writes have this form (`T-001`, `K-2026…-1a2b3c4d`).
-pub fn plain(name: &str) -> anyhow::Result<&str> {
-    let ok = !name.is_empty()
-        && !name.starts_with(['.', '-'])
-        && name
-            .chars()
-            .all(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | '.'));
-    if !ok {
-        anyhow::bail!("invalid name {name:?}: use letters, digits, '-', '_' and '.' only");
-    }
-    Ok(name)
-}
-
-/// `name` itself when it names one folder: a knowledge category. Looser than [`plain`], because a
-/// folder made by hand may be called "release notes" or ".team-notes".
-pub fn folder(name: &str) -> anyhow::Result<&str> {
-    let bad = |c: char| matches!(c, '/' | '\\' | ':') || c.is_control();
-    // Only dots and spaces: `.` and `..`, also as Windows reads them (`.. `).
-    if name.trim_matches(['.', ' ']).is_empty() || name.chars().any(bad) {
-        anyhow::bail!("invalid category {name:?}: use the name of one folder");
+/// `name` itself when joining it to a folder stays below that folder: no `..`, no root, no drive.
+/// Anything else a project may already use, such as spaces or a subfolder, is kept.
+pub fn stays_below(name: &str) -> anyhow::Result<&str> {
+    // Windows reads `.. ` as `..`, so a part of only dots and spaces is refused everywhere.
+    let named =
+        |part: &std::ffi::OsStr| !part.to_string_lossy().trim_matches(['.', ' ']).is_empty();
+    let mut parts = Path::new(name)
+        .components()
+        .filter(|c| *c != Component::CurDir)
+        .peekable();
+    if parts.peek().is_none() || !parts.all(|c| matches!(c, Component::Normal(p) if named(p))) {
+        anyhow::bail!("invalid name {name:?}: it must stay inside its own folder");
     }
     Ok(name)
 }
@@ -51,8 +42,8 @@ pub fn links_stay_inside(project: &Path) -> anyhow::Result<()> {
     while let Some(path) = to_check.pop() {
         let Some(target) = target_inside(&root, &path) else {
             anyhow::bail!(
-                "{} is a link that leads out of this project, or nowhere. Replace it with a real file or \
-                 folder, or use --project with the project it belongs to.",
+                "{} is a link that leads out of this project, or nowhere. Replace it with a real \
+                 file or folder, or use --project with the project it belongs to.",
                 path.display()
             );
         };
@@ -72,16 +63,30 @@ pub fn links_stay_inside(project: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Where `path` leads, if that is inside `root`. A link to a file that does not exist counts by the
-/// folder the file would be in.
+/// Where `path` leads, if that is inside `root`. A link to something that does not exist yet
+/// counts by the nearest folder above it that does.
 fn target_inside(root: &Path, path: &Path) -> Option<PathBuf> {
-    let target = path.canonicalize().ok().or_else(|| {
-        let link = path.parent()?.join(std::fs::read_link(path).ok()?);
-        let missing = link.parent()?.canonicalize().ok()?.join(link.file_name()?);
-        std::fs::symlink_metadata(&missing)
-            .is_err()
-            .then_some(missing)
-    })?;
+    let target = match path.canonicalize() {
+        Ok(target) => target,
+        Err(_) => {
+            let link = path.parent()?.join(std::fs::read_link(path).ok()?);
+            let above = link
+                .ancestors()
+                .skip(1)
+                .find(|a| std::fs::symlink_metadata(a).is_ok())?;
+            let missing = link.strip_prefix(above).ok()?;
+            // Below a folder that exists, a `..` could still climb out, and the first missing part
+            // must be missing, not a second link that leads nowhere.
+            if !missing
+                .components()
+                .all(|c| matches!(c, Component::Normal(_)))
+                || std::fs::symlink_metadata(&link).is_ok()
+            {
+                return None;
+            }
+            above.canonicalize().ok()?.join(missing)
+        }
+    };
     target.starts_with(root).then_some(target)
 }
 
@@ -90,18 +95,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn plain_names_are_kept() {
+    fn names_that_stay_below_are_kept() {
         for name in [
             "T-001",
-            "V-12",
-            "F-003",
-            "U-1000",
             "K-20260101120000-1a2b3c4d",
-            "research",
             "uncategorized",
-            "my_task",
-            "v1.2",
+            "release candidate",
+            ".team-notes",
             "tâche-7",
+            "v1..2",
+            "sub/folder",
+            "./research/",
         ] {
             let path = file_in(Path::new("base"), name, "json").unwrap();
             assert_eq!(path, Path::new("base").join(format!("{name}.json")));
@@ -109,33 +113,32 @@ mod tests {
     }
 
     #[test]
-    fn other_names_are_refused() {
+    fn names_that_could_lead_out_are_refused() {
         for name in [
-            "", ".", "..", ".hidden", "-rf", "../T-001", "a/b", "/abs", "a\\b", "C:x", "a\0b",
-            "a\nb", "a b", "a;b", "$(a)", "a`b`",
+            "",
+            ".",
+            "./",
+            "..",
+            "../T-001",
+            "a/../../b",
+            "a/..",
+            "/abs",
+            "...",
+            ".. ",
+            " ",
+            "a/.. /b",
         ] {
             assert!(
                 file_in(Path::new("base"), name, "json").is_err(),
                 "{name:?}"
             );
         }
-    }
-
-    #[test]
-    fn a_category_is_one_folder() {
-        for name in [
-            "research",
-            "uncategorized",
-            "release notes",
-            "my_notes.v2",
-            ".team-notes",
-        ] {
-            assert_eq!(folder(name).unwrap(), name);
-        }
-        for name in [
-            "", " ", ".", "..", "...", ".. ", "../x", "a/b", "/abs", "a\\b", "C:x", "a\0b",
-        ] {
-            assert!(folder(name).is_err(), "{name:?}");
+        #[cfg(windows)]
+        for name in ["C:x", "C:\\x", "\\\\host\\x", "a\\..\\..\\b"] {
+            assert!(
+                file_in(Path::new("base"), name, "json").is_err(),
+                "{name:?}"
+            );
         }
     }
 
@@ -176,6 +179,8 @@ mod tests {
         symlink(&forge, forge.join("knowledge/round")).unwrap();
         std::fs::create_dir_all(forge.join("tasks")).unwrap();
         symlink("T-001.json", forge.join("tasks/T-001.md")).unwrap();
+        // As in v1.8.5: a link to a folder that a later build makes, more than one level down.
+        symlink("../build/reports/forge", forge.join("results")).unwrap();
         links_stay_inside(&project).unwrap();
 
         // Two links in a row, the second one out and to nothing. The second is not below
@@ -186,6 +191,12 @@ mod tests {
         assert!(links_stay_inside(&project).is_err());
         std::fs::remove_file(&hop).unwrap();
         links_stay_inside(&project).unwrap();
+
+        for out_and_missing in ["../../x/y", "../build/../../x", "../build/x/../../../y"] {
+            symlink(out_and_missing, forge.join("later")).unwrap();
+            assert!(links_stay_inside(&project).is_err(), "{out_and_missing}");
+            std::fs::remove_file(forge.join("later")).unwrap();
+        }
 
         let c = tmp.path().join("c");
         std::fs::create_dir_all(&c).unwrap();

@@ -299,10 +299,12 @@ Yes. Add to `.mcp.json`:
     "forge": {
       "type": "stdio",
       "command": "forge",
-      "args": ["mcp", "--project", "."]
+      "args": ["mcp", "--project", "/full/path/to/project"]
     }
   }
 }
 ```
+
+To pin the server to one project, give a full path here or set `FORGE_PROJECT_ROOT`.
 
 Then your AI tool can call `forge_get_tasks()`, `forge_claim_task()`, etc. natively.
