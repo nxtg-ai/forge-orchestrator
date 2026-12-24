@@ -2,6 +2,8 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
+use super::file_name::{file_in, stays_below};
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "snake_case")]
 pub enum FindingSeverity {
@@ -72,7 +74,7 @@ impl FindingManager {
     pub fn save_finding(&self, finding: &Finding) -> anyhow::Result<()> {
         let dir = self.findings_dir();
         std::fs::create_dir_all(&dir)?;
-        let path = dir.join(format!("{}.json", finding.id));
+        let path = file_in(&dir, &finding.id, "json")?;
         let content = serde_json::to_string_pretty(finding)?;
         std::fs::write(path, content)?;
         Ok(())
@@ -89,7 +91,9 @@ impl FindingManager {
             let path = entry.path();
             if path.extension().is_some_and(|ext| ext == "json") {
                 let content = std::fs::read_to_string(&path)?;
-                if let Ok(finding) = serde_json::from_str::<Finding>(&content) {
+                if let Ok(finding) = serde_json::from_str::<Finding>(&content)
+                    && stays_below(&finding.id).is_ok()
+                {
                     findings.push(finding);
                 }
             }

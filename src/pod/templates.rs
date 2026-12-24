@@ -8,10 +8,11 @@
 //! be tested without a templates directory on disk.
 
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use super::config::{Pane, PodConfig};
 use super::error::{PodError, Result};
+use crate::core::file_name::stays_below;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct PaneTemplate {
@@ -42,9 +43,15 @@ pub fn template_dir() -> Option<PathBuf> {
 }
 
 pub fn load_template(name: &str) -> Result<Option<PaneTemplate>> {
-    let Some(dir) = template_dir() else {
-        return Ok(None);
-    };
+    match template_dir() {
+        Some(dir) => load_template_from(&dir, name),
+        None => Ok(None),
+    }
+}
+
+fn load_template_from(dir: &Path, name: &str) -> Result<Option<PaneTemplate>> {
+    // A template may sit in a subfolder of the template directory, never outside it.
+    stays_below(name).map_err(|e| PodError::InvalidConfig(format!("template: {e}")))?;
     let path = dir.join(format!("{name}.yaml"));
     if !path.exists() {
         return Ok(None);
@@ -98,6 +105,39 @@ mod tests {
             template: template.map(String::from),
             task: None,
         }
+    }
+
+    #[test]
+    fn template_names_stay_in_the_template_directory() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let dir = tmp.path().join("templates");
+        std::fs::create_dir_all(dir.join("team")).unwrap();
+        for file in [
+            "outside.yaml",
+            "templates/one.yaml",
+            "templates/team/two.yaml",
+        ] {
+            std::fs::write(tmp.path().join(file), "default_command: x\n").unwrap();
+        }
+        let outside = tmp.path().join("outside");
+        for name in [
+            "../outside",
+            "team/../../outside",
+            outside.to_str().unwrap(),
+            "",
+        ] {
+            assert!(
+                matches!(
+                    load_template_from(&dir, name),
+                    Err(PodError::InvalidConfig(_))
+                ),
+                "{name:?}"
+            );
+        }
+        for name in ["one", "./one", "team/two", "./team/two"] {
+            assert!(load_template_from(&dir, name).unwrap().is_some(), "{name}");
+        }
+        assert!(load_template_from(&dir, "none").unwrap().is_none());
     }
 
     #[test]

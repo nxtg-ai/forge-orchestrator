@@ -3,6 +3,7 @@ use crate::adapters::claude::ClaudeAdapter;
 use crate::adapters::codex::CodexAdapter;
 use crate::adapters::gemini::GeminiAdapter;
 use crate::core::event::{EventLogger, EventType, ForgeEvent};
+use crate::core::file_name::file_in;
 use crate::core::knowledge::{KnowledgeEntry, KnowledgeManager};
 use crate::core::quality_gate::{self, GateResult};
 use crate::core::state::StateManager;
@@ -1103,8 +1104,9 @@ impl App {
 
         for (agent, awaiting) in &mut self.awaiting_completion {
             // Method 1: Check for signal file (instant, no timing requirements)
-            let signal_file = signals_dir.join(format!("{}.complete", awaiting.task_id));
-            if signal_file.exists() {
+            if let Ok(signal_file) = file_in(&signals_dir, &awaiting.task_id, "complete")
+                && signal_file.exists()
+            {
                 // Clean up signal file
                 std::fs::remove_file(&signal_file).ok();
                 completed.push(agent.clone());
@@ -2643,8 +2645,10 @@ fn compute_backoff_delay(attempt: u32) -> std::time::Duration {
 /// Save PTY output to .forge/results/{task_id}.txt for cross-agent verification.
 fn save_pty_result(forge_dir: &std::path::Path, task_id: &str, output: &str) {
     let results_dir = forge_dir.join("results");
-    if std::fs::create_dir_all(&results_dir).is_ok() {
-        std::fs::write(results_dir.join(format!("{task_id}.txt")), output).ok();
+    if std::fs::create_dir_all(&results_dir).is_ok()
+        && let Ok(path) = file_in(&results_dir, task_id, "txt")
+    {
+        std::fs::write(path, output).ok();
     }
 }
 
@@ -2822,6 +2826,15 @@ fn truncate_str(s: &str, max: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn save_pty_result_takes_a_plain_task_id() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        save_pty_result(tmp.path(), "T-001", "out");
+        assert!(tmp.path().join("results/T-001.txt").exists());
+        save_pty_result(tmp.path(), "../x", "out");
+        assert!(!tmp.path().join("x.txt").exists());
+    }
 
     /// Native Windows has no `SHELL`; the pane must open the user's
     /// shell (`%COMSPEC%`, else `cmd.exe`), not /bin/bash. Unix is unchanged.

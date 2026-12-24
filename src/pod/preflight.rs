@@ -16,6 +16,7 @@
 
 use super::config::{PodConfig, resolve_pod_path};
 use super::error::{PodError, Result};
+use crate::core::file_name::stays_below;
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -216,7 +217,14 @@ pub fn run(pod_scope: Option<&str>, against: Option<&Path>) -> Result<Report> {
     let mut gaps = Vec::new();
 
     for session in &sessions {
-        match resolve_pod_path(session) {
+        // `--pod` may be a path. A session read from the heartbeat script is only a name.
+        let found = match pod_scope {
+            Some(_) => resolve_pod_path(session),
+            None => stays_below(session)
+                .map_err(PodError::Other)
+                .and_then(resolve_pod_path),
+        };
+        match found {
             Ok(path) => {
                 pods_checked.push(path.clone());
                 let pod_gaps = check_pod_against_targets(&path, &targets)?;

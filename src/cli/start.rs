@@ -3,6 +3,7 @@ use crate::adapters::codex::CodexAdapter;
 use crate::adapters::gemini::GeminiAdapter;
 use crate::adapters::{ToolAdapter, execute_command_async};
 use crate::core::event::{EventLogger, EventType, ForgeEvent};
+use crate::core::file_name::file_in;
 use crate::core::state::StateManager;
 use crate::core::task::{AgentType, CompletedBySource, Task, TaskManager, TaskStatus};
 use crate::detect;
@@ -429,8 +430,9 @@ pub async fn execute(project_root: &Path, agent_filter: Option<&str>) -> anyhow:
         println!("  {} Failed tasks:", "✗".red());
         for t in &failed_tasks {
             println!("    {} {}: {}", "·".dimmed(), t.id, t.title.dimmed());
-            let result_path = forge_dir.join("results").join(format!("{}.txt", t.id));
-            if result_path.exists() {
+            if let Ok(result_path) = file_in(&forge_dir.join("results"), &t.id, "txt")
+                && result_path.exists()
+            {
                 println!(
                     "      {} {}",
                     "→".dimmed(),
@@ -1065,7 +1067,7 @@ fn fail_task(forge_dir: &Path, task: &Task) -> anyhow::Result<()> {
 fn save_result(forge_dir: &Path, task_id: &str, output: &str) -> anyhow::Result<()> {
     let results_dir = PathBuf::from(forge_dir).join("results");
     std::fs::create_dir_all(&results_dir)?;
-    std::fs::write(results_dir.join(format!("{task_id}.txt")), output)?;
+    std::fs::write(file_in(&results_dir, task_id, "txt")?, output)?;
     Ok(())
 }
 
@@ -1144,6 +1146,15 @@ pub fn load_state_for_risk_check(forge_dir: &Path) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn save_result_takes_a_plain_task_id() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        save_result(tmp.path(), "T-001", "out").unwrap();
+        assert!(tmp.path().join("results/T-001.txt").exists());
+        assert!(save_result(tmp.path(), "../x", "out").is_err());
+        assert!(!tmp.path().join("x.txt").exists());
+    }
 
     #[test]
     fn test_complete_task_records_engine_agent() {

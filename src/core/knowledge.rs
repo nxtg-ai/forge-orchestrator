@@ -4,6 +4,8 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
+use super::file_name::{file_in, stays_below};
+
 /// One entry in the knowledge base, stored as a file under `.forge/knowledge/<category>/`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct KnowledgeEntry {
@@ -97,16 +99,16 @@ impl KnowledgeManager {
 
     /// Store a knowledge entry — writes both .md and .json files
     pub fn capture(&self, entry: &KnowledgeEntry) -> anyhow::Result<()> {
-        let cat_dir = self.knowledge_dir().join(&entry.category);
+        let cat_dir = self.knowledge_dir().join(stays_below(&entry.category)?);
+        let json_path = file_in(&cat_dir, &entry.id, "json")?;
+        let md_path = file_in(&cat_dir, &entry.id, "md")?;
         std::fs::create_dir_all(&cat_dir)?;
 
         // Write JSON (machine-readable)
-        let json_path = cat_dir.join(format!("{}.json", entry.id));
         let json = serde_json::to_string_pretty(entry)?;
         std::fs::write(&json_path, json)?;
 
         // Write Markdown (human-readable)
-        let md_path = cat_dir.join(format!("{}.md", entry.id));
         let md = format_entry_markdown(entry);
         std::fs::write(&md_path, md)?;
 
@@ -115,6 +117,7 @@ impl KnowledgeManager {
 
     /// List all knowledge entries, optionally filtered by category
     pub fn list(&self, category: Option<&str>) -> anyhow::Result<Vec<KnowledgeEntry>> {
+        let category = category.map(stays_below).transpose()?;
         let knowledge_dir = self.knowledge_dir();
         if !knowledge_dir.exists() {
             return Ok(Vec::new());

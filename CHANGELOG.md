@@ -12,6 +12,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 Generated from the conventional-commit subjects merged since the last release tag (`.github/scripts/changelog.py`); CI fails if this block drifts from them.
 
 <!-- changelog:generated unreleased -->
+<!-- changelog:end -->
+
+## [1.8.6] - 2026-12-24
+
+Thanks to Jeetu SK (@JeetuSK0808) for #157 and #158, which clear the last clippy findings in the test code. With those gone, CI now runs clippy on the tests as well (#159). That makes four merged pull requests from Jeetu.
+
+<!-- changelog:generated v1.8.6 -->
 ### Fixed
 - **install:** install v1.8.5 by default (#156)
 
@@ -686,7 +693,8 @@ Forge 1.0 is the first release where you can type `forge init && forge plan --ge
 - Animated SVG banner for README
 - 51 tests (30 unit + 9 CLI + 12 MCP integration)
 
-[Unreleased]: https://github.com/nxtg-ai/forge-orchestrator/compare/v1.8.5...HEAD
+[Unreleased]: https://github.com/nxtg-ai/forge-orchestrator/compare/v1.8.6...HEAD
+[1.8.6]: https://github.com/nxtg-ai/forge-orchestrator/compare/v1.8.5...v1.8.6
 [1.8.5]: https://github.com/nxtg-ai/forge-orchestrator/compare/v1.8.4...v1.8.5
 [1.8.4]: https://github.com/nxtg-ai/forge-orchestrator/compare/v1.8.3...v1.8.4
 [1.8.3]: https://github.com/nxtg-ai/forge-orchestrator/compare/v1.8.2...v1.8.3
