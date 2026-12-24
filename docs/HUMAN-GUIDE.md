@@ -26,9 +26,9 @@ You also need:
 curl -sSL https://raw.githubusercontent.com/nxtg-ai/forge-orchestrator/main/install.sh | sh
 ```
 
-The installer installs Forge v1.8.6, the pinned release, not whichever release is newest.
+The installer installs Forge v1.8.8, the pinned release, not whichever release is newest.
 
-Verify: `forge --version` should print `forge 1.8.6`
+Verify: `forge --version` should print `forge 1.8.8`
 
 ## Step 2: Initialize Your Project
 
@@ -85,7 +85,7 @@ forge config brain openai
 forge config brain.model gpt-4.1    # fast and cheap
 ```
 
-From a project's `.env`, forge reads only `OPENAI_API_KEY`, and uses it only for its own requests to OpenAI: Codex and the other tools that forge starts do not get it. Your own key wins, from the shell first, then from `~/.forge/.env`. Forge ignores the rest of a project's `.env` and names what it ignored; put those in your shell, or in `~/.forge/.env` if they are for the tools that forge starts.
+From a project's `.env`, forge reads only `OPENAI_API_KEY`, and uses it only for its own requests to OpenAI: Codex and the other tools that forge starts do not get it. Your own key wins, from the shell first, then from `~/.forge/.env`. Forge ignores the rest of a project's `.env` and says so, by name where a name is safe to show; put those in your shell, or in `~/.forge/.env` if they are for the tools that forge starts.
 
 ## Step 5: Generate the Plan
 

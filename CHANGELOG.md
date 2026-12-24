@@ -12,14 +12,40 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 Generated from the conventional-commit subjects merged since the last release tag (`.github/scripts/changelog.py`); CI fails if this block drifts from them.
 
 <!-- changelog:generated unreleased -->
+### Fixed
+- **install:** install v1.8.8 by default (#174)
 <!-- changelog:end -->
 
 ## [1.8.8] - 2026-12-24
+
+**Security: please upgrade if you open projects that came from someone else.** Forge used to load a project's `.env` file whole. We found this ourselves. We know of no case where it was used. Details will follow in a security advisory.
+
+- **What could happen:** a `.env` in a project you got from someone else could change forge's own settings, point forge at another project on your machine, or make a program that forge starts run code from that project. An ordinary forge command in that folder was enough, and so was an AI tool that starts `forge mcp` there.
+- **What changed:** from a project's `.env`, forge now reads only `OPENAI_API_KEY`, and uses it only for its own requests to OpenAI. It ignores the rest and says so, by name where a name is safe to show.
+- **Who is affected:** anyone who runs forge in a project that came from someone else. All versions up to 1.8.7.
+- **How to upgrade:** install 1.8.8, check that `forge --version` prints it, then restart your AI tool, so that it starts the new server.
+
+**Changed behavior:**
+- Other settings in a project's `.env` no longer reach forge or the tools it starts. Put them in your shell. Settings for the tools that forge starts can also go in your own `~/.forge/.env`, which still loads whole.
+- Codex and the other tools that forge starts no longer get the OpenAI key from a project's `.env`.
+- Your own key now wins over the project's: first the shell, then `~/.forge/.env`, then the project's file. Forge says so when it uses the project's key.
+- Forge reads only the `.env` in the project folder itself, not one in a folder above it. If that file is a link out of the project, forge names the real file.
+
+**What forge still runs from a project, by design:** when you run `forge run`, `forge start` or the dashboard, forge hands the project's tasks to your agents, with the permissions stored in the project's `.forge/state.json`. Look at `agent_permissions` in that file first: `yolo` lets an agent act without asking you, and `dashboard_mode` set to `pty` does the same for every agent in the dashboard. The dashboard also runs the project's own tests and checks, and commits run the project's git hooks. Do this only in projects you trust.
 
 <!-- changelog:generated v1.8.8 -->
 <!-- changelog:end -->
 
 ## [1.8.7] - 2026-12-24
+
+**Security: please upgrade if you open projects that came from someone else.** We found these points ourselves while we checked the fix in 1.8.6. We know of no case where they were used. Details will follow in a security advisory.
+
+- **Project files behind links:** forge opens some files in a project by itself, such as `SPEC.md`, `README.md`, `package.json` and `CHANGELOG.md`, and `forge sync` writes `CLAUDE.md`, `AGENTS.md` and `ANTIGRAVITY.md`. If one of these is a link that leads out of the project, forge no longer reads or writes it. Before, such a link could make forge read a file outside the project, and pass it to the model you configured, or overwrite one when you ran `forge sync` or `forge ship`.
+- **Pod names:** a pod or tmux session name with spaces, quotes or other special characters now reaches forge's recovery hook as it is. The hook's log file always stays in `/tmp`. Before, parts of such a name could be run as a command.
+- **Who should upgrade:** anyone who runs forge in a project that came from someone else, or uses `forge pod` with a pod file that came from someone else.
+- **How to upgrade:** install 1.8.7, check that `forge --version` prints it, then restart your AI tool, so that it starts the new server.
+
+**Changed behavior:** `forge sync` and `forge ship` stop with a message that names the file, before they change anything, when a file they would write is a link out of the project. `forge plan --generate` stops when it finds such a `SPEC.md`; name the file with `--spec` if you want it read. Other such files are skipped with a note. Links that stay inside the project work as before.
 
 <!-- changelog:generated v1.8.7 -->
 ### Fixed
