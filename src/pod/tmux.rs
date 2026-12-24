@@ -400,7 +400,8 @@ fn hook_word(text: &str) -> String {
     for c in text.chars() {
         match c {
             '\'' => word.push_str(r#"'"'"'"#),
-            '#' => word.push_str("##"),
+            // `##` is a plain `#`, except before `[`, where tmux keeps both: so end the quotes there.
+            '#' => word.push_str("##\"\""),
             '"' | '\\' | '$' | '`' => word.extend(['\\', c]),
             _ => word.push(c),
         }
@@ -590,6 +591,26 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_session_name_is_quoted_for_tmux_and_the_shell() {
+        for (session, word) in [
+            ("a b", r#""a b""#),
+            ("it's", r#""it'"'"'s""#),
+            ("$(x)`y`", r#""\$(x)\`y\`""#),
+            ("#[x]", "\"##\"\"[x]\""),
+            (r#"q"\"#, r#""q\"\\""#),
+            ("", r#""""#),
+        ] {
+            let hook = forge_hook(
+                Path::new("/opt/forge"),
+                SessionHook::ClientDetached,
+                session,
+            );
+            let start = format!("run-shell '/opt/forge pod _after-detach {word} >> /tmp/");
+            assert!(hook.starts_with(&start), "{session:?}: {hook}");
+        }
+    }
+
     /// tmux and the shell both read the hook, so the check runs both: the program gets the session
     /// name as it is, as one argument, and nothing else runs.
     #[cfg(unix)]
@@ -634,6 +655,7 @@ mod tests {
             format!("x'; run-shell '{run}"),
             format!("$({run})`{run}`"),
             format!("#({run})#{{session_name}}"),
+            "#[fg=red]a#[x]##".to_string(),
             r#"q"u\o"#.to_string(),
         ];
         for session in &names {
@@ -650,6 +672,17 @@ mod tests {
             }
             assert_eq!(std::fs::read_to_string(&got).unwrap_or_default(), want);
             std::fs::remove_file(&got).unwrap();
+
+            // tmux prints the hook in its own quoting, and adoption still knows it as forge's.
+            tmux(&["set-hook", "-t", "t", "pane-died", &hook]).unwrap();
+            let shown = tmux(&["show-options", "-t", "t", "pane-died"])
+                .unwrap()
+                .stdout;
+            assert_eq!(
+                crate::pod::adopt::classify_hook(Some(&String::from_utf8_lossy(&shown))),
+                crate::pod::adopt::HookOwner::Forge,
+                "{session:?}"
+            );
         }
         assert!(!marker.exists(), "part of a session name ran as a command");
         tmux(&["kill-server"]).ok();

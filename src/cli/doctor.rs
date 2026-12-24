@@ -12,6 +12,7 @@ use colored::Colorize;
 
 use crate::brain::rule_based::RuleBasedBrain;
 use crate::core::doctor::{DoctorOptions, DoctorReport, run_doctor};
+use crate::core::file_name::project_file;
 use crate::core::governance::GovernanceChecker;
 use crate::core::release_debt::{
     DEFAULT_COMMIT_WARN_THRESHOLD, MarketplaceParse, ReleaseDebtInput, VersionSurface, evaluate,
@@ -269,7 +270,8 @@ fn collect_version_surfaces(root: &Path) -> anyhow::Result<(Vec<VersionSurface>,
                 // A lockfile lists every dependency; only the block for THIS crate is the repo's
                 // own version, so the sibling manifest supplies the package name.
                 let manifest = entry.path().with_file_name("Cargo.toml");
-                match std::fs::read_to_string(&manifest)
+                match project_file(root, manifest.strip_prefix(root)?)
+                    .and_then(|path| Ok(std::fs::read_to_string(path)?))
                     .ok()
                     .and_then(|t| parse_cargo_package_name(&t))
                 {

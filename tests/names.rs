@@ -318,17 +318,36 @@ fn a_root_file_that_links_out_of_the_project_is_left_alone() {
     for name in ["CLAUDE.md", "AGENTS.md", "ANTIGRAVITY.md"] {
         std::fs::remove_file(a.join(name)).ok();
         symlink(&outside, a.join(name)).unwrap();
+        let before = files(&a);
         let (ok, said) = forge(&["sync"]);
         assert!(!ok && said.contains(name), "{said}");
         untouched(name);
+        assert_eq!(files(&a), before, "sync stopped halfway at {name}");
         std::fs::remove_file(a.join(name)).unwrap();
     }
 
     symlink(&outside, a.join("CHANGELOG.md")).unwrap();
-    let (ok, said) = forge(&["ship"]);
-    assert!(!ok && said.contains("CHANGELOG.md"), "{said}");
-    untouched("ship");
+    for args in [&["ship"][..], &["ship", "--dry-run"]] {
+        let (ok, said) = forge(args);
+        assert!(!ok && said.contains("CHANGELOG.md"), "{said}");
+        untouched("ship");
+    }
     std::fs::remove_file(a.join("CHANGELOG.md")).unwrap();
+
+    // The release check does not take a crate's name from another project either.
+    std::fs::write(
+        a.join("Cargo.lock"),
+        "[[package]]\nname = \"x\"\nversion = \"1.0.0\"\n",
+    )
+    .unwrap();
+    let manifest = root.path().join("Cargo.toml");
+    std::fs::write(&manifest, "[package]\nname = \"x\"\nversion = \"1.0.0\"\n").unwrap();
+    symlink(&manifest, a.join("Cargo.toml")).unwrap();
+    let (_, said) = forge(&["doctor"]);
+    assert!(said.contains("cannot resolve the crate name"), "{said}");
+    for name in ["Cargo.lock", "Cargo.toml"] {
+        std::fs::remove_file(a.join(name)).unwrap();
+    }
 
     // A link that stays in the project works, and so does a file the user names.
     std::fs::remove_file(a.join("AGENTS.md")).ok();

@@ -3,6 +3,7 @@ use crate::adapters::claude::ClaudeAdapter;
 use crate::adapters::codex::CodexAdapter;
 use crate::adapters::gemini::GeminiAdapter;
 use crate::core::event::{EventLogger, EventType, ForgeEvent};
+use crate::core::file_name::project_file;
 use crate::core::state::{StateManager, TaskSummary};
 use crate::core::task::{AgentType, TaskManager, TaskStatus};
 use colored::Colorize;
@@ -23,6 +24,17 @@ pub fn execute(project_root: &Path) -> anyhow::Result<()> {
     println!("{}", "FORGE — Sync & Reconcile".bold());
     println!("{}", "=".repeat(40));
     println!();
+
+    // Before anything changes: every file step 4 writes can be written.
+    let fresh_tools = crate::detect::detect_tools();
+    for tool in fresh_tools.iter().filter(|t| t.available) {
+        match tool.agent_type {
+            AgentType::Claude => project_file(project_root, "CLAUDE.md").map(drop)?,
+            AgentType::Codex => project_file(project_root, "AGENTS.md").map(drop)?,
+            AgentType::Gemini => project_file(project_root, "ANTIGRAVITY.md").map(drop)?,
+            AgentType::Any => {}
+        }
+    }
 
     let task_mgr = TaskManager::new(&forge_dir);
     let state_mgr = StateManager::new(&forge_dir);
@@ -92,8 +104,7 @@ pub fn execute(project_root: &Path) -> anyhow::Result<()> {
         }
     }
 
-    // Step 3: Re-detect tools (picks up newly installed CLIs)
-    let fresh_tools = crate::detect::detect_tools();
+    // Step 3: Record the detected tools (picks up newly installed CLIs)
     state_mgr.update_tools(&fresh_tools)?;
 
     // Step 4: Render adapter configs for each detected tool

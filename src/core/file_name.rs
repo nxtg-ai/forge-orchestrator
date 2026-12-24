@@ -74,7 +74,8 @@ pub fn project_file(project: &Path, name: impl AsRef<Path>) -> anyhow::Result<Pa
     };
     if target_inside(&root, to_check).is_none() {
         anyhow::bail!(
-            "{} is a link that leads out of this project, or nowhere. Replace it with a real file.",
+            "{} leads out of this project, or nowhere, through a link. Replace the link with a real \
+             file or folder.",
             path.display()
         );
     }

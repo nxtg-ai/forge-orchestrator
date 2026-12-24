@@ -1,3 +1,4 @@
+use crate::core::file_name::project_file;
 use std::path::Path;
 use std::time::Instant;
 
@@ -44,8 +45,8 @@ pub fn detect_gates(project_root: &Path) -> Vec<QualityGate> {
     }
 
     // Node.js projects
-    if project_root.join("package.json").exists()
-        && let Ok(content) = std::fs::read_to_string(project_root.join("package.json"))
+    if let Ok(package_json) = project_file(project_root, "package.json")
+        && let Ok(content) = std::fs::read_to_string(package_json)
         && let Ok(pkg) = serde_json::from_str::<serde_json::Value>(&content)
     {
         let scripts = pkg.get("scripts").and_then(|s| s.as_object());
@@ -180,6 +181,19 @@ pub fn summarize_gate_failures(results: &[GateResult]) -> String {
 mod tests {
     use super::*;
     use tempfile::tempdir;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_package_json_outside_the_project_picks_no_gates() {
+        let dir = tempdir().unwrap();
+        let project = dir.path().join("p");
+        std::fs::create_dir(&project).unwrap();
+        let other = dir.path().join("package.json");
+        std::fs::write(&other, r#"{"scripts":{"test":"vitest"}}"#).unwrap();
+        std::os::unix::fs::symlink("../package.json", project.join("package.json")).unwrap();
+        assert!(detect_gates(&project).is_empty());
+        assert_eq!(detect_gates(dir.path()).len(), 1);
+    }
 
     #[test]
     fn test_detect_gates_node_project() {
