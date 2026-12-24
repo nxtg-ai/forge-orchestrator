@@ -63,6 +63,24 @@ pub fn links_stay_inside(project: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// The path of `name`, a file forge reads or writes in the project itself (`SPEC.md`, `CLAUDE.md`),
+/// or an error when a link takes it out of the project. The file does not have to exist.
+pub fn project_file(project: &Path, name: impl AsRef<Path>) -> anyhow::Result<PathBuf> {
+    let path = project.join(name);
+    let root = project.canonicalize()?;
+    let to_check = match std::fs::symlink_metadata(&path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => path.parent().unwrap_or(project),
+        _ => &path,
+    };
+    if target_inside(&root, to_check).is_none() {
+        anyhow::bail!(
+            "{} is a link that leads out of this project, or nowhere. Replace it with a real file.",
+            path.display()
+        );
+    }
+    Ok(path)
+}
+
 /// Where `path` leads, if that is inside `root`. A link to something that does not exist yet
 /// counts by the nearest folder above it that does.
 fn target_inside(root: &Path, path: &Path) -> Option<PathBuf> {
@@ -202,5 +220,35 @@ mod tests {
         std::fs::create_dir_all(&c).unwrap();
         symlink(other.join(".forge"), c.join(".forge")).unwrap();
         assert!(links_stay_inside(&c).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_project_file_is_refused_only_when_a_link_takes_it_out() {
+        use std::os::unix::fs::symlink;
+        let root = tempfile::TempDir::new().unwrap();
+        let project = root.path().join("p");
+        std::fs::create_dir_all(project.join("docs")).unwrap();
+        std::fs::write(root.path().join("other.md"), "other").unwrap();
+        std::fs::write(project.join("AGENTS.md"), "own").unwrap();
+
+        // Not there yet, a plain file, and links that stay in the project.
+        symlink("AGENTS.md", project.join("CLAUDE.md")).unwrap();
+        symlink("docs/later.md", project.join("later.md")).unwrap();
+        for name in ["SPEC.md", "AGENTS.md", "CLAUDE.md", "later.md", "docs/a.md"] {
+            assert_eq!(project_file(&project, name).unwrap(), project.join(name));
+        }
+
+        // A file outside, a file outside that does not exist, and a folder outside.
+        symlink("../other.md", project.join("SPEC.md")).unwrap();
+        symlink("../none.md", project.join("none.md")).unwrap();
+        symlink("..", project.join("up")).unwrap();
+        for name in ["SPEC.md", "none.md", "up/other.md", "up/new.md"] {
+            let error = project_file(&project, name).unwrap_err().to_string();
+            assert!(
+                error.contains("leads out of this project"),
+                "{name}: {error}"
+            );
+        }
     }
 }

@@ -1,4 +1,5 @@
 use crate::brain::{DriftScore, ForgeBrain};
+use crate::core::file_name::project_file;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
@@ -105,8 +106,15 @@ impl GovernanceChecker {
         let mut findings = Vec::new();
 
         // Check for SPEC.md
-        let spec_path = self.project_root.join("SPEC.md");
-        if !spec_path.exists() {
+        let spec_path = project_file(&self.project_root, "SPEC.md");
+        if let Err(e) = &spec_path {
+            findings.push(Finding {
+                category: "documentation".into(),
+                severity: Severity::Warning,
+                message: format!("SPEC.md was not read: {e}"),
+                suggestion: Some("Keep SPEC.md inside the project".into()),
+            });
+        } else if spec_path.is_ok_and(|path| !path.exists()) {
             findings.push(Finding {
                 category: "documentation".into(),
                 severity: Severity::Warning,
@@ -428,8 +436,8 @@ impl GovernanceChecker {
     /// Run drift detection against the project vision
     fn check_drift(&self, brain: &dyn ForgeBrain) -> Option<DriftReport> {
         // Read the spec/vision
-        let spec_path = self.project_root.join("SPEC.md");
-        let vision = if spec_path.exists() {
+        let spec_path = project_file(&self.project_root, "SPEC.md").ok();
+        let vision = if let Some(spec_path) = spec_path.filter(|path| path.exists()) {
             std::fs::read_to_string(&spec_path).ok()
         } else {
             // Try plan.md as fallback
@@ -1418,6 +1426,54 @@ mod tests {
         assert_eq!(drift.total_tasks, 1);
         // RuleBasedBrain always returns 0.0 drift
         assert_eq!(drift.vision_alignment, 0.0);
+    }
+
+    /// A brain that answers with the vision it was given.
+    struct Echo;
+    impl ForgeBrain for Echo {
+        fn decompose_plan(
+            &self,
+            _: &str,
+            _: &[crate::core::task::AgentType],
+            _: u32,
+        ) -> anyhow::Result<Vec<crate::core::task::Task>> {
+            unreachable!()
+        }
+        fn assign_task(
+            &self,
+            _: &crate::core::task::Task,
+            _: &[crate::core::task::AgentType],
+        ) -> anyhow::Result<crate::core::task::AgentType> {
+            unreachable!()
+        }
+        fn evaluate_drift(&self, _: &str, vision: &str) -> anyhow::Result<DriftScore> {
+            Ok(DriftScore {
+                score: 0.0,
+                explanation: vision.into(),
+            })
+        }
+        fn route_knowledge(&self, _: &str) -> anyhow::Result<crate::brain::KnowledgeCategory> {
+            unreachable!()
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn drift_never_gives_the_brain_a_spec_from_outside_the_project() {
+        let dir = TempDir::new().unwrap();
+        setup_initialized_project(&dir);
+        let checker = GovernanceChecker::new(dir.path());
+        let vision = || checker.check_drift(&Echo).unwrap().explanation;
+        let spec = dir.path().join("SPEC.md");
+
+        std::fs::write(&spec, "# Own spec\n").unwrap();
+        assert_eq!(vision(), "# Own spec\n");
+        std::fs::remove_file(&spec).unwrap();
+
+        let outside = TempDir::new().unwrap();
+        std::fs::write(outside.path().join("other.md"), "# Outside\n").unwrap();
+        std::os::unix::fs::symlink(outside.path().join("other.md"), &spec).unwrap();
+        assert_eq!(vision(), "# Test Plan\n", "the plan is what is left");
     }
 
     #[test]

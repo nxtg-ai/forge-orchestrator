@@ -1,4 +1,5 @@
 use crate::cli::doctor::{Preflight, release_preflight};
+use crate::core::file_name::project_file;
 use crate::core::ship;
 use colored::Colorize;
 use std::path::Path;
@@ -48,7 +49,7 @@ pub fn execute(project_root: &Path, auto: bool, dry_run: bool) -> anyhow::Result
 
     if !dry_run {
         // Append to project CHANGELOG.md if it exists
-        let changelog_path = project_root.join("CHANGELOG.md");
+        let changelog_path = project_file(project_root, "CHANGELOG.md")?;
         if changelog_path.exists() {
             let existing = std::fs::read_to_string(&changelog_path)?;
             // Insert after the first heading line

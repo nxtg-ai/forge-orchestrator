@@ -1,4 +1,5 @@
 use super::ToolAdapter;
+use crate::core::file_name::project_file;
 use crate::core::state::ForgeState;
 use crate::core::task::{AgentType, Task};
 use std::path::Path;
@@ -213,7 +214,7 @@ impl ToolAdapter for CodexAdapter {
         content.push_str("- Run tests before marking a task complete\n");
         content.push_str("- Check `.forge/state.json` for current orchestration state\n");
 
-        std::fs::write(project_root.join("AGENTS.md"), content)?;
+        std::fs::write(project_file(project_root, "AGENTS.md")?, content)?;
         Ok(())
     }
 

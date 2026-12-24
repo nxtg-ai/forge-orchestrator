@@ -255,3 +255,86 @@ fn names_with_a_space_keep_working() {
     let said = String::from_utf8_lossy(&output.stdout).into_owned();
     assert!(said.contains("all 1 target(s) covered"), "{said}");
 }
+
+/// `SPEC.md`, `CHANGELOG.md` and the files `forge sync` writes are in the project root, not below
+/// `.forge/`. One that is a link out of the project is neither read nor written.
+#[cfg(unix)]
+#[test]
+fn a_root_file_that_links_out_of_the_project_is_left_alone() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let root = projects();
+    let a = root.path().join("a");
+    let outside = root.path().join("outside.md");
+    std::fs::write(&outside, "# Outside\n\n## Build the OUTSIDE-TEXT feature\n").unwrap();
+    let forge = |args: &[&str]| {
+        // `claude`, `codex` and `agy` that do nothing, so that sync writes all three files.
+        let bin = root.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        for tool in ["claude", "codex", "agy"] {
+            std::fs::write(bin.join(tool), "#!/bin/sh\necho 1.0.0\n").unwrap();
+            let mode = std::fs::Permissions::from_mode(0o755);
+            std::fs::set_permissions(bin.join(tool), mode).unwrap();
+        }
+        let output = common::forge()
+            .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+            .env("HOME", root.path().join("home"))
+            .args(["--project", a.to_str().unwrap()])
+            .args(args)
+            .output()
+            .unwrap();
+        let said = [output.stdout, output.stderr].concat();
+        let said = String::from_utf8_lossy(&said).into_owned();
+        (output.status.success(), said)
+    };
+    let untouched = |after: &str| {
+        let text = std::fs::read_to_string(&outside).unwrap();
+        assert!(text.ends_with("OUTSIDE-TEXT feature\n") && text.starts_with("# Outside"));
+        for (path, content) in files(&a.join(".forge")) {
+            let content = String::from_utf8_lossy(&content).into_owned();
+            assert!(!content.contains("OUTSIDE-TEXT"), "{after}: {path:?}");
+        }
+    };
+
+    // The first link is found on its own; each command then meets only the link it opens.
+    symlink(&outside, a.join("SPEC.md")).unwrap();
+    let health = call(&a, "forge_get_health", json!({})).unwrap();
+    assert!(health.contains("SPEC.md was not read"), "{health}");
+    let drift = call(&a, "forge_check_drift", json!({})).unwrap();
+    assert!(!drift.contains("OUTSIDE-TEXT"), "{drift}");
+    let (ok, said) = forge(&["plan", "--generate"]);
+    assert!(!ok && said.contains("--spec"), "{said}");
+    untouched("plan with SPEC.md");
+    std::fs::remove_file(a.join("SPEC.md")).unwrap();
+
+    std::fs::create_dir(a.join("docs")).unwrap();
+    for name in ["README.md", "NOTES.md", "go.mod", "docs/more.md"] {
+        symlink(&outside, a.join(name)).unwrap();
+        let (_, said) = forge(&["plan", "--generate"]);
+        assert!(said.contains("Skipped") && said.contains(name), "{said}");
+        untouched(name);
+        std::fs::remove_file(a.join(name)).unwrap();
+    }
+
+    for name in ["CLAUDE.md", "AGENTS.md", "ANTIGRAVITY.md"] {
+        std::fs::remove_file(a.join(name)).ok();
+        symlink(&outside, a.join(name)).unwrap();
+        let (ok, said) = forge(&["sync"]);
+        assert!(!ok && said.contains(name), "{said}");
+        untouched(name);
+        std::fs::remove_file(a.join(name)).unwrap();
+    }
+
+    symlink(&outside, a.join("CHANGELOG.md")).unwrap();
+    let (ok, said) = forge(&["ship"]);
+    assert!(!ok && said.contains("CHANGELOG.md"), "{said}");
+    untouched("ship");
+    std::fs::remove_file(a.join("CHANGELOG.md")).unwrap();
+
+    // A link that stays in the project works, and so does a file the user names.
+    std::fs::remove_file(a.join("AGENTS.md")).ok();
+    symlink("CLAUDE.md", a.join("AGENTS.md")).unwrap();
+    let (ok, said) = forge(&["sync"]);
+    assert!(ok, "{said}");
+    let (ok, said) = forge(&["plan", "--generate", "--spec", outside.to_str().unwrap()]);
+    assert!(ok, "{said}");
+}

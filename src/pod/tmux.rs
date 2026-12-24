@@ -370,14 +370,43 @@ impl SessionHook {
 /// The `pod ` infix is the exact discriminator [`crate::pod::adopt::classify_hook`] keys on: cosmux
 /// invokes `<exe> _pane-recover`, forge invokes `<exe> pod _pane-recover`, so ownership is readable
 /// straight off the hook string with no separate marker.
+///
+/// A session name is free text: it is quoted as an argument, and only its plain characters go into
+/// the name of the log file.
 pub fn forge_hook(exe: &Path, kind: SessionHook, session: &str) -> String {
+    let log_name = session.replace(|c| !is_plain(c), "_");
     format!(
-        "run-shell '{} pod {} {} >> /tmp/forge-pod-{}.log 2>&1'",
-        exe.display(),
+        "run-shell '{} pod {} {} >> /tmp/forge-pod-{log_name}.log 2>&1'",
+        hook_word(&exe.to_string_lossy()),
         kind.subcommand(),
-        session,
-        session
+        hook_word(session),
     )
+}
+
+/// Letters, digits, `-` and `_`: no meaning to tmux, to a shell or in a path.
+fn is_plain(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, '-' | '_')
+}
+
+/// `text` as one word of the shell command inside `run-shell '…'`.
+///
+/// Two readers come before the program: tmux ends its string at `'` and expands `#`, and the shell
+/// expands `"`, `\`, `$` and `` ` `` inside the double quotes used here.
+fn hook_word(text: &str) -> String {
+    if !text.is_empty() && text.chars().all(|c| is_plain(c) || matches!(c, '/' | '.')) {
+        return text.to_string();
+    }
+    let mut word = String::from("\"");
+    for c in text.chars() {
+        match c {
+            '\'' => word.push_str(r#"'"'"'"#),
+            '#' => word.push_str("##"),
+            '"' | '\\' | '$' | '`' => word.extend(['\\', c]),
+            _ => word.push(c),
+        }
+    }
+    word.push('"');
+    word
 }
 
 impl Tmux {
@@ -541,5 +570,88 @@ mod tests {
             redirected.contains("forge-test-socket"),
             "tests must reach a private server: {redirected}"
         );
+    }
+
+    #[test]
+    fn a_plain_session_keeps_the_hook_it_always_had() {
+        assert_eq!(
+            forge_hook(Path::new("/opt/forge"), SessionHook::PaneDied, "my-pod_1"),
+            "run-shell '/opt/forge pod _pane-recover my-pod_1 >> /tmp/forge-pod-my-pod_1.log 2>&1'"
+        );
+    }
+
+    #[test]
+    fn the_log_name_holds_only_plain_characters() {
+        for session in ["../../home/x/file", "a b", "a;b", "a'b", "$(id)", "x\ny"] {
+            let hook = forge_hook(Path::new("/opt/forge"), SessionHook::PaneDied, session);
+            let log = hook.rsplit_once(" >> /tmp/forge-pod-").unwrap().1;
+            let name = log.strip_suffix(".log 2>&1'").unwrap();
+            assert!(name.chars().all(is_plain), "{session:?}: {name}");
+        }
+    }
+
+    /// tmux and the shell both read the hook, so the check runs both: the program gets the session
+    /// name as it is, as one argument, and nothing else runs.
+    #[cfg(unix)]
+    #[test]
+    fn a_session_name_reaches_the_program_as_one_argument() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::TempDir::new().unwrap();
+        let tmux = |args: &[&str]| {
+            Command::new("tmux")
+                .args([
+                    "-S",
+                    dir.path().join("s").to_str().unwrap(),
+                    "-f",
+                    "/dev/null",
+                ])
+                .args(args)
+                .output()
+        };
+        if !tmux(&["new-session", "-d", "-s", "t", "sleep 60"]).is_ok_and(|o| o.status.success()) {
+            eprintln!("tmux not available: skipped");
+            return;
+        }
+        // A space in the program path, too.
+        let exe = dir.path().join("a program");
+        let marker = dir.path().join("ran");
+        std::fs::write(
+            &exe,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$#\" \"$@\" > '{}/got'\n",
+                dir.path().display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let run = format!("touch {}", marker.display());
+        let names = [
+            "plain".to_string(),
+            "Release Notes".to_string(),
+            "it's".to_string(),
+            format!("x; {run}; y"),
+            format!("x'; run-shell '{run}"),
+            format!("$({run})`{run}`"),
+            format!("#({run})#{{session_name}}"),
+            r#"q"u\o"#.to_string(),
+        ];
+        for session in &names {
+            let hook = forge_hook(&exe, SessionHook::PaneDied, session);
+            let out = tmux(&["if-shell", "-F", "1", &hook]).unwrap();
+            assert!(out.status.success(), "{session:?}: {out:?}");
+            let got = dir.path().join("got");
+            let start = std::time::Instant::now();
+            let want = format!("3\npod\n_pane-recover\n{session}\n");
+            while std::fs::read_to_string(&got).unwrap_or_default() != want
+                && start.elapsed().as_secs() < 10
+            {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            assert_eq!(std::fs::read_to_string(&got).unwrap_or_default(), want);
+            std::fs::remove_file(&got).unwrap();
+        }
+        assert!(!marker.exists(), "part of a session name ran as a command");
+        tmux(&["kill-server"]).ok();
     }
 }
