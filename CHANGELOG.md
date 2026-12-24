@@ -14,6 +14,9 @@ Generated from the conventional-commit subjects merged since the last release ta
 <!-- changelog:generated unreleased -->
 ### Fixed
 - **install:** install v1.8.8 by default (#174)
+
+### Documentation
+- say what file locking does, and no more (#175)
 <!-- changelog:end -->
 
 ## [1.8.8] - 2026-12-24

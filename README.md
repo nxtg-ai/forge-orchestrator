@@ -86,7 +86,6 @@ Gemini CLI:   3 test/doc tasks   → completed   (pre-1.6.1 adapter)
 Result: 5,306 lines of working code
         10 auto-committed git entries
         13 Python files (CLI + tests)
-        Zero file conflicts
 ```
 
 Three companies. Three tools. One orchestrator. One command:
