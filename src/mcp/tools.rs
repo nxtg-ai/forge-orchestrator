@@ -243,16 +243,16 @@ pub fn handle_set_project(args: &Value) -> Result<std::path::PathBuf, CallToolRe
 
 /// Dispatch a tool call to the appropriate handler
 pub fn call_tool(name: &str, args: &Value, project_root: &Path) -> CallToolResult {
+    if let Err(e) = crate::core::file_name::links_stay_inside(project_root) {
+        return CallToolResult::error(e.to_string());
+    }
+
     let forge_dir = project_root.join(".forge");
 
     if !forge_dir.exists() {
         return CallToolResult::error(
             "Forge is not initialized. Run `forge init` in this project first.",
         );
-    }
-
-    if let Err(e) = crate::core::file_name::links_stay_inside(project_root) {
-        return CallToolResult::error(e.to_string());
     }
 
     tracing::debug!(tool = name, "MCP tool call");

@@ -184,6 +184,7 @@ fn record_task_recovery(session: &str, task_id: &str, pane: &DeadPane) -> anyhow
         // The pane is not inside a forge project; the binding is inert, not an error.
         return Ok(());
     }
+    crate::core::file_name::links_stay_inside(std::path::Path::new(&pane.cwd))?;
 
     let logger = crate::core::event::EventLogger::new(&forge_dir);
     let event = crate::core::event::ForgeEvent::new(

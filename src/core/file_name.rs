@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 /// The path `<dir>/<name>.<ext>`, or an error when `name` is not a plain name.
@@ -23,10 +24,11 @@ pub fn plain(name: &str) -> anyhow::Result<&str> {
 }
 
 /// `name` itself when it names one folder: a knowledge category. Looser than [`plain`], because a
-/// folder made by hand may be called "release notes".
+/// folder made by hand may be called "release notes" or ".team-notes".
 pub fn folder(name: &str) -> anyhow::Result<&str> {
     let bad = |c: char| matches!(c, '/' | '\\' | ':') || c.is_control();
-    if name.trim().is_empty() || name.starts_with('.') || name.chars().any(bad) {
+    // Only dots and spaces: `.` and `..`, also as Windows reads them (`.. `).
+    if name.trim_matches(['.', ' ']).is_empty() || name.chars().any(bad) {
         anyhow::bail!("invalid category {name:?}: use the name of one folder");
     }
     Ok(name)
@@ -35,40 +37,52 @@ pub fn folder(name: &str) -> anyhow::Result<&str> {
 /// Refuses a project whose `.forge/` is, or holds, a link that leads out of the project.
 ///
 /// Forge reads and writes many fixed and computed names below `.forge/`, and a link among them
-/// (a cloned project can carry one) would take any of those somewhere else. No `.forge/` is fine.
+/// (a cloned project can carry one) would take any of those somewhere else. The folder an allowed
+/// link points to is searched too. What cannot be read is refused. No `.forge/` is fine.
 pub fn links_stay_inside(project: &Path) -> anyhow::Result<()> {
     let forge_dir = project.join(".forge");
-    if std::fs::symlink_metadata(&forge_dir).is_err() {
-        return Ok(());
-    }
+    match std::fs::symlink_metadata(&forge_dir) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        found => found?,
+    };
     let root = project.canonicalize()?;
-    check_link(&root, &forge_dir)?;
-    let mut folders = vec![forge_dir];
-    while let Some(folder) = folders.pop() {
-        let Ok(entries) = std::fs::read_dir(&folder) else {
-            continue; // not a folder, or not readable: nothing below it can be followed
+    let mut to_check = vec![forge_dir];
+    let mut searched = HashSet::new();
+    while let Some(path) = to_check.pop() {
+        let Some(target) = target_inside(&root, &path) else {
+            anyhow::bail!(
+                "{} is a link that leads out of this project. Replace it with a real file or \
+                 folder, or use --project with the project it belongs to.",
+                path.display()
+            );
         };
-        for entry in entries.flatten() {
+        if !target.is_dir() || !searched.insert(target) {
+            continue;
+        }
+        let entries = std::fs::read_dir(&path)
+            .map_err(|e| anyhow::anyhow!("cannot check {} for links: {e}", path.display()))?;
+        for entry in entries {
+            let entry = entry?;
             let kind = entry.file_type()?;
-            if kind.is_symlink() {
-                check_link(&root, &entry.path())?;
-            } else if kind.is_dir() {
-                folders.push(entry.path());
+            if kind.is_symlink() || kind.is_dir() {
+                to_check.push(entry.path());
             }
         }
     }
     Ok(())
 }
 
-fn check_link(root: &Path, path: &Path) -> anyhow::Result<()> {
-    if !path.canonicalize().is_ok_and(|p| p.starts_with(root)) {
-        anyhow::bail!(
-            "{} is a link that leads out of this project (or nowhere). Replace it with a real file \
-             or folder, or use --project with the project it belongs to.",
-            path.display()
-        );
-    }
-    Ok(())
+/// Where `path` leads, if that is inside `root`. A link to a file that does not exist counts by the
+/// folder the file would be in.
+fn target_inside(root: &Path, path: &Path) -> Option<PathBuf> {
+    let target = path.canonicalize().ok().or_else(|| {
+        let link = path.parent()?.join(std::fs::read_link(path).ok()?);
+        let missing = link.parent()?.canonicalize().ok()?.join(link.file_name()?);
+        std::fs::symlink_metadata(&missing)
+            .is_err()
+            .then_some(missing)
+    })?;
+    target.starts_with(root).then_some(target)
 }
 
 #[cfg(test)]
@@ -109,11 +123,17 @@ mod tests {
 
     #[test]
     fn a_category_is_one_folder() {
-        for name in ["research", "uncategorized", "release notes", "my_notes.v2"] {
+        for name in [
+            "research",
+            "uncategorized",
+            "release notes",
+            "my_notes.v2",
+            ".team-notes",
+        ] {
             assert_eq!(folder(name).unwrap(), name);
         }
         for name in [
-            "", " ", ".", "..", ".x", "../x", "a/b", "/abs", "a\\b", "C:x", "a\0b",
+            "", " ", ".", "..", "...", ".. ", "../x", "a/b", "/abs", "a\\b", "C:x", "a\0b",
         ] {
             assert!(folder(name).is_err(), "{name:?}");
         }
@@ -145,6 +165,24 @@ mod tests {
             assert!(links_stay_inside(&project).is_err(), "{link}");
             std::fs::remove_file(forge.join(link)).unwrap();
         }
+        links_stay_inside(&project).unwrap();
+
+        // Behind an allowed link: the folder it points to holds a link that leads out.
+        symlink(other.join(".forge"), project.join("docs/deep")).unwrap();
+        assert!(links_stay_inside(&project).is_err());
+        std::fs::remove_file(project.join("docs/deep")).unwrap();
+
+        // Links that go round, and a link to a file that is not there yet, stay inside.
+        symlink(&forge, forge.join("knowledge/round")).unwrap();
+        std::fs::create_dir_all(forge.join("tasks")).unwrap();
+        symlink("T-001.json", forge.join("tasks/T-001.md")).unwrap();
+        links_stay_inside(&project).unwrap();
+
+        // Two links in a row, the second one out and to nothing.
+        symlink(tmp.path().join("missing"), forge.join("tasks/x")).unwrap();
+        symlink("x", forge.join("tasks/y")).unwrap();
+        assert!(links_stay_inside(&project).is_err());
+        std::fs::remove_file(forge.join("tasks/x")).unwrap();
         links_stay_inside(&project).unwrap();
 
         let c = tmp.path().join("c");

@@ -114,12 +114,14 @@ fn task_id_must_be_a_plain_name() {
             assert!(reply.is_err(), "{tool} accepted {id:?}: {reply:?}");
         }
         // PATH holds no agent CLI, so nothing can start even if the id were accepted.
-        common::forge()
+        let output = common::forge()
             .env("PATH", "/nonexistent")
             .args(["--project", a.to_str().unwrap(), "run", "--task", id])
             .args(["--agent", "claude"])
             .output()
             .unwrap();
+        let said = String::from_utf8(output.stdout).unwrap();
+        assert!(said.contains("not found"), "forge run {id:?}: {said}");
     }
     assert_eq!(files(root.path()), before, "a refused id changed a file");
 }
