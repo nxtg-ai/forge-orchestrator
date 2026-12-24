@@ -7,9 +7,6 @@ use std::path::PathBuf;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    // Load .env from CWD first (default dotenvy behavior)
-    dotenvy::dotenv().ok();
-
     // Initialize tracing — only active when RUST_LOG is set.
     // Writes to stderr by default; also writes to .forge/debug.log when active.
     init_tracing();
@@ -35,12 +32,13 @@ async fn main() -> anyhow::Result<()> {
         .canonicalize()
         .unwrap_or_else(|_| PathBuf::from(&raw_project));
 
-    // Also try loading .env from the project root (for --project /other/dir usage)
-    dotenvy::from_path(project_root.join(".env")).ok();
-    // And from forge's own config dir (~/.forge/.env)
+    // The user's own settings load whole. What the shell has set stays.
     if let Ok(home) = std::env::var("HOME") {
         dotenvy::from_path(PathBuf::from(&home).join(".forge").join(".env")).ok();
     }
+    // Everything in forge's environment reaches the programs it starts, so a project's `.env` is
+    // never loaded into it. See `openai_key` for the one value forge reads from there.
+    forge_orchestrator::brain::project_env::name_ignored(&project_root);
 
     // `mcp` checks on every call, so the client gets the reason. `pod` and `uninstall` do not work
     // on this project's `.forge/` files.

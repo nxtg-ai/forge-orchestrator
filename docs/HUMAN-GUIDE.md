@@ -85,6 +85,8 @@ forge config brain openai
 forge config brain.model gpt-4.1    # fast and cheap
 ```
 
+From a project's `.env`, forge reads only `OPENAI_API_KEY`, and uses it only for its own requests to OpenAI: Codex and the other tools that forge starts do not get it. Your own key wins, from the shell first, then from `~/.forge/.env`. Forge ignores the rest of a project's `.env` and names what it ignored; put other settings in your shell or in `~/.forge/.env`.
+
 ## Step 5: Generate the Plan
 
 ```bash

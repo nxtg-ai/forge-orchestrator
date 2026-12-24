@@ -1,5 +1,6 @@
 use crate::brain::ForgeBrain;
 use crate::brain::openai::OpenAIBrain;
+use crate::brain::project_env::openai_key;
 use crate::brain::rule_based::RuleBasedBrain;
 use crate::core::event::{EventLogger, EventType, ForgeEvent};
 use crate::core::file_name::project_file;
@@ -167,7 +168,7 @@ fn generate_plan(
         "openai" => {
             let model = state.brain.model.as_deref().unwrap_or("gpt-4.1");
             println!("  {} Using OpenAI brain (model: {model})", "→".cyan());
-            Box::new(OpenAIBrain::new(model))
+            Box::new(OpenAIBrain::new(model, openai_key(project_root)))
         }
         _ => {
             println!("  {} Using rule-based brain", "→".cyan());
