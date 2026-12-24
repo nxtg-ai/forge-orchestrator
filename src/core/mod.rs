@@ -9,6 +9,9 @@ pub mod doctor;
 /// Append-only event log (`.forge/events.jsonl`) for audit trails.
 #[warn(missing_docs)]
 pub mod event;
+/// Turns an id or a category into a file name inside a `.forge/` directory.
+#[doc(hidden)]
+pub mod file_name;
 /// UAT finding capture and severity classification.
 #[doc(hidden)]
 pub mod finding;

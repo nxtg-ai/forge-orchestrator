@@ -8,7 +8,7 @@
 //! be tested without a templates directory on disk.
 
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::path::{Component, Path, PathBuf};
 
 use super::config::{Pane, PodConfig};
 use super::error::{PodError, Result};
@@ -45,6 +45,16 @@ pub fn load_template(name: &str) -> Result<Option<PaneTemplate>> {
     let Some(dir) = template_dir() else {
         return Ok(None);
     };
+    // A template may sit in a subfolder of the template directory, never outside it.
+    if name.is_empty()
+        || !Path::new(name)
+            .components()
+            .all(|c| matches!(c, Component::Normal(_)))
+    {
+        return Err(PodError::InvalidConfig(format!(
+            "template name {name:?} is not inside the template directory"
+        )));
+    }
     let path = dir.join(format!("{name}.yaml"));
     if !path.exists() {
         return Ok(None);
@@ -98,6 +108,18 @@ mod tests {
             template: template.map(String::from),
             task: None,
         }
+    }
+
+    #[test]
+    fn template_names_stay_in_the_template_directory() {
+        for name in ["../x", "a/../../x", "/x", "", ".."] {
+            assert!(
+                matches!(load_template(name), Err(PodError::InvalidConfig(_))),
+                "{name:?}"
+            );
+        }
+        assert!(load_template("no-such-template").unwrap().is_none());
+        assert!(load_template("team/no-such-template").unwrap().is_none());
     }
 
     #[test]

@@ -3,6 +3,7 @@ use crate::adapters::codex::CodexAdapter;
 use crate::adapters::gemini::GeminiAdapter;
 use crate::adapters::{ToolAdapter, execute_command_async};
 use crate::core::event::{EventLogger, EventType, ForgeEvent};
+use crate::core::file_name::file_in;
 use crate::core::state::StateManager;
 use crate::core::task::{AgentType, CompletedBySource, Task, TaskManager, TaskStatus};
 use crate::tui::app::commit_type_for_task;
@@ -112,7 +113,7 @@ pub async fn execute(project_root: &Path, task_id: &str, agent_name: &str) -> an
     // Save result
     let results_dir = forge_dir.join("results");
     std::fs::create_dir_all(&results_dir)?;
-    std::fs::write(results_dir.join(format!("{task_id}.txt")), &result.output)?;
+    std::fs::write(file_in(&results_dir, task_id, "txt")?, &result.output)?;
 
     // Update task status based on result
     if result.success {

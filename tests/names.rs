@@ -1,0 +1,197 @@
+//! Ids and categories are plain names. Anything else is refused by every tool and command that
+//! uses one, and the ids and categories of existing projects keep working.
+#![allow(deprecated)]
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+use serde_json::{Value, json};
+use tempfile::TempDir;
+
+mod common;
+
+/// Two initialized projects next to each other: `a`, which the tests talk to, and `b`.
+fn projects() -> TempDir {
+    let root = TempDir::new().unwrap();
+    for name in ["a", "b"] {
+        let dir = root.path().join(name);
+        std::fs::create_dir(&dir).unwrap();
+        common::git()
+            .arg("init")
+            .current_dir(&dir)
+            .output()
+            .unwrap();
+        common::forge()
+            .args(["--project", dir.to_str().unwrap(), "init", "--name", name])
+            .assert()
+            .success();
+    }
+    call(
+        &root.path().join("b"),
+        "forge_capture_knowledge",
+        json!({"title": "note", "content": "ONLY-IN-B", "category": "research"}),
+    )
+    .unwrap();
+    call(
+        &root.path().join("b"),
+        "forge_create_task",
+        json!({"title": "task", "description": "ONLY-IN-B"}),
+    )
+    .unwrap();
+    root
+}
+
+/// One tool call to a server bound to `project`: the text, as `Err` when the tool refused.
+fn call(project: &Path, tool: &str, arguments: Value) -> Result<String, String> {
+    let init = json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}});
+    let request = json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+        "params": {"name": tool, "arguments": arguments}});
+    let output = common::forge()
+        .args(["--project", project.to_str().unwrap(), "mcp"])
+        .write_stdin(format!("{init}\n{request}\n"))
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let reply: Value = serde_json::from_str(stdout.lines().last().unwrap()).unwrap();
+    let result = &reply["result"];
+    let text = result["content"][0]["text"].as_str().unwrap().to_string();
+    if result["isError"] == true {
+        Err(text)
+    } else {
+        Ok(text)
+    }
+}
+
+/// Every file under `dir` with its content.
+fn files(dir: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+    let mut found = BTreeMap::new();
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            found.extend(files(&path));
+        } else {
+            found.insert(path.clone(), std::fs::read(&path).unwrap());
+        }
+    }
+    found
+}
+
+#[test]
+fn knowledge_category_must_be_a_plain_name() {
+    let root = projects();
+    let a = root.path().join("a");
+    let other = root.path().join("b/.forge/knowledge/research");
+    for category in [
+        "../../../b/.forge/knowledge/research",
+        other.to_str().unwrap(),
+        "..",
+        ".",
+        "",
+    ] {
+        let reply = call(&a, "forge_get_knowledge", json!({"category": category}));
+        assert!(reply.is_err(), "{category:?} was accepted: {reply:?}");
+    }
+}
+
+#[test]
+fn task_id_must_be_a_plain_name() {
+    let root = projects();
+    let a = root.path().join("a");
+    let before = files(root.path());
+    let other = root.path().join("b/.forge/tasks/T-001");
+    for id in ["../../../b/.forge/tasks/T-001", other.to_str().unwrap()] {
+        for (tool, arguments) in [
+            (
+                "forge_claim_task",
+                json!({"task_id": id, "agent": "claude"}),
+            ),
+            (
+                "forge_complete_task",
+                json!({"task_id": id, "result_summary": "x"}),
+            ),
+        ] {
+            let reply = call(&a, tool, arguments);
+            assert!(reply.is_err(), "{tool} accepted {id:?}: {reply:?}");
+        }
+        // PATH holds no agent CLI, so nothing can start even if the id were accepted.
+        common::forge()
+            .env("PATH", "/nonexistent")
+            .args(["--project", a.to_str().unwrap(), "run", "--task", id])
+            .args(["--agent", "claude"])
+            .output()
+            .unwrap();
+    }
+    assert_eq!(files(root.path()), before, "a refused id changed a file");
+}
+
+#[test]
+fn a_stored_task_with_another_kind_of_id_is_left_alone() {
+    let root = projects();
+    let a = root.path().join("a");
+    let stored = std::fs::read_to_string(root.path().join("b/.forge/tasks/T-001.json")).unwrap();
+    let mut task: Value = serde_json::from_str(&stored).unwrap();
+    task["id"] = json!("../../../outside");
+    std::fs::write(a.join(".forge/tasks/T-900.json"), task.to_string()).unwrap();
+    let before = files(root.path());
+
+    for (tool, arguments) in [
+        (
+            "forge_claim_task",
+            json!({"task_id": "T-900", "agent": "claude"}),
+        ),
+        ("forge_complete_task", json!({"task_id": "T-900"})),
+    ] {
+        let reply = call(&a, tool, arguments);
+        assert!(reply.is_err(), "{tool} accepted the stored id: {reply:?}");
+    }
+    assert_eq!(files(root.path()), before);
+
+    let listed = call(&a, "forge_get_tasks", json!({})).unwrap();
+    assert!(!listed.contains("outside"), "{listed}");
+}
+
+#[test]
+fn names_that_existing_projects_use_keep_working() {
+    let root = projects();
+    let b = root.path().join("b");
+    call(
+        &b,
+        "forge_claim_task",
+        json!({"task_id": "T-001", "agent": "claude"}),
+    )
+    .unwrap();
+    call(
+        &b,
+        "forge_complete_task",
+        json!({"task_id": "T-001", "result_summary": "ok"}),
+    )
+    .unwrap();
+
+    // The four named categories, the one forge files unknown ones under, and a folder made by hand.
+    let research = b.join(".forge/knowledge/research");
+    for category in [
+        "decisions",
+        "learnings",
+        "patterns",
+        "uncategorized",
+        "my_notes.v2",
+    ] {
+        let dir = b.join(".forge/knowledge").join(category);
+        std::fs::create_dir_all(&dir).unwrap();
+        for file in std::fs::read_dir(&research).unwrap() {
+            let file = file.unwrap();
+            std::fs::copy(file.path(), dir.join(file.file_name())).unwrap();
+        }
+    }
+    for category in [
+        "research",
+        "decisions",
+        "learnings",
+        "patterns",
+        "uncategorized",
+        "my_notes.v2",
+    ] {
+        let reply = call(&b, "forge_get_knowledge", json!({"category": category})).unwrap();
+        assert!(reply.contains("ONLY-IN-B"), "{category}: {reply}");
+    }
+}

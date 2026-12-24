@@ -2,6 +2,8 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
+use super::file_name::{file_in, plain};
+
 /// The lifecycle phase a task belongs to.
 ///
 /// Tasks progress through phases: Build -> Verify -> Fix (if needed) -> UAT -> Ship.
@@ -296,22 +298,24 @@ impl Task {
             },
         );
 
-        let path = tasks_dir.join(format!("{}.md", self.id));
+        let path = file_in(&tasks_dir, &self.id, "md")?;
         write_atomic(&path, content.as_bytes())
     }
 
     /// Read task from a JSON sidecar file
     pub fn read_from_json(forge_dir: &Path, task_id: &str) -> anyhow::Result<Self> {
-        let path = forge_dir.join("tasks").join(format!("{task_id}.json"));
+        let path = file_in(&forge_dir.join("tasks"), task_id, "json")?;
         let content = std::fs::read_to_string(path)?;
-        Ok(serde_json::from_str(&content)?)
+        let task: Self = serde_json::from_str(&content)?;
+        plain(&task.id)?;
+        Ok(task)
     }
 
     /// Write task JSON sidecar for machine parsing
     pub fn write_json(&self, forge_dir: &Path) -> anyhow::Result<()> {
         let tasks_dir = forge_dir.join("tasks");
         std::fs::create_dir_all(&tasks_dir)?;
-        let path = tasks_dir.join(format!("{}.json", self.id));
+        let path = file_in(&tasks_dir, &self.id, "json")?;
         let content = serde_json::to_string_pretty(self)?;
         write_atomic(&path, content.as_bytes())
     }
@@ -363,23 +367,24 @@ impl TaskManager {
             anyhow::bail!("task {} already exists", task.id);
         }
         if let Err(e) = task.write_json(&self.forge_dir) {
-            let _ = std::fs::remove_file(self.json_path(&task.id));
+            let _ = std::fs::remove_file(self.json_path(&task.id)?);
             return Err(e);
         }
         task.write_to_file(&self.forge_dir)
     }
 
-    fn json_path(&self, id: &str) -> PathBuf {
-        self.forge_dir.join("tasks").join(format!("{id}.json"))
+    fn json_path(&self, id: &str) -> anyhow::Result<PathBuf> {
+        file_in(&self.forge_dir.join("tasks"), id, "json")
     }
 
     /// Claim `tasks/<id>.json` with an exclusive create. `Ok(false)` means the id is taken.
     fn reserve_id(&self, id: &str) -> anyhow::Result<bool> {
+        let path = self.json_path(id)?;
         std::fs::create_dir_all(self.forge_dir.join("tasks"))?;
         match std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
-            .open(self.json_path(id))
+            .open(path)
         {
             Ok(_) => Ok(true),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
@@ -387,7 +392,8 @@ impl TaskManager {
         }
     }
 
-    /// List all tasks from JSON files on disk, sorted by ID.
+    /// List all tasks from JSON files on disk, sorted by ID. A file whose task id is not a plain
+    /// name (letters, digits, `-`, `_` and `.`) is skipped, like a file that does not parse.
     pub fn list_tasks(&self) -> anyhow::Result<Vec<Task>> {
         let tasks_dir = self.forge_dir.join("tasks");
         if !tasks_dir.exists() {
@@ -401,6 +407,10 @@ impl TaskManager {
             if path.extension().is_some_and(|ext| ext == "json") {
                 let content = std::fs::read_to_string(&path)?;
                 if let Ok(task) = serde_json::from_str::<Task>(&content) {
+                    if let Err(e) = plain(&task.id) {
+                        tracing::warn!("skipped {}: {e}", path.display());
+                        continue;
+                    }
                     tasks.push(task);
                 }
             }
@@ -443,7 +453,7 @@ impl TaskManager {
             if self.reserve_id(&id)? {
                 let task = Task::new(id, title, description);
                 if let Err(e) = task.write_json(&self.forge_dir) {
-                    let _ = std::fs::remove_file(self.json_path(&task.id));
+                    let _ = std::fs::remove_file(self.json_path(&task.id)?);
                     return Err(e);
                 }
                 task.write_to_file(&self.forge_dir)?;
