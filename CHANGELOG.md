@@ -16,6 +16,7 @@ Generated from the conventional-commit subjects merged since the last release ta
 - **install:** install v1.8.8 by default (#174)
 
 ### Documentation
+- **readme:** quickstart pins forge-ui v3.5.18 (#178)
 - say what file locking does, and no more (#175)
 <!-- changelog:end -->
 
