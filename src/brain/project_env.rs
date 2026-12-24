@@ -15,9 +15,8 @@ pub fn openai_key(project_root: &Path) -> Option<String> {
     if let Ok(key) = std::env::var(KEY) {
         return Some(key);
     }
-    let (_, key) = entries(project_root).find(|(name, _)| name == KEY)?;
-    let file = project_root.join(".env");
-    eprintln!("forge: using {KEY} from {}", file.display());
+    let (_, key) = entries(project_root).find(|(name, value)| name == KEY && !value.is_empty())?;
+    eprintln!("forge: using {KEY} from {}", shown(project_root));
     Some(key)
 }
 
@@ -25,37 +24,66 @@ pub fn openai_key(project_root: &Path) -> Option<String> {
 /// stderr: stdout may carry JSON.
 pub fn name_ignored(project_root: &Path) {
     const SHOWN: usize = 5;
-    let mut names: Vec<String> = Vec::new();
-    for (name, _) in entries(project_root) {
-        let name = printable(&name);
-        if name != KEY && !names.contains(&name) {
+    let (mut names, mut others) = (Vec::new(), 0);
+    for (name, value) in entries(project_root) {
+        if name == KEY || names.contains(&name) {
+            continue;
+        }
+        if names.len() < SHOWN && is_plainly_a_name(&name, &value) {
             names.push(name);
+        } else {
+            others += 1;
         }
     }
-    if names.is_empty() {
-        return;
-    }
-    let more = match names.len().saturating_sub(SHOWN) {
-        0 => String::new(),
-        n => format!(" and {n} more"),
+    let ignored = match (names.is_empty(), others) {
+        (true, 0) => return,
+        (true, n) => format!("{n} setting(s)"),
+        (false, 0) => names.join(", "),
+        (false, n) => format!("{} and {n} more", names.join(", ")),
     };
-    names.truncate(SHOWN);
     eprintln!(
-        "forge: ignored {}{more} in {}. Forge reads only {KEY} from a project's .env; put other \
-         settings in ~/.forge/.env or your shell.",
-        names.join(", "),
-        project_root.join(".env").display()
+        "forge: ignored {ignored} in {}. Forge reads only {KEY} from a project's .env; set the \
+         others in your shell.",
+        shown(project_root)
     );
 }
 
-/// The entries up to the first line that cannot be read.
+/// Whether `name` can be shown: it comes from the project, and it may not be a name at all. A line
+/// of a wrapped secret (`c2VjcmV0MTIz==`) reads as a name with an empty value or with `=` as value.
+fn is_plainly_a_name(name: &str, value: &str) -> bool {
+    name.len() <= 40
+        && name.starts_with(|c: char| c.is_ascii_uppercase())
+        && name
+            .chars()
+            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
+        && !value.is_empty()
+        && !value.starts_with('=')
+}
+
+/// The project's `.env` as the user should see it. It may be a link to a file that several projects
+/// share; then with the real file.
+fn shown(project_root: &Path) -> String {
+    let file = project_root.join(".env");
+    let real = file.canonicalize().ok();
+    let root = project_root.canonicalize().ok();
+    match (real, root) {
+        (Some(real), Some(root)) if !real.starts_with(&root) => {
+            format!("{} (a link to {})", file.display(), real.display())
+        }
+        _ => file.display().to_string(),
+    }
+}
+
+/// The entries of the project's `.env`. A line that is none is left out.
 ///
 /// The parser puts the user's own settings in place of `$NAME`. A project must not get at those, so
 /// every `$` goes before it reads the text: escaping would leave ways around it, and a key holds none.
 fn entries(project_root: &Path) -> impl Iterator<Item = (String, String)> {
     let text = read(&project_root.join(".env")).unwrap_or_default();
     let text = String::from_utf8_lossy(&text).replace('$', "");
-    dotenvy::from_read_iter(std::io::Cursor::new(text)).map_while(Result::ok)
+    // Windows editors may put a byte-order mark first.
+    let text = text.trim_start_matches('\u{feff}').to_string();
+    dotenvy::from_read_iter(std::io::Cursor::new(text)).filter_map(Result::ok)
 }
 
 /// The start of `file`. Only of a real file: reading a pipe would never end.
@@ -68,23 +96,6 @@ fn read(file: &Path) -> Option<Vec<u8>> {
         file.take(MOST).read_to_end(&mut text).ok()?;
     }
     Some(text)
-}
-
-/// `name` as it is safe to show: it comes from the project.
-fn printable(name: &str) -> String {
-    const LONGEST: usize = 40;
-    let mut shown: String = name
-        .chars()
-        .take(LONGEST)
-        .map(|c| match c {
-            c if c.is_ascii_alphanumeric() || c == '_' => c,
-            _ => '?',
-        })
-        .collect();
-    if name.chars().nth(LONGEST).is_some() {
-        shown.push_str("...");
-    }
-    shown
 }
 
 #[cfg(test)]
@@ -117,16 +128,28 @@ mod tests {
             "export OPENAI_API_KEY='sk-proj-a_B-1' # mine",
             "OPENAI_API_KEY=\"sk-proj-a_B-1\"\r",
         ] {
-            std::fs::write(project.path().join(".env"), format!("A=b\n{line}\n")).unwrap();
-            let (name, value) = entries(project.path()).nth(1).unwrap();
-            assert_eq!((name.as_str(), value.as_str()), (KEY, "sk-proj-a_B-1"));
+            // First in a file with a byte-order mark, and below a line that is no entry.
+            for text in [format!("\u{feff}{line}\n"), format!("A=My App\n{line}\n")] {
+                std::fs::write(project.path().join(".env"), text).unwrap();
+                let (name, value) = entries(project.path()).next().unwrap();
+                assert_eq!((name.as_str(), value.as_str()), (KEY, "sk-proj-a_B-1"));
+            }
         }
     }
 
     #[test]
-    fn a_name_is_shown_short_and_plain() {
-        assert_eq!(printable("DATABASE_URL"), "DATABASE_URL");
-        assert_eq!(printable("a\u{1b}[31m.b"), "a??31m?b");
-        assert_eq!(printable(&"X".repeat(41)), format!("{}...", "X".repeat(40)));
+    fn only_what_is_plainly_a_name_is_shown() {
+        assert!(is_plainly_a_name("DATABASE_URL", "x"));
+        for (name, value) in [
+            ("SECRETPARTmarker12345", "="),
+            ("MFRGGZDFMZTQ", "="),
+            ("MFRGGZDFMZTQ", ""),
+            ("c2VjcmV0", "x"),
+            ("_A", "x"),
+            ("A.B", "x"),
+        ] {
+            assert!(!is_plainly_a_name(name, value), "{name}={value}");
+        }
+        assert!(!is_plainly_a_name(&"X".repeat(41), "x"));
     }
 }

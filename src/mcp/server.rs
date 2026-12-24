@@ -154,6 +154,7 @@ fn handle_request(
                         Ok(new_path) => {
                             eprintln!("[forge-mcp] Project switched to: {}", new_path.display());
                             *project_root = new_path.clone();
+                            crate::brain::project_env::name_ignored(project_root);
                             super::protocol::CallToolResult::text(format!(
                                 "Project switched to: {}",
                                 new_path.display()

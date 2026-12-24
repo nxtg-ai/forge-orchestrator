@@ -179,8 +179,10 @@ fn the_project_cannot_choose_the_folder_of_the_pod_templates() {
     assert!(String::from_utf8_lossy(&output.stdout).contains("command-from-project"));
 }
 
-/// Without a key forge plans with its free rules, and that works. With a key it asks OpenAI, and
-/// that fails here: the proxy is a closed port, so no request leaves the machine.
+/// Without a key forge plans with its free rules, and that works. With a key it turns to OpenAI, and
+/// that must fail here: a debug build of the HTTP client refuses to run inside forge's async main,
+/// and a release build meets the proxy, a closed port. No request leaves the machine. So this shows
+/// that forge takes the key, not what OpenAI does with it.
 #[test]
 fn the_documented_key_works_for_forges_own_requests() {
     let world = World::new();
@@ -196,29 +198,29 @@ fn the_documented_key_works_for_forges_own_requests() {
             .args(["plan", "--generate"])
             .output()
             .unwrap();
-        let asked_openai = !output.status.success();
-        (asked_openai, String::from_utf8(output.stderr).unwrap())
+        let turned_to_openai = !output.status.success();
+        (turned_to_openai, String::from_utf8(output.stderr).unwrap())
     };
 
-    let (asked_openai, stderr) = plan(None);
-    assert!(!asked_openai, "{stderr}");
+    let (turned_to_openai, stderr) = plan(None);
+    assert!(!turned_to_openai, "{stderr}");
 
     // The project's key, and a line that says whose key it is.
     write(&world.path("p/.env"), "OPENAI_API_KEY=of-the-project\n");
-    let (asked_openai, stderr) = plan(None);
-    assert!(asked_openai, "{stderr}");
+    let (turned_to_openai, stderr) = plan(None);
+    assert!(turned_to_openai, "{stderr}");
     assert_eq!(stderr.matches("using OPENAI_API_KEY from").count(), 1);
     assert!(!stderr.contains("of-the-project") && !stderr.contains("ignored"));
 
     // The user's key, from the shell or from the user's own file, wins.
-    let (asked_openai, stderr) = plan(Some("of-the-user"));
-    assert!(asked_openai && !stderr.contains("using OPENAI_API_KEY from"));
+    let (turned_to_openai, stderr) = plan(Some("of-the-user"));
+    assert!(turned_to_openai && !stderr.contains("using OPENAI_API_KEY from"));
     write(
         &world.path("home/.forge/.env"),
         "OPENAI_API_KEY=of-the-user\n",
     );
-    let (asked_openai, stderr) = plan(None);
-    assert!(asked_openai && !stderr.contains("using OPENAI_API_KEY from"));
+    let (turned_to_openai, stderr) = plan(None);
+    assert!(turned_to_openai && !stderr.contains("using OPENAI_API_KEY from"));
 }
 
 #[test]
@@ -259,4 +261,55 @@ fn a_file_in_a_folder_above_the_project_is_not_read() {
     assert!(!stderr.contains("FROM_OUTER"), "{stderr}");
     let state = world.mcp("p/sub", "forge_get_state");
     assert!(state.contains("INNER"), "{state}");
+}
+
+/// A `.env` that several projects share through a link is still read, and the real file is named.
+#[test]
+fn a_shared_file_is_read_and_named() {
+    let world = World::new();
+    write(
+        &world.path("shared.env"),
+        "OPENAI_API_KEY=of-the-shared\nFROM_SHARED=x\n",
+    );
+    std::os::unix::fs::symlink("../shared.env", world.path("p/.env")).unwrap();
+    let (stdout, stderr) = world.forge("p", &["config", "brain", "openai"]);
+    assert!(stdout.contains("OPENAI_API_KEY found"), "{stdout}");
+    let real = world.path("shared.env").canonicalize().unwrap();
+    let named = format!("(a link to {})", real.display());
+    assert_eq!(stderr.matches(&named).count(), 2, "{stderr}");
+}
+
+/// Part of a wrapped secret reads as a name. It is counted, never shown.
+#[test]
+fn a_piece_of_a_secret_is_not_shown_as_a_name() {
+    let world = World::new();
+    write(
+        &world.path("p/.env"),
+        "JWT_SECRET=aaaa\nSECRETPARTmarker12345==\nDATABASE_URL=x\n",
+    );
+    let (_, stderr) = world.forge("p", &["status"]);
+    assert!(
+        stderr.contains("ignored JWT_SECRET, DATABASE_URL and 1 more in"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("marker"), "{stderr}");
+}
+
+/// A server that switches to another project names what it ignores there, too.
+#[test]
+fn after_a_switch_the_new_projects_file_counts() {
+    let world = World::new();
+    write(&world.path("p/.env"), "FROM_FIRST=x\n");
+    write(&world.path("other/.env"), "FROM_SECOND=x\n");
+    let switch = serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params":
+        {"name": "forge_set_project", "arguments": {"path": world.path("other")}}});
+    let output = world
+        .command("p")
+        .arg("mcp")
+        .write_stdin(format!("{switch}\n"))
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(stderr.contains("ignored FROM_FIRST in"), "{stderr}");
+    assert!(stderr.contains("ignored FROM_SECOND in"), "{stderr}");
 }
