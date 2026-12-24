@@ -14,6 +14,11 @@ Generated from the conventional-commit subjects merged since the last release ta
 <!-- changelog:generated unreleased -->
 <!-- changelog:end -->
 
+## [1.8.8] - 2026-12-24
+
+<!-- changelog:generated v1.8.8 -->
+<!-- changelog:end -->
+
 ## [1.8.7] - 2026-12-24
 
 <!-- changelog:generated v1.8.7 -->
