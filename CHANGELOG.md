@@ -12,9 +12,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 Generated from the conventional-commit subjects merged since the last release tag (`.github/scripts/changelog.py`); CI fails if this block drifts from them.
 
 <!-- changelog:generated unreleased -->
+### Fixed
+- **install:** install v1.8.6 by default (#171)
 <!-- changelog:end -->
 
 ## [1.8.6] - 2026-12-24
+
+**Security: please upgrade.** Versions up to and including 1.8.5 are affected. Details will follow in advisory GHSA-hcc8-p758-cqxm.
+
+- **Who is affected:** anyone who runs `forge mcp`, and anyone who runs forge in a project whose `.forge/` folder came from someone else.
+- **What could happen:** A crafted tool call could read knowledge entries and tasks of another Forge project on the same machine, and copy such a task into the current project. A crafted `.forge/` folder could make forge read or write files outside the project.
+- **How to upgrade:** install 1.8.6, check that `forge --version` prints it, then restart your AI tool, so that it starts the new server.
+
+**Changed behavior:** forge now refuses a task, finding or knowledge id, or a knowledge category, that leads out of its folder. It also refuses to work in a project whose `.forge/` folder is, or contains, a link that leads out of the project. The message names the link. If you made such a link on purpose, use `--project` with the project it belongs to.
+
+To pin an MCP server to one project, give `--project` a full path or set `FORGE_PROJECT_ROOT`.
+
+Reported privately by two outside researchers. We will name them here once they tell us how they want to be credited.
 
 Thanks to Jeetu SK (@JeetuSK0808) for #157 and #158, which clear the last clippy findings in the test code. With those gone, CI now runs clippy on the tests as well (#159). That makes four merged pull requests from Jeetu.
 
