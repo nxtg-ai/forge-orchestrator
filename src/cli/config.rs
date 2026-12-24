@@ -1,5 +1,6 @@
 use std::path::Path;
 
+use crate::brain::project_env::openai_key;
 use crate::core::state::StateManager;
 
 /// Execute `forge config` subcommands
@@ -23,11 +24,11 @@ pub fn execute(project_root: &Path, key: &str, value: &str) -> anyhow::Result<()
 
                     if value == "openai" {
                         // Check for API key
-                        if std::env::var("OPENAI_API_KEY").is_err() {
-                            println!("  ⚠ OPENAI_API_KEY not found in environment.");
+                        if openai_key(project_root).is_none() {
+                            println!("  ⚠ OPENAI_API_KEY not found.");
                             println!("  → Add it to .env or export it in your shell.");
                         } else {
-                            println!("  ✓ OPENAI_API_KEY found in environment.");
+                            println!("  ✓ OPENAI_API_KEY found.");
                         }
                     }
                 }
@@ -261,7 +262,7 @@ pub fn show(project_root: &Path) -> anyhow::Result<()> {
 
     // Check API key status
     if state.brain.provider == "openai" {
-        if std::env::var("OPENAI_API_KEY").is_ok() {
+        if openai_key(project_root).is_some() {
             println!("  ✓ OPENAI_API_KEY: set");
         } else {
             println!("  ⚠ OPENAI_API_KEY: NOT set — brain will fall back to rule-based");

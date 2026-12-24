@@ -85,6 +85,8 @@ forge config brain openai
 forge config brain.model gpt-4.1    # fast and cheap
 ```
 
+From a project's `.env`, forge reads only `OPENAI_API_KEY`, and uses it only for its own requests to OpenAI: Codex and the other tools that forge starts do not get it. Your own key wins, from the shell first, then from `~/.forge/.env`. Forge ignores the rest of a project's `.env` and names what it ignored; put those in your shell, or in `~/.forge/.env` if they are for the tools that forge starts.
+
 ## Step 5: Generate the Plan
 
 ```bash
@@ -232,7 +234,7 @@ This usually means `ANTHROPIC_API_KEY` is set in your environment, which routes 
 
 ```bash
 unset ANTHROPIC_API_KEY   # Remove the API key from your shell
-# Also check .env files for ANTHROPIC_API_KEY and remove it
+# Also check ~/.forge/.env for ANTHROPIC_API_KEY and remove it
 ```
 
 If you genuinely hit your subscription usage limit, wait for it to reset or upgrade your plan.

@@ -1,4 +1,5 @@
 pub mod openai;
+pub mod project_env;
 pub mod rule_based;
 
 use crate::core::task::{AgentType, Task};

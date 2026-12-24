@@ -56,27 +56,18 @@ struct ChatMessageResponse {
 }
 
 impl OpenAIBrain {
-    pub fn new(model: impl Into<String>) -> Self {
-        let api_key = std::env::var("OPENAI_API_KEY").ok();
+    /// `api_key` is what [`super::project_env::openai_key`] found.
+    pub fn new(model: impl Into<String>, api_key: Option<String>) -> Self {
         Self {
             model: model.into(),
             api_key,
         }
     }
 
-    pub fn default_model() -> Self {
-        Self::new("gpt-4.1")
-    }
-
     fn get_api_key(&self) -> anyhow::Result<String> {
-        self.api_key
-            .clone()
-            .or_else(|| std::env::var("OPENAI_API_KEY").ok())
-            .ok_or_else(|| {
-                anyhow::anyhow!(
-                    "OPENAI_API_KEY not set. Add it to .env or export it in your shell."
-                )
-            })
+        self.api_key.clone().ok_or_else(|| {
+            anyhow::anyhow!("OPENAI_API_KEY not set. Add it to .env or export it in your shell.")
+        })
     }
 
     /// Reasoning models (gpt-5*, o3*, o4*) don't support custom temperature.
@@ -143,7 +134,7 @@ impl OpenAIBrain {
     }
 
     fn has_api_key(&self) -> bool {
-        self.api_key.is_some() || std::env::var("OPENAI_API_KEY").is_ok()
+        self.api_key.is_some()
     }
 }
 
@@ -410,15 +401,12 @@ mod tests {
 
     #[test]
     fn test_openai_brain_model_config() {
-        let brain = OpenAIBrain::new("o3");
+        let brain = OpenAIBrain::new("o3", None);
         assert_eq!(brain.model, "o3");
     }
 
     #[test]
     fn test_drift_without_key() {
-        // Remove env var so a leaked .env OPENAI_API_KEY doesn't shadow api_key: None
-        // SAFETY: single-threaded test, no concurrent env access
-        unsafe { std::env::remove_var("OPENAI_API_KEY") };
         let brain = OpenAIBrain {
             model: "gpt-4o".into(),
             api_key: None,

@@ -1,4 +1,6 @@
 use crate::brain::ForgeBrain;
+use crate::brain::openai::OpenAIBrain;
+use crate::brain::project_env::openai_key;
 use crate::brain::rule_based::RuleBasedBrain;
 use crate::core::event::{EventLogger, EventType, ForgeEvent};
 use crate::core::governance::GovernanceChecker;
@@ -766,13 +768,13 @@ fn handle_get_knowledge(args: &Value, forge_dir: &Path) -> CallToolResult {
 }
 
 /// Create the configured brain from state.json
-fn get_configured_brain(forge_dir: &Path) -> Box<dyn crate::brain::ForgeBrain> {
-    let state_mgr = StateManager::new(forge_dir);
+fn get_configured_brain(project_root: &Path) -> Box<dyn crate::brain::ForgeBrain> {
+    let state_mgr = StateManager::new(project_root.join(".forge"));
     if let Ok(state) = state_mgr.load() {
         match state.brain.provider.as_str() {
             "openai" => {
                 let model = state.brain.model.as_deref().unwrap_or("gpt-4.1");
-                Box::new(crate::brain::openai::OpenAIBrain::new(model))
+                Box::new(OpenAIBrain::new(model, openai_key(project_root)))
             }
             _ => Box::new(RuleBasedBrain),
         }
@@ -783,8 +785,7 @@ fn get_configured_brain(forge_dir: &Path) -> Box<dyn crate::brain::ForgeBrain> {
 
 fn handle_check_drift(project_root: &Path) -> CallToolResult {
     let checker = GovernanceChecker::new(project_root);
-    let forge_dir = project_root.join(".forge");
-    let brain = get_configured_brain(&forge_dir);
+    let brain = get_configured_brain(project_root);
 
     let report = checker.full_check(brain.as_ref());
 
@@ -821,8 +822,7 @@ fn handle_check_drift(project_root: &Path) -> CallToolResult {
 
 fn handle_get_health(project_root: &Path) -> CallToolResult {
     let checker = GovernanceChecker::new(project_root);
-    let forge_dir = project_root.join(".forge");
-    let brain = get_configured_brain(&forge_dir);
+    let brain = get_configured_brain(project_root);
 
     let report = checker.full_check(brain.as_ref());
 
