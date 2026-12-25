@@ -130,6 +130,9 @@ jobs:
       # install.sh installs the release its TAG pins, never releases/latest.
       - name: install.sh installs the pinned release
         run: sh tests/install/pin.sh
+      # Each release carries install.sh, set to it, and becomes public only when every file is up (release.yml).
+      - name: A release has its own installer
+        run: bash tests/install/release.sh
       # forge.nxtg.ai may lag install.sh for 12 hours after a release; lasting drift fails (install-sync.yml).
       - name: Install sync allows a release lag, not lasting drift
         run: bash tests/install/sync.sh

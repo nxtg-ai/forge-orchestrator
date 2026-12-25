@@ -169,6 +169,11 @@ jobs:
             --test-list "$RUNNER_TEMP/tests.txt" > artifacts/counts.json
           cat artifacts/counts.json
 
+      # https://github.com/nxtg-ai/forge-orchestrator/releases/latest/download/install.sh always
+      # installs the latest release. tests/install/release.sh runs this script on every PR.
+      - name: Add install.sh, set to this release
+        run: bash .github/scripts/release-installer.sh "$GITHUB_REF_NAME" artifacts
+
       # Signed SLSA build provenance for every release archive (the forge-mcp-server-* copies
       # included), stored in GitHub's attestation store. Verify a downloaded asset with
       #   gh attestation verify <archive> --repo nxtg-ai/forge-orchestrator \
@@ -179,16 +184,20 @@ jobs:
           subject-path: |
             artifacts/*.tar.gz
             artifacts/*.zip
+            artifacts/install.sh
 
       - name: Get version from tag
         id: version
         run: echo "version=${GITHUB_REF#refs/tags/v}" >> "$GITHUB_OUTPUT"
 
-      - name: Create Release
+      # A draft: nobody sees it, and releases/latest stays on the release before it.
+      - name: Create the release as a draft
+        id: draft
         uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
         with:
           name: Forge v${{ steps.version.outputs.version }}
-          draft: false
+          draft: true
+          fail_on_unmatched_files: true
           prerelease: ${{ contains(github.ref, '-rc') || contains(github.ref, '-beta') || contains(github.ref, '-alpha') }}
           generate_release_notes: true
           files: |
@@ -215,7 +224,35 @@ jobs:
             cargo install --path .
             ```
 
-  # Runs only after the release job has uploaded every asset. Pre-release tags are skipped.
+      - name: Publish it when every file is up
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_ID: ${{ steps.draft.outputs.id }}
+        run: bash .github/scripts/publish-release.sh "$RELEASE_ID" "$GITHUB_REF_NAME" artifacts
+
+  # The address people install from: red when it does not give the installer of this release.
+  installer:
+    name: The latest installer is this release's
+    needs: release
+    if: ${{ !contains(github.ref_name, '-') }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Download it as a user does, and install
+        run: |
+          url=https://github.com/nxtg-ai/forge-orchestrator/releases/latest/download/install.sh
+          sed "s/^TAG=.*/TAG=\"$GITHUB_REF_NAME\"/" install.sh > want.sh
+          for _ in $(seq 20); do
+            curl -fsSL "$url" -o got.sh && cmp want.sh got.sh && break
+            sleep 15
+          done
+          cmp want.sh got.sh
+          FORGE_INSTALL_DIR="$PWD/bin" FORGE_NO_MODIFY_PATH=1 FORGE_NO_CLAUDE_PLUGIN=1 sh got.sh
+          bin/forge --version | grep -F "forge ${GITHUB_REF_NAME#v} "
+
+  # Runs only after the release job has published every asset. Pre-release tags are skipped.
   mcp-registry:
     name: MCP Registry
     needs: release
