@@ -26,9 +26,9 @@ You also need:
 curl -sSL https://raw.githubusercontent.com/nxtg-ai/forge-orchestrator/main/install.sh | sh
 ```
 
-The installer installs Forge v1.8.8, the pinned release, not whichever release is newest.
+The installer installs Forge v1.8.9, the pinned release, not whichever release is newest.
 
-Verify: `forge --version` should print `forge 1.8.8`
+Verify: `forge --version` should print `forge 1.8.9`
 
 ## Step 2: Initialize Your Project
 
