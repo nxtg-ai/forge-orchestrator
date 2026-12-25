@@ -79,15 +79,10 @@ impl ToolAdapter for GeminiAdapter {
 
         std::fs::write(project_file(project_root, "ANTIGRAVITY.md")?, content)?;
 
-        // Pre-register this directory as a trusted workspace so agy's PTY session
-        // doesn't block on the folder-trust dialog (--dangerously-skip-permissions
-        // does NOT bypass the trust prompt; trustedWorkspaces must be set first).
-        let home = std::env::var("HOME").unwrap_or_else(|_| "/root".to_string());
-        let settings_path = Path::new(&home)
-            .join(".gemini")
-            .join("antigravity-cli")
-            .join("settings.json");
-        add_trusted_workspace(&settings_path, project_root)?;
+        // Only a project the user has allowed: agy starts what a trusted folder asks for.
+        if crate::consent::is_allowed(project_root) {
+            trust(project_root)?;
+        }
 
         Ok(())
     }
@@ -153,6 +148,17 @@ impl ToolAdapter for GeminiAdapter {
     fn ready_pattern(&self) -> Option<&str> {
         Some("? for shortcuts")
     }
+}
+
+/// Registers `project_root` as a trusted workspace, so that agy's own program does not block on the
+/// folder-trust dialog (`--dangerously-skip-permissions` does not skip it).
+pub fn trust(project_root: &Path) -> anyhow::Result<()> {
+    let home = std::env::var("HOME").unwrap_or_else(|_| "/root".to_string());
+    let settings_path = Path::new(&home)
+        .join(".gemini")
+        .join("antigravity-cli")
+        .join("settings.json");
+    add_trusted_workspace(&settings_path, project_root)
 }
 
 /// Add `workspace` to agy's trusted workspaces at `settings_path`.

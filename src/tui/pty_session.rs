@@ -2,6 +2,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
 use ratatui::style::{Color, Modifier, Style};
 use std::io::Read;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc;
 
@@ -143,10 +144,13 @@ fn screen_to_styled_lines(screen: &vt100::Screen) -> Vec<StyledLine> {
 /// Uses vt100 crate for full virtual terminal emulation — handles cursor
 /// positioning, scroll regions, alternate screen, and all ANSI sequences
 /// that TUI apps (Claude, Codex, Gemini) rely on.
+/// Bytes for the agent's terminal, and for the end of a task's prompt the flag to set once it is there.
+type Input = (Vec<u8>, Option<Arc<AtomicBool>>);
+
 pub struct PtySession {
     child: Arc<Mutex<Box<dyn Child + Send + Sync>>>,
     parser: Arc<Mutex<vt100::Parser>>,
-    input_tx: std::sync::mpsc::Sender<Vec<u8>>,
+    input_tx: std::sync::mpsc::Sender<Input>,
     master: Box<dyn MasterPty + Send>,
 }
 
@@ -215,15 +219,19 @@ impl PtySession {
         });
 
         // Writer thread: receives bytes from input channel, writes to PTY
-        let (input_tx, input_rx) = std::sync::mpsc::channel::<Vec<u8>>();
+        let (input_tx, input_rx) = std::sync::mpsc::channel::<Input>();
         let mut writer = pair.master.take_writer()?;
         std::thread::spawn(move || {
             use std::io::Write;
-            while let Ok(bytes) = input_rx.recv() {
+            while let Ok((bytes, delivered)) = input_rx.recv() {
                 if writer.write_all(&bytes).is_err() {
                     break;
                 }
-                let _ = writer.flush();
+                if writer.flush().is_ok()
+                    && let Some(delivered) = delivered
+                {
+                    delivered.store(true, Ordering::Release);
+                }
             }
         });
 
@@ -237,7 +245,7 @@ impl PtySession {
 
     /// Send input bytes to the PTY.
     pub fn write(&self, bytes: &[u8]) {
-        let _ = self.input_tx.send(bytes.to_vec());
+        let _ = self.input_tx.send((bytes.to_vec(), None));
     }
 
     /// Resize the PTY and the virtual terminal.
@@ -306,21 +314,29 @@ impl PtySession {
     }
 
     /// Schedule text to be written to the PTY after a fixed delay.
-    /// Fallback when no ready_pattern is available.
-    pub fn schedule_input(&self, text: String, delay_ms: u64) {
+    /// Fallback when no ready_pattern is available. Sets `delivered` when all of it is written.
+    pub fn schedule_input(&self, text: String, delay_ms: u64, delivered: &Arc<AtomicBool>) {
         let sender = self.input_tx.clone();
+        let delivered = delivered.clone();
         std::thread::spawn(move || {
             std::thread::sleep(std::time::Duration::from_millis(delay_ms));
-            let _ = sender.send(text.into_bytes());
+            let _ = sender.send((text.into_bytes(), Some(delivered)));
         });
     }
 
     /// Schedule text to be written when a pattern appears in the PTY output.
     /// Polls the virtual terminal screen every 200ms for the pattern.
     /// Falls back to timeout. This is the adaptive "golden egg" — no guessing
-    /// delays, instant response when the agent's TUI is ready.
-    pub fn schedule_input_when_ready(&self, text: String, pattern: String, timeout_ms: u64) {
+    /// delays, instant response when the agent's TUI is ready. Sets `delivered` when all is written.
+    pub fn schedule_input_when_ready(
+        &self,
+        text: String,
+        pattern: String,
+        timeout_ms: u64,
+        delivered: &Arc<AtomicBool>,
+    ) {
         let sender = self.input_tx.clone();
+        let delivered = delivered.clone();
         let parser = Arc::clone(&self.parser);
         std::thread::spawn(move || {
             let start = std::time::Instant::now();
@@ -343,12 +359,12 @@ impl PtySession {
                     } else {
                         (&bytes[..], false)
                     };
-                    let _ = sender.send(body.to_vec());
+                    let _ = sender.send((body.to_vec(), (!has_cr).then(|| delivered.clone())));
                     if has_cr {
                         // Longer delay so the TUI can finish processing the pasted text
                         // before we send Enter. 100ms was too fast for Claude Code's TUI.
                         std::thread::sleep(std::time::Duration::from_millis(500));
-                        let _ = sender.send(b"\r".to_vec());
+                        let _ = sender.send((b"\r".to_vec(), Some(delivered)));
                     }
                     return;
                 }
@@ -361,10 +377,10 @@ impl PtySession {
                     } else {
                         (&bytes[..], false)
                     };
-                    let _ = sender.send(body.to_vec());
+                    let _ = sender.send((body.to_vec(), (!has_cr).then(|| delivered.clone())));
                     if has_cr {
                         std::thread::sleep(std::time::Duration::from_millis(500));
-                        let _ = sender.send(b"\r".to_vec());
+                        let _ = sender.send((b"\r".to_vec(), Some(delivered)));
                     }
                     return;
                 }
@@ -641,6 +657,32 @@ mod tests {
             "Expected 'hello from pty' in output, got: {:?}",
             text
         );
+    }
+
+    #[test]
+    fn a_prompt_counts_as_delivered_only_when_it_is_written() {
+        let (tx, _rx) = mpsc::unbounded_channel::<crate::tui::app::AgentEvent>();
+        let size = portable_pty::PtySize {
+            rows: 24,
+            cols: 80,
+            pixel_width: 0,
+            pixel_height: 0,
+        };
+        let cmd = portable_pty::CommandBuilder::new("cat");
+        let mut session =
+            PtySession::spawn(cmd, size, tx, "t".into(), AgentType::Claude, 10).unwrap();
+        let (waits, goes) = (Arc::default(), Arc::default());
+        session.schedule_input_when_ready("one\r".into(), "never there".into(), 60_000, &waits);
+        session.schedule_input("two\r".into(), 0, &goes);
+        for _ in 0..100 {
+            if goes.load(Ordering::Acquire) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        assert!(goes.load(Ordering::Acquire));
+        assert!(!waits.load(Ordering::Acquire));
+        session.kill();
     }
 
     #[test]

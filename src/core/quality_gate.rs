@@ -21,6 +21,54 @@ pub struct GateResult {
     pub duration_ms: u64,
 }
 
+/// The tool as the project has installed it. `npx` would ask a registry that the project names, and
+/// could fetch the tool from there.
+fn installed(project_root: &Path, tool: &str) -> Option<String> {
+    let name = if cfg!(windows) {
+        format!("{tool}.cmd")
+    } else {
+        tool.to_string()
+    };
+    // From the root, because a relative program is looked up differently on each system. The folders
+    // above count too, as they do for npm.
+    let root = std::path::absolute(project_root).ok()?;
+    let mut files = root
+        .ancestors()
+        .map(|dir| dir.join("node_modules/.bin").join(&name));
+    let file = files.find(|file| file.is_file())?;
+    Some(file.display().to_string())
+}
+
+/// The settings in the project's `.npmrc`, which can name another shell for its scripts. A line that signs
+/// in to a registry starts nothing, so only its name is kept, without the secret. Fails when this list
+/// would not be all: the file leads npm to another settings file, or a line is not plain.
+pub fn npm_settings(project_root: &Path) -> anyhow::Result<Vec<String>> {
+    if std::fs::symlink_metadata(project_root.join(".npmrc")).is_err() {
+        return Ok(Vec::new());
+    }
+    let text = std::fs::read_to_string(project_file(project_root, ".npmrc")?)?;
+    let mut settings = Vec::new();
+    for line in text.split(['\r', '\n']).map(str::trim) {
+        if line.is_empty() || line.starts_with(['#', ';']) {
+            continue;
+        }
+        let name = line.split('=').next().unwrap_or_default().trim();
+        let lower = name.to_lowercase();
+        // npm also reads names in quotes and with variables in them. Nobody needs those here.
+        let plain = |c: char| c.is_ascii_alphanumeric() || "-_.:/@[]".contains(c);
+        if !name.chars().all(plain) || name.starts_with('[') {
+            anyhow::bail!("a line in it is not a plain setting");
+        }
+        // These are the settings by which npm finds its other files; `prefix` holds `etc/npmrc`.
+        if ["userconfig", "globalconfig", "prefix"].contains(&lower.trim_end_matches("[]")) {
+            anyhow::bail!("`{name}` leads to settings in another file");
+        }
+        let secret = lower.contains("_auth") || lower.contains("_password");
+        settings.push(if secret { name } else { line }.to_string());
+    }
+    Ok(settings)
+}
+
 /// Auto-detect quality gates from project files in the given root directory.
 pub fn detect_gates(project_root: &Path) -> Vec<QualityGate> {
     let mut gates = Vec::new();
@@ -50,24 +98,30 @@ pub fn detect_gates(project_root: &Path) -> Vec<QualityGate> {
         && let Ok(pkg) = serde_json::from_str::<serde_json::Value>(&content)
     {
         let scripts = pkg.get("scripts").and_then(|s| s.as_object());
+        // npm runs the scripts only with settings that the user can see beforehand.
+        let npm_ok = npm_settings(project_root).is_ok();
+        let runs = |name: &str| npm_ok && scripts.is_some_and(|s| s.contains_key(name));
 
         // TypeCheck: prefer scripts.typecheck, fallback to tsconfig.json
-        if scripts.is_some_and(|s| s.contains_key("typecheck")) {
+        if runs("typecheck") {
             gates.push(QualityGate {
                 name: "TypeCheck".into(),
                 command: "npm".into(),
                 args: vec!["run".into(), "typecheck".into()],
             });
-        } else if project_root.join("tsconfig.json").exists() {
+        } else if scripts.is_none_or(|s| !s.contains_key("typecheck"))
+            && project_root.join("tsconfig.json").exists()
+            && let Some(tsc) = installed(project_root, "tsc")
+        {
             gates.push(QualityGate {
                 name: "TypeCheck".into(),
-                command: "npx".into(),
-                args: vec!["tsc".into(), "--noEmit".into()],
+                command: tsc,
+                args: vec!["--noEmit".into()],
             });
         }
 
         // Test suite (--run prevents watch mode in Vitest/Jest)
-        if scripts.is_some_and(|s| s.contains_key("test")) {
+        if runs("test") {
             gates.push(QualityGate {
                 name: "Test Suite".into(),
                 command: "npm".into(),
@@ -76,7 +130,7 @@ pub fn detect_gates(project_root: &Path) -> Vec<QualityGate> {
         }
 
         // Lint
-        if scripts.is_some_and(|s| s.contains_key("lint")) {
+        if runs("lint") {
             gates.push(QualityGate {
                 name: "Lint".into(),
                 command: "npm".into(),
@@ -95,13 +149,14 @@ pub fn detect_gates(project_root: &Path) -> Vec<QualityGate> {
     }
 
     // Playwright E2E tests
-    if project_root.join("playwright.config.ts").exists()
-        || project_root.join("playwright.config.js").exists()
+    if (project_root.join("playwright.config.ts").exists()
+        || project_root.join("playwright.config.js").exists())
+        && let Some(playwright) = installed(project_root, "playwright")
     {
         gates.push(QualityGate {
             name: "Playwright E2E".into(),
-            command: "npx".into(),
-            args: vec!["playwright".into(), "test".into(), "--reporter=list".into()],
+            command: playwright,
+            args: vec!["test".into(), "--reporter=list".into()],
         });
     }
 
@@ -132,10 +187,13 @@ pub fn run_gates(project_root: &Path, gates: &[QualityGate]) -> Vec<GateResult> 
 
 fn run_single_gate(project_root: &Path, gate: &QualityGate) -> GateResult {
     let start = Instant::now();
-    let result = std::process::Command::new(&gate.command)
-        .args(&gate.args)
-        .current_dir(project_root)
-        .output();
+    let mut command = std::process::Command::new(&gate.command);
+    if gate.command == "npm" {
+        // Only this folder's scripts and settings, as the user has seen them: not those of its
+        // workspaces, and not those of a folder above that has this one as a workspace.
+        command.arg("--no-workspaces");
+    }
+    let result = command.args(&gate.args).current_dir(project_root).output();
     let duration_ms = start.elapsed().as_millis() as u64;
 
     match result {
@@ -196,6 +254,43 @@ mod tests {
     }
 
     #[test]
+    fn npm_checks_need_settings_that_can_be_shown() {
+        let dir = tempdir().unwrap();
+        let npmrc = dir.path().join(".npmrc");
+        let package = r#"{"scripts":{"test":"vitest"}}"#;
+        std::fs::write(dir.path().join("package.json"), package).unwrap();
+        let text = "; note\r\nscript-shell=./x\n//r.example/:_authToken=abc\n\n";
+        std::fs::write(&npmrc, text).unwrap();
+        let settings = npm_settings(dir.path()).unwrap();
+        assert_eq!(settings, ["script-shell=./x", "//r.example/:_authToken"]);
+        assert_eq!(detect_gates(dir.path()).len(), 1);
+
+        for hidden in [
+            "userconfig=./x",
+            "prefix = ./x",
+            "a=1\rglobalconfig = ./x",
+            r#""user\u0063onfig"=./x"#,
+            "${X}userconfig=./x",
+            "[section]",
+        ] {
+            std::fs::write(&npmrc, hidden).unwrap();
+            assert!(detect_gates(dir.path()).is_empty(), "{hidden}");
+        }
+        std::fs::remove_file(&npmrc).unwrap();
+        std::fs::create_dir(&npmrc).unwrap();
+        assert!(detect_gates(dir.path()).is_empty(), "not a file");
+    }
+
+    /// `name` as npm installs it.
+    fn install(project: &Path, name: &str) -> String {
+        let bin = project.join("node_modules").join(".bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(bin.join(name), "").unwrap();
+        std::fs::write(bin.join(format!("{name}.cmd")), "").unwrap();
+        installed(project, name).unwrap()
+    }
+
+    #[test]
     fn test_detect_gates_node_project() {
         let dir = tempdir().unwrap();
         std::fs::write(
@@ -204,8 +299,12 @@ mod tests {
         )
         .unwrap();
         std::fs::write(dir.path().join("tsconfig.json"), "{}").unwrap();
+        // A tool that is not installed is not fetched.
+        assert_eq!(detect_gates(dir.path()).len(), 2);
+        let tsc = install(dir.path(), "tsc");
 
         let gates = detect_gates(dir.path());
+        assert_eq!(gates[0].command, tsc);
         let names: Vec<&str> = gates.iter().map(|g| g.name.as_str()).collect();
         assert!(
             names.contains(&"TypeCheck"),
@@ -231,7 +330,7 @@ mod tests {
 
         let gates = detect_gates(dir.path());
         let tc = gates.iter().find(|g| g.name == "TypeCheck").unwrap();
-        // Should use npm run typecheck, not npx tsc
+        // Should use npm run typecheck, not tsc
         assert_eq!(tc.command, "npm");
         assert_eq!(tc.args, vec!["run", "typecheck"]);
     }
@@ -268,12 +367,17 @@ mod tests {
     fn test_detect_gates_playwright() {
         let dir = tempdir().unwrap();
         std::fs::write(dir.path().join("playwright.config.ts"), "export default {}").unwrap();
+        assert!(detect_gates(dir.path()).is_empty());
+        let playwright = install(dir.path(), "playwright");
+        let below = dir.path().join("below");
+        std::fs::create_dir(&below).unwrap();
+        assert_eq!(installed(&below, "playwright"), Some(playwright.clone()));
 
         let gates = detect_gates(dir.path());
         assert_eq!(gates.len(), 1);
         assert_eq!(gates[0].name, "Playwright E2E");
-        assert_eq!(gates[0].command, "npx");
-        assert_eq!(gates[0].args, vec!["playwright", "test", "--reporter=list"]);
+        assert_eq!(gates[0].command, playwright);
+        assert_eq!(gates[0].args, vec!["test", "--reporter=list"]);
     }
 
     #[test]
@@ -284,6 +388,7 @@ mod tests {
             "module.exports = {}",
         )
         .unwrap();
+        install(dir.path(), "playwright");
 
         let gates = detect_gates(dir.path());
         assert_eq!(gates.len(), 1);

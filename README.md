@@ -146,14 +146,13 @@ Commands:
   uat        Interactive UAT — describe issues naturally, capture findings
   ship       Ship phase — generate changelog, archive artifacts, clean state for next cycle
   uninstall  Uninstall Forge — remove binary and optionally project data
+  allow      Allow this project to start agents and its own checks, after you have looked at it
   config     Get or set configuration values
   help       Print this message or the help of the given subcommand(s)
 
 Options:
       --project <PROJECT>
           Path to the project root (defaults to current directory)
-
-          [default: .]
 
   -h, --help
           Print help (see a summary with '-h')

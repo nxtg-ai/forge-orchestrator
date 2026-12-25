@@ -168,6 +168,8 @@ const EXCLUDED_DIRS: &[&str] = &[
     "coverage",
     "vendor",
     ".git",
+    // Forge's own files, and in `worktrees/` other checkouts of this project.
+    ".forge",
     ".next",
     ".venv",
     "__pycache__",
@@ -365,7 +367,14 @@ fn git_commit_count(root: &Path, tag: Option<&str>) -> u32 {
 /// a visible `SKIP`/`untagged` finding rather than an error, so `forge doctor` still works in a
 /// freshly-created directory.
 fn run_git(root: &Path, args: &[&str]) -> Option<String> {
+    // Only read what is here: a partial clone would fetch what is missing, with a program that its
+    // own config names. That config cannot overrule these variables: a list of protocols with no
+    // name in it, and for git from 2.44 on a switch. An empty fsmonitor, because old git takes "false" for the name of a program.
     let output = Command::new("git")
+        .env("GIT_ALLOW_PROTOCOL", ":")
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .args(["-c", "core.fsmonitor="])
         .args(args)
         .current_dir(root)
         .output()

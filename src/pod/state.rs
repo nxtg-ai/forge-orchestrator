@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use super::config::{PodConfig, expand_path};
+use super::config::{PodConfig, expand_path, pane_dir};
 use super::error::{PodError, Result};
 
 /// Environment variable that redirects the pod store. Test isolation only — unset in production.
@@ -146,11 +146,7 @@ pub fn build_pod_state(pod: &PodConfig, source_path: &Path, started_at: String) 
                 .iter()
                 .enumerate()
                 .map(|(i, p)| {
-                    let cwd = match (&p.cwd, &pod_root) {
-                        (Some(c), _) => expand_path(c).display().to_string(),
-                        (None, Some(r)) => r.display().to_string(),
-                        (None, None) => String::from("."),
-                    };
+                    let cwd = pane_dir(p, pod_root.as_deref()).display().to_string();
                     PaneState {
                         index: i,
                         cwd,
