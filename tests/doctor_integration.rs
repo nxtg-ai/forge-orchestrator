@@ -510,8 +510,9 @@ fn a_projects_git_settings_start_nothing() {
     let started = fs::read_to_string(&marks).unwrap_or_default();
     assert_eq!(started, "", "forge doctor started a program:\n{out}");
 
-    // The trap works: plain git does start something here.
-    let plain = ["rev-list", "v1.0.0..HEAD", "--count"];
+    // The trap works: plain git does start something here. Newer git no longer fetches for the
+    // commands that doctor uses, but every version does when it is asked for the missing commit.
+    let plain = ["cat-file", "-p", gone.trim()];
     let _ = common::git().args(plain).current_dir(&fx.path).output();
     assert!(marks.exists(), "plain git started nothing either");
 }
