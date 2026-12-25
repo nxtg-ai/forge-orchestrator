@@ -36,9 +36,31 @@ tmuxc() {
   fi
 }
 
+# The tmux id of the session with exactly this name; fails when there is none. `-t <name>` is no lookup
+# by name: tmux reads `$x`, `@x` and `%x` as ids, a `;` at the end as the end of the command, and
+# `pl` as a session called `plain`.
+session_id() {
+  local line
+  while IFS= read -r line; do
+    [[ "${line#* }" == "$1" ]] && { printf '%s\n' "${line%% *}"; return 0; }
+  done < <(tmuxc list-sessions -F '#{session_id} #{session_name}' 2>/dev/null)
+  return 1
+}
+
 # A hook that invokes `pod _pane-recover` / `pod _after-detach` is forge-owned; cosmux's has no
 # `pod ` infix. After a full rollback no session hook may be forge-owned.
 is_forge_hook() { grep -qE 'pod _pane-recover|pod _after-detach'; }
+
+# off_forge <session id> <hook>: succeeds only when tmux shows the hook and it is not forge's. Some
+# versions answer "invalid option" for a hook that is not set. Any other error proves nothing.
+off_forge() {
+  local shown
+  if ! shown="$(tmuxc show-options -t "$1" "$2" 2>&1)"; then
+    [[ "$shown" == *"invalid option"* || "$shown" == *"unknown option"* ]]
+    return
+  fi
+  ! is_forge_hook <<<"$shown"
+}
 
 # The sessions adopt recorded under steps.hooks — the authoritative "these were rebound" list.
 # Validate the journal as REAL JSON + schema and print its recorded hook sessions, one per line.
@@ -214,17 +236,17 @@ FAILED=0
 if [[ -f "$HOOKS" ]]; then
   while IFS=$'\t' read -r session hook value || [[ -n "${session:-}" ]]; do
     [[ -z "${session:-}" ]] && continue
-    if ! tmuxc has-session -t "$session" 2>/dev/null; then
+    if ! id="$(session_id "$session")"; then
       echo "forge-pod-unadopt: FAIL — session '$session' unreachable; cannot verify restore" >&2
       FAILED=1; continue
     fi
     if [[ "$value" == "$UNSET_SENTINEL" ]]; then
-      tmuxc set-hook -u -t "$session" "$hook" 2>/dev/null || { FAILED=1; echo "forge-pod-unadopt: FAIL — unset $session/$hook" >&2; continue; }
+      tmuxc set-hook -u -t "$id" "$hook" 2>/dev/null || { FAILED=1; echo "forge-pod-unadopt: FAIL — unset $session/$hook" >&2; continue; }
     else
-      tmuxc set-hook -t "$session" "$hook" "$value" 2>/dev/null || { FAILED=1; echo "forge-pod-unadopt: FAIL — set $session/$hook" >&2; continue; }
+      tmuxc set-hook -t "$id" "$hook" "$value" 2>/dev/null || { FAILED=1; echo "forge-pod-unadopt: FAIL — set $session/$hook" >&2; continue; }
     fi
-    if tmuxc show-options -t "$session" "$hook" 2>/dev/null | is_forge_hook; then
-      echo "forge-pod-unadopt: FAIL — $session/$hook still forge-owned after restore" >&2
+    if ! off_forge "$id" "$hook"; then
+      echo "forge-pod-unadopt: FAIL — $session/$hook still forge-owned after restore, or unreadable" >&2
       FAILED=1
     fi
   done <"$HOOKS"
@@ -235,13 +257,13 @@ fi
 # forge-owned (or unreachable) → fail closed.
 for session in "${RECORDED[@]:-}"; do
   [[ -z "$session" ]] && continue
-  if ! tmuxc has-session -t "$session" 2>/dev/null; then
+  if ! id="$(session_id "$session")"; then
     echo "forge-pod-unadopt: FAIL — recorded session '$session' unreachable; cannot confirm rollback" >&2
     FAILED=1; continue
   fi
   for hook in pane-died client-detached; do
-    if tmuxc show-options -t "$session" "$hook" 2>/dev/null | is_forge_hook; then
-      echo "forge-pod-unadopt: FAIL — recorded session '$session' $hook still forge-owned (backup absent/incomplete?)" >&2
+    if ! off_forge "$id" "$hook"; then
+      echo "forge-pod-unadopt: FAIL — recorded session '$session' $hook still forge-owned (backup absent/incomplete?), or unreadable" >&2
       FAILED=1
     fi
   done

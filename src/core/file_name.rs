@@ -1,4 +1,5 @@
 use std::collections::HashSet;
+use std::io::{self, ErrorKind};
 use std::path::{Component, Path, PathBuf};
 
 /// The path `<dir>/<name>.<ext>`, or an error when `name` could lead out of `dir`.
@@ -29,33 +30,65 @@ pub fn stays_below(name: &str) -> anyhow::Result<&str> {
 ///
 /// Forge reads and writes many fixed and computed names below `.forge/`, and a link among them
 /// (a cloned project can carry one) would take any of those somewhere else. The folder an allowed
-/// link points to is searched too. What cannot be read is refused. No `.forge/` is fine.
+/// link points to is searched too. What cannot be read is refused, and so is a pipe or a device,
+/// which a read may never come back from. No `.forge/` is fine.
+///
+/// `.forge/worktrees/` is not searched: forge opens nothing in there, and a checkout or a Python
+/// environment in it holds links of its own. It is searched when another link below `.forge/` leads
+/// to it or to a folder above it, because one of forge's own names then reaches it.
 pub fn links_stay_inside(project: &Path) -> anyhow::Result<()> {
     let forge_dir = project.join(".forge");
-    match std::fs::symlink_metadata(&forge_dir) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        found => found?,
-    };
-    let root = project.canonicalize()?;
-    let mut to_check = vec![forge_dir];
+    let worktrees = forge_dir.join("worktrees");
+    let real_worktrees = worktrees.canonicalize().ok();
+    let mut search_worktrees = false;
+    let root = project.canonicalize().ok();
+    let mut to_check = vec![forge_dir.clone()];
     let mut searched = HashSet::new();
     while let Some(path) = to_check.pop() {
-        let Some(target) = target_inside(&root, &path) else {
+        let cannot = |e| anyhow::anyhow!("cannot check {} for links: {e}", path.display());
+        // Nothing here: no `.forge/`, or another process removed the entry a moment ago.
+        if is_missing(&path).map_err(cannot)? {
+            continue;
+        }
+        let target = match target_inside(project, root.as_deref(), &path) {
+            Err(e) if e.kind() == ErrorKind::NotFound && is_missing(&path)? => continue,
+            target => target.map_err(cannot)?,
+        };
+        let Some(target) = target else {
             anyhow::bail!(
                 "{} is a link that leads out of this project, or nowhere. Replace it with a real \
                  file or folder, or use --project with the project it belongs to.",
                 path.display()
             );
         };
-        if !target.is_dir() || !searched.insert(target) {
-            continue;
+        if !search_worktrees
+            && path != forge_dir
+            && path != worktrees
+            && path.is_symlink()
+            && real_worktrees
+                .as_ref()
+                .is_some_and(|w| w.starts_with(&target))
+        {
+            search_worktrees = true;
+            to_check.push(worktrees.clone());
         }
-        let entries = std::fs::read_dir(&path)
-            .map_err(|e| anyhow::anyhow!("cannot check {} for links: {e}", path.display()))?;
+        let search = search_worktrees || path != worktrees;
+        let entries = match std::fs::metadata(&path) {
+            Ok(found) if may_never_end(found.file_type()) => return Err(not_a_file(&path)),
+            Ok(found) if found.is_dir() && search && searched.insert(target) => {
+                std::fs::read_dir(&path)
+            }
+            Ok(_) => continue,
+            Err(e) => Err(e),
+        };
+        let entries = match entries {
+            Err(e) if e.kind() == ErrorKind::NotFound => continue,
+            entries => entries.map_err(cannot)?,
+        };
         for entry in entries {
-            let entry = entry?;
-            let kind = entry.file_type()?;
-            if kind.is_symlink() || kind.is_dir() {
+            let entry = entry.map_err(cannot)?;
+            let kind = entry.file_type().map_err(cannot)?;
+            if kind.is_symlink() || kind.is_dir() || may_never_end(kind) {
                 to_check.push(entry.path());
             }
         }
@@ -64,49 +97,116 @@ pub fn links_stay_inside(project: &Path) -> anyhow::Result<()> {
 }
 
 /// The path of `name`, a file forge reads or writes in the project itself (`SPEC.md`, `CLAUDE.md`),
-/// or an error when a link takes it out of the project. The file does not have to exist.
+/// or an error when a link takes it out of the project, or when it is a pipe or a device. The file
+/// does not have to exist.
 pub fn project_file(project: &Path, name: impl AsRef<Path>) -> anyhow::Result<PathBuf> {
     let path = project.join(name);
-    let root = project.canonicalize()?;
-    let to_check = match std::fs::symlink_metadata(&path) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => path.parent().unwrap_or(project),
-        _ => &path,
+    let root = project.canonicalize().ok();
+    let cannot = |e| anyhow::anyhow!("cannot check {} for links: {e}", path.display());
+    let to_check = if is_missing(&path).map_err(cannot)? {
+        path.parent().unwrap_or(project)
+    } else {
+        &path
     };
-    if target_inside(&root, to_check).is_none() {
+    if target_inside(project, root.as_deref(), to_check)
+        .map_err(cannot)?
+        .is_none()
+    {
         anyhow::bail!(
             "{} leads out of this project, or nowhere, through a link. Replace the link with a real \
              file or folder.",
             path.display()
         );
     }
+    if std::fs::metadata(&path).is_ok_and(|found| may_never_end(found.file_type())) {
+        return Err(not_a_file(&path));
+    }
     Ok(path)
+}
+
+/// Whether opening or reading this can wait without end: a named pipe or a device.
+#[cfg(unix)]
+fn may_never_end(kind: std::fs::FileType) -> bool {
+    use std::os::unix::fs::FileTypeExt;
+    kind.is_fifo() || kind.is_char_device() || kind.is_block_device()
+}
+
+#[cfg(not(unix))]
+fn may_never_end(_: std::fs::FileType) -> bool {
+    false
+}
+
+fn not_a_file(path: &Path) -> anyhow::Error {
+    anyhow::anyhow!(
+        "{} is a pipe or a device. Replace it with a real file.",
+        path.display()
+    )
+}
+
+/// The real file behind `path`, when a link takes it out of the folder it is in.
+///
+/// For files that a user may share between projects on purpose: forge reads them and says so.
+pub fn shared_from(path: &Path) -> Option<PathBuf> {
+    let real = path.canonicalize().ok()?;
+    let folder = path.parent()?.canonicalize().ok()?;
+    (!real.starts_with(folder)).then_some(real)
+}
+
+/// Whether there is nothing at `path`, not even a link. Any other failure is an error.
+fn is_missing(path: &Path) -> io::Result<bool> {
+    match std::fs::symlink_metadata(path) {
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(true),
+        found => found.map(|_| false),
+    }
 }
 
 /// Where `path` leads, if that is inside `root`. A link to something that does not exist yet
 /// counts by the nearest folder above it that does.
-fn target_inside(root: &Path, path: &Path) -> Option<PathBuf> {
+///
+/// `root` is `project` with every link resolved. Without it (some Windows volumes cannot resolve a
+/// path) `path` is inside when no part of it below `project` is a link.
+fn target_inside(project: &Path, root: Option<&Path>, path: &Path) -> io::Result<Option<PathBuf>> {
+    let Some(root) = root else {
+        let below = path.strip_prefix(project);
+        if !below.is_ok_and(|p| p.components().all(|c| matches!(c, Component::Normal(_)))) {
+            return Ok(None);
+        }
+        for part in path.ancestors().take_while(|part| *part != project) {
+            if std::fs::symlink_metadata(part)?.is_symlink() {
+                return Ok(None);
+            }
+        }
+        return Ok(Some(path.to_path_buf()));
+    };
     let target = match path.canonicalize() {
         Ok(target) => target,
-        Err(_) => {
-            let link = path.parent()?.join(std::fs::read_link(path).ok()?);
-            let above = link
-                .ancestors()
-                .skip(1)
-                .find(|a| std::fs::symlink_metadata(a).is_ok())?;
-            let missing = link.strip_prefix(above).ok()?;
-            // Below a folder that exists, a `..` could still climb out, and the first missing part
-            // must be missing, not a second link that leads nowhere.
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            let folder = path.parent().unwrap_or(root);
+            let link = folder.join(std::fs::read_link(path)?);
+            let mut above = link.as_path();
+            while is_missing(above)? {
+                match above.parent() {
+                    Some(parent) => above = parent,
+                    None => return Ok(None),
+                }
+            }
+            // `link` itself is there, so it is a second link that leads nowhere.
+            if above == link {
+                return Ok(None);
+            }
+            // Below a folder that exists, a `..` could still climb out.
+            let missing = link.strip_prefix(above).unwrap_or(&link);
             if !missing
                 .components()
                 .all(|c| matches!(c, Component::Normal(_)))
-                || std::fs::symlink_metadata(&link).is_ok()
             {
-                return None;
+                return Ok(None);
             }
-            above.canonicalize().ok()?.join(missing)
+            above.canonicalize()?.join(missing)
         }
+        Err(e) => return Err(e),
     };
-    target.starts_with(root).then_some(target)
+    Ok(target.starts_with(root).then_some(target))
 }
 
 #[cfg(test)]
@@ -251,5 +351,108 @@ mod tests {
                 "{name}: {error}"
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn what_forge_never_opens_and_what_cannot_be_read() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let root = tempfile::TempDir::new().unwrap();
+        let project = root.path().join("p");
+        let forge = project.join(".forge");
+        std::fs::create_dir_all(forge.join("worktrees/t/venv")).unwrap();
+        std::fs::create_dir_all(forge.join("tasks")).unwrap();
+
+        // A checkout holds links of its own.
+        symlink("/usr/bin/env", forge.join("worktrees/t/venv/python")).unwrap();
+        links_stay_inside(&project).unwrap();
+        // The folder itself is checked, and so is a link that leads into it.
+        symlink("worktrees/t", forge.join("results")).unwrap();
+        assert!(links_stay_inside(&project).is_err());
+        std::fs::remove_file(forge.join("results")).unwrap();
+        // A link to a folder above it makes it a part of `knowledge/`.
+        for above in [".", ".."] {
+            symlink(above, forge.join("knowledge")).unwrap();
+            assert!(links_stay_inside(&project).is_err(), "{above}");
+            std::fs::remove_file(forge.join("knowledge")).unwrap();
+        }
+        links_stay_inside(&project).unwrap();
+
+        // Two links that lead to each other are an error, not "nothing there".
+        symlink("b", forge.join("a")).unwrap();
+        symlink("a", forge.join("b")).unwrap();
+        let error = links_stay_inside(&project).unwrap_err().to_string();
+        assert!(error.contains("cannot check"), "{error}");
+        std::fs::remove_file(forge.join("a")).unwrap();
+        std::fs::remove_file(forge.join("b")).unwrap();
+
+        // A folder that cannot be listed. Root can list every folder, so the check needs another user.
+        let closed = std::fs::Permissions::from_mode(0o000);
+        std::fs::set_permissions(forge.join("tasks"), closed).unwrap();
+        if std::fs::read_dir(forge.join("tasks")).is_err() {
+            let error = links_stay_inside(&project).unwrap_err().to_string();
+            assert!(error.contains("cannot check"), "{error}");
+        }
+        let open = std::fs::Permissions::from_mode(0o755);
+        std::fs::set_permissions(forge.join("tasks"), open).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_project_file_behind_links_that_go_round_is_an_error() {
+        use std::os::unix::fs::symlink;
+        let root = tempfile::TempDir::new().unwrap();
+        symlink("b.md", root.path().join("SPEC.md")).unwrap();
+        symlink("SPEC.md", root.path().join("b.md")).unwrap();
+        let error = project_file(root.path(), "SPEC.md")
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("cannot check"), "{error}");
+    }
+
+    /// Reading a named pipe waits for a writer that never comes.
+    #[cfg(unix)]
+    #[test]
+    fn a_pipe_is_refused_and_not_opened() {
+        let root = tempfile::TempDir::new().unwrap();
+        let project = root.path();
+        std::fs::create_dir_all(project.join(".forge/tasks")).unwrap();
+        for name in [".forge/state.json", ".forge/tasks/T-001.json", "SPEC.md"] {
+            let pipe = project.join(name);
+            let made = std::process::Command::new("mkfifo").arg(&pipe).status();
+            assert!(made.unwrap().success(), "{name}");
+            let error = if name == "SPEC.md" {
+                project_file(project, name).unwrap_err()
+            } else {
+                links_stay_inside(project).unwrap_err()
+            };
+            assert!(error.to_string().contains("is a pipe"), "{name}: {error}");
+            // The same behind a link that stays in the project.
+            let link = project.join(".forge/link");
+            std::fs::rename(&pipe, project.join("pipe")).unwrap();
+            std::os::unix::fs::symlink("../pipe", &link).unwrap();
+            let error = links_stay_inside(project).unwrap_err().to_string();
+            assert!(error.contains("is a pipe"), "{name}: {error}");
+            std::fs::remove_file(&link).unwrap();
+            std::fs::remove_file(project.join("pipe")).unwrap();
+            links_stay_inside(project).unwrap();
+        }
+    }
+
+    /// Where the system cannot resolve a path, a real file or folder still passes and no link does.
+    #[cfg(unix)]
+    #[test]
+    fn without_a_resolved_root_only_links_are_refused() {
+        let root = tempfile::TempDir::new().unwrap();
+        let project = root.path();
+        std::fs::create_dir(project.join("dir")).unwrap();
+        std::fs::write(project.join("dir/file"), "").unwrap();
+        std::os::unix::fs::symlink("dir", project.join("link")).unwrap();
+        let inside = |name| target_inside(project, None, &project.join(name)).unwrap();
+        assert_eq!(inside("dir/file"), Some(project.join("dir/file")));
+        assert_eq!(inside("link"), None);
+        assert_eq!(inside("link/file"), None);
+        assert_eq!(inside("dir/../../x"), None);
+        assert_eq!(inside("/"), None);
     }
 }

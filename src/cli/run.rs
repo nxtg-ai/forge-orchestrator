@@ -2,6 +2,7 @@ use crate::adapters::claude::ClaudeAdapter;
 use crate::adapters::codex::CodexAdapter;
 use crate::adapters::gemini::GeminiAdapter;
 use crate::adapters::{ToolAdapter, execute_command_async};
+use crate::consent::agent_settings;
 use crate::core::event::{EventLogger, EventType, ForgeEvent};
 use crate::core::file_name::file_in;
 use crate::core::state::StateManager;
@@ -42,18 +43,16 @@ pub async fn execute(project_root: &Path, task_id: &str, agent_name: &str) -> an
     // Load task
     let mut task = match task_mgr.get_task(task_id) {
         Ok(t) => t,
-        Err(_) => {
-            println!(
-                "{} Task {} not found in .forge/tasks/",
-                "✗".red(),
-                task_id.cyan()
-            );
+        Err(e) => {
+            println!("{} Task {} not opened: {e}", "✗".red(), task_id.cyan());
             return Ok(());
         }
     };
 
     // Parse agent type
     let agent_type: AgentType = agent_name.parse()?;
+    // Per-agent settings, as far as the user has allowed them. Fails before the task is touched.
+    let (auth_mode, permissions) = agent_settings(project_root, &agent_type.to_string())?;
 
     // Check for file conflicts
     if !task.locked_files.is_empty() {
@@ -92,14 +91,6 @@ pub async fn execute(project_root: &Path, task_id: &str, agent_name: &str) -> an
             .with_task(task_id)
             .with_agent(agent_type.clone()),
     )?;
-
-    // Read per-agent config (defaults: subscription auth, safe permissions)
-    let auth_mode = state_mgr
-        .get_agent_auth(agent_name)
-        .unwrap_or_else(|_| "subscription".to_string());
-    let permissions = state_mgr
-        .get_agent_permissions(agent_name)
-        .unwrap_or_else(|_| "safe".to_string());
 
     // Build command via adapter, execute asynchronously with spinner
     let sp = ProgressBar::new_spinner();
@@ -421,6 +412,8 @@ pub async fn execute_all(
                 agent
             };
 
+            let (auth_mode, permissions) = agent_settings(project_root, &agent.to_string())?;
+
             // Mark as in-progress
             let mut updated = task.clone();
             updated.status = TaskStatus::InProgress;
@@ -432,18 +425,9 @@ pub async fn execute_all(
 
             let task_clone = task.clone();
             let project_root = project_root.to_path_buf();
-            let forge_dir_clone = forge_dir.clone();
             let agent_clone = agent.clone();
 
             let handle = tokio::spawn(async move {
-                let sm = StateManager::new(&forge_dir_clone);
-                let auth_mode = sm
-                    .get_agent_auth(&agent_clone.to_string())
-                    .unwrap_or_else(|_| "subscription".to_string());
-                let permissions = sm
-                    .get_agent_permissions(&agent_clone.to_string())
-                    .unwrap_or_else(|_| "safe".to_string());
-
                 let cmd = build_adapter_command(
                     &task_clone,
                     &project_root,

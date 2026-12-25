@@ -683,16 +683,16 @@ fn freeze_takes_effect_before_any_set_hook_on_split_line_valid_json() {
     std::fs::write(&shim, "shim\n").unwrap();
 
     // Valid schema-v1 JSON with `state` split across two lines.
-    std::fs::write(
-        &journal,
-        "{\n  \"schema\": 1,\n  \"state\":\n    \"adopted\",\n  \"steps\": {\n    \"shim\": \"complete\",\n    \"hooks\": {\n      \"node\": \"complete\"\n    },\n    \"recoveries\": {}\n  },\n  \"ts\": \"t\",\n  \"by\": \"forge\"\n}\n",
-    )
-    .unwrap();
-    std::fs::write(
-        state_dir.join("pod-adoption.hooks"),
-        "node\tpane-died\t/usr/bin/cosmux _pane-recover node\n",
-    )
-    .unwrap();
+    let adopted = "{\n  \"schema\": 1,\n  \"state\":\n    \"adopted\",\n  \"steps\": {\n    \"shim\": \"complete\",\n    \"hooks\": {\n      \"node\": \"complete\"\n    },\n    \"recoveries\": {}\n  },\n  \"ts\": \"t\",\n  \"by\": \"forge\"\n}\n";
+    let write_state = || {
+        std::fs::write(&journal, adopted).unwrap();
+        std::fs::write(
+            state_dir.join("pod-adoption.hooks"),
+            "node\tpane-died\t/usr/bin/cosmux _pane-recover node\n",
+        )
+        .unwrap();
+    };
+    write_state();
 
     // Fake tmux: on set-hook it records the journal's CURRENT state (the observed moment);
     // has-session succeeds; show-options prints a cosmux (non-forge) hook so the restore "verifies".
@@ -700,7 +700,7 @@ fn freeze_takes_effect_before_any_set_hook_on_split_line_valid_json() {
     std::fs::write(
         &fake,
         format!(
-            "#!/usr/bin/env bash\ncase \" $* \" in\n  *' set-hook '*) python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))[\"state\"])' '{}' >> '{}' 2>/dev/null; exit 0 ;;\n  *' has-session '*) exit 0 ;;\n  *' show-options '*) printf '%s\\n' 'pane-died /usr/bin/cosmux _pane-recover node'; exit 0 ;;\nesac\nexit 0\n",
+            "#!/usr/bin/env bash\ncase \" $* \" in\n  *' set-hook '*) python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))[\"state\"])' '{}' >> '{}' 2>/dev/null; exit 0 ;;\n  *' list-sessions '*) echo '$1 node'; exit 0 ;;\n  *' show-options '*) [ -z \"$NO_ANSWER\" ] || {{ echo 'server exited' >&2; exit 1; }}; printf '%s\\n' 'pane-died /usr/bin/cosmux _pane-recover node'; exit 0 ;;\nesac\nexit 0\n",
             journal.display(),
             observed.display()
         ),
@@ -717,14 +717,18 @@ fn freeze_takes_effect_before_any_set_hook_on_split_line_valid_json() {
         bin.display(),
         std::env::var("PATH").unwrap_or_default()
     );
-    let status = Command::new("bash")
-        .arg(&script)
-        .env("PATH", path_env)
-        .env("FORGE_POD_JOURNAL_DIR", &state_dir)
-        .env("FORGE_POD_SHIM_PATH", &shim)
-        .env("FORGE_POD_TMUX_SOCKET", "fake")
-        .status()
-        .expect("run script");
+    let run = |no_answer: &str| {
+        Command::new("bash")
+            .arg(&script)
+            .env("PATH", &path_env)
+            .env("FORGE_POD_JOURNAL_DIR", &state_dir)
+            .env("FORGE_POD_SHIM_PATH", &shim)
+            .env("FORGE_POD_TMUX_SOCKET", "fake")
+            .env("NO_ANSWER", no_answer)
+            .status()
+            .expect("run script")
+    };
+    let status = run("");
 
     let observed_state = std::fs::read_to_string(&observed).unwrap_or_default();
     assert!(
@@ -736,6 +740,12 @@ fn freeze_takes_effect_before_any_set_hook_on_split_line_valid_json() {
         "authority must be frozen before any hook is touched — no `adopted` during set-hook"
     );
     assert!(status.success(), "a valid journal must still roll back");
+
+    // A tmux that cannot show the hook afterwards proves nothing: not done, nothing deleted.
+    write_state();
+    std::fs::write(&shim, "shim\n").unwrap();
+    assert!(!run("1").success());
+    assert!(journal.exists() && shim.exists());
     let _ = std::fs::remove_dir_all(&root);
 }
 
@@ -872,4 +882,125 @@ fn the_standalone_script_blocks_until_a_held_lock_is_released() {
     let status = script.wait().unwrap();
     assert!(status.success(), "script must succeed after the lock frees");
     assert!(!w.journal_exists(), "journal cleared once the script ran");
+}
+
+/// tmux reads `$x` and `%w` as ids, a `;` at the end as the end of the command, and `pl` as `plain`.
+/// Adopt finds each of these sessions by its exact name, and both ways back find it again.
+#[test]
+fn sessions_that_tmux_cannot_look_up_by_name_are_adopted_and_rolled_back() {
+    if !tmux_available() {
+        eprintln!("SKIP: tmux unavailable");
+        return;
+    }
+    for by_script in [true, false] {
+        let w = World::new(if by_script { "odd-script" } else { "odd-forge" });
+        let names = ["$x", "%w", "a;", "two words", " padded ", "plain", "pl"];
+        let mut ids = Vec::new();
+        for name in names {
+            let escaped = name.replace(';', "\\;");
+            let out = w.tmux(&[
+                "new-session",
+                "-d",
+                "-P",
+                "-F",
+                "#{session_id}",
+                "-s",
+                &escaped,
+            ]);
+            assert!(out.status.success(), "{name}: {out:?}");
+            let id = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            // `pl` has no hook of its own: nothing may be reported or done for it via `plain`.
+            if name != "pl" {
+                let hook = "run-shell '/usr/bin/cosmux _pane-recover s >> /tmp/c.log 2>&1'";
+                w.tmux(&["set-hook", "-t", &id, "pane-died", hook]);
+            }
+            ids.push((name, id));
+        }
+        let owner = |id: &str| w.hook(id, "pane-died");
+        // A window name that reads like the fields of a dead pane holds nothing up.
+        w.tmux(&["rename-window", "-t", &ids[0].1, "x|0|1|1|"]);
+
+        let (code, out, err) = w.forge(&["adopt"]);
+        assert_eq!(code, 0, "{out}{err}");
+        for (name, id) in &ids {
+            let forges = owner(id).contains(" pod _pane-recover");
+            assert_eq!(forges, *name != "pl", "{name}: {}", owner(id));
+        }
+
+        if by_script {
+            assert!(w.run_script(&w.socket).success());
+        } else {
+            let (code, out, err) = w.forge(&["unadopt"]);
+            assert_eq!(code, 0, "{out}{err}");
+        }
+        for (name, id) in &ids {
+            let cosmux = owner(id).contains("/usr/bin/cosmux _pane-recover");
+            assert_eq!(cosmux, *name != "pl", "{name}: {}", owner(id));
+        }
+        assert!(!w.journal_exists());
+    }
+}
+
+/// `stop pl` must not end a session called `plain`.
+#[test]
+fn a_name_that_starts_another_ones_name_is_not_that_one() {
+    if !tmux_available() {
+        eprintln!("SKIP: tmux unavailable");
+        return;
+    }
+    let w = World::new("prefix");
+    w.tmux(&["new-session", "-d", "-s", "plain"]);
+    w.forge(&["stop", "pl"]);
+    let left = w.tmux(&["list-sessions", "-F", "#{session_name}"]);
+    assert_eq!(String::from_utf8_lossy(&left.stdout).trim(), "plain");
+    w.forge(&["stop", "plain"]);
+    assert!(!w.tmux(&["has-session", "-t", "=plain"]).status.success());
+}
+
+/// An older version stored `.` as the folder. Recovery runs in a tmux hook, somewhere else.
+#[test]
+fn a_pane_with_a_relative_folder_restarts_where_it_started() {
+    if !tmux_available() {
+        eprintln!("SKIP: tmux unavailable");
+        return;
+    }
+    let w = World::new("relative");
+    // The line break: tmux prints one line per pane, and a folder may hold any character.
+    let project = w.root.join("p\n1|0|%0|main");
+    std::fs::create_dir_all(project.join(".forge")).unwrap();
+    let folder = project.to_str().unwrap();
+    w.tmux(&["new-session", "-d", "-s", "old", "-n", "main", "-c", folder]);
+    let started_in = w.tmux(&["display-message", "-p", "-t", "old", "#{pane_start_path}"]);
+    if started_in.stdout.trim_ascii().is_empty() {
+        eprintln!("SKIP: this tmux does not know where a pane started");
+        return;
+    }
+    w.tmux(&["set-option", "-t", "old", "remain-on-exit", "on"]);
+    // The pane leaves a file in its folder and ends. Restarted, it does the same again.
+    let here = project.join("here");
+    let appears = || {
+        (0..100).any(|_| {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            here.exists()
+        })
+    };
+    w.tmux(&["respawn-pane", "-k", "-t", "old", "touch here; exit 1"]);
+    assert!(appears());
+    let dead = || {
+        w.tmux(&["list-panes", "-t", "old", "-F", "#{pane_dead}"])
+            .stdout
+    };
+    for _ in 0..100 {
+        if dead().starts_with(b"1") {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    std::fs::remove_file(&here).unwrap();
+    w.seed_pod_record("old", "main", Path::new("."), "", "T-1");
+    let (code, out, err) = w.forge(&["_pane-recover", "old"]);
+    assert_eq!(code, 0, "{out}{err}");
+    assert!(appears(), "{out}{err}");
+    let events = std::fs::read_to_string(project.join(".forge/events.jsonl")).unwrap();
+    assert!(events.contains("T-1"), "{events}");
 }

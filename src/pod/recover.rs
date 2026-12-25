@@ -23,6 +23,8 @@ use super::tmux::Tmux;
 pub struct DeadPane {
     pub window: String,
     pub index: usize,
+    /// tmux's own id of the pane (`%4`).
+    pub id: String,
     pub cwd: String,
     pub command: String,
     pub task: Option<String>,
@@ -30,7 +32,7 @@ pub struct DeadPane {
 
 /// Parse `tmux list-panes` output into dead panes — **pure**, so the mapping is testable.
 ///
-/// Expected line format: `#{window_name}|#{pane_index}|#{pane_dead}`.
+/// Expected line format: `#{pane_dead}|#{pane_index}|#{pane_id}|#{window_name}`.
 ///
 /// tmux pane indices honour `base-index`, which is commonly 1, while the store records panes
 /// 0-based in declaration order. Upstream's mapping (`index - 1`, clamped) is preserved verbatim
@@ -39,12 +41,11 @@ pub struct DeadPane {
 pub fn parse_dead_panes(listing: &str, pod: &state::PodState) -> Vec<DeadPane> {
     let mut dead = Vec::new();
     for line in listing.lines() {
-        let parts: Vec<&str> = line.split('|').collect();
-        if parts.len() < 3 || parts[2] != "1" {
+        let parts: Vec<&str> = line.splitn(4, '|').collect();
+        let ["1", pane_index, id, window_name] = parts[..] else {
             continue;
-        }
-        let window_name = parts[0];
-        let Ok(pane_index) = parts[1].parse::<usize>() else {
+        };
+        let Ok(pane_index) = pane_index.parse::<usize>() else {
             continue;
         };
         let Some(window) = pod.windows.iter().find(|w| w.name == window_name) else {
@@ -65,6 +66,7 @@ pub fn parse_dead_panes(listing: &str, pod: &state::PodState) -> Vec<DeadPane> {
         dead.push(DeadPane {
             window: window_name.to_string(),
             index: pane_index,
+            id: id.to_string(),
             cwd: cwd.clone(),
             command: command.clone(),
             task: task.clone(),
@@ -148,16 +150,34 @@ pub fn pane_recover_inline(session: &str) -> Result<()> {
     // ignore FORGE_POD_TMUX_SOCKET and swallow the exit status).
     let listing = Tmux::list_panes_for(session)?;
 
-    for pane in parse_dead_panes(&listing, &pod_state) {
+    for mut pane in parse_dead_panes(&listing, &pod_state) {
         tracing::info!(
             "pane-recover: found dead pane {}.{}",
             pane.window,
             pane.index
         );
-        let target = format!("{session}:{}.{}", pane.window, pane.index);
-        let _ = Tmux::run(&["respawn-pane", "-k", "-t", &target, "-c", &pane.cwd]);
+        // Older versions stored a relative folder. This runs in a tmux hook, where that is some other
+        // folder, so tmux says where the pane started.
+        if std::path::Path::new(&pane.cwd).is_relative() {
+            match Tmux::pane_start_path(&pane.id) {
+                Ok(Some(dir)) => pane.cwd = dir,
+                other => eprintln!(
+                    "forge: pod '{session}' was started by an older version, and tmux does not say \
+                     where pane {}.{} started ({}). It restarts in '{}'. Start the pod again to \
+                     store the folder.",
+                    pane.window,
+                    pane.index,
+                    other
+                        .err()
+                        .map_or("it needs a newer tmux".into(), |e| e.to_string()),
+                    pane.cwd
+                ),
+            }
+        }
+        let target = &pane.id;
+        let _ = Tmux::run(&["respawn-pane", "-k", "-t", target, "-c", &pane.cwd]);
         if !pane.command.is_empty() {
-            let _ = Tmux::run(&["send-keys", "-t", &target, &pane.command, "Enter"]);
+            let _ = Tmux::run(&["send-keys", "-t", target, &pane.command, "Enter"]);
         }
 
         if let Some(task_id) = &pane.task {
@@ -179,6 +199,9 @@ pub fn pane_recover_inline(session: &str) -> Result<()> {
 /// Writes to the `.forge/` directory of the pane's own working directory — the project the pane
 /// was running in — rather than assuming a single global project.
 fn record_task_recovery(session: &str, task_id: &str, pane: &DeadPane) -> anyhow::Result<()> {
+    if std::path::Path::new(&pane.cwd).is_relative() {
+        anyhow::bail!("the folder of the pane is not known");
+    }
     let forge_dir = std::path::Path::new(&pane.cwd).join(".forge");
     if !forge_dir.is_dir() {
         // The pane is not inside a forge project; the binding is inert, not an error.
@@ -247,9 +270,10 @@ mod tests {
     #[test]
     fn only_panes_marked_dead_are_recovered() {
         let pod = pod_with(vec![pane("/a", "cmd-a", None)]);
-        let dead = parse_dead_panes("main|1|0\nmain|1|1\n", &pod);
+        let dead = parse_dead_panes("0|1|%4|main\n1|1|%4|main\n", &pod);
         assert_eq!(dead.len(), 1, "a live pane must not be respawned");
         assert_eq!(dead[0].command, "cmd-a");
+        assert_eq!(dead[0].id, "%4");
     }
 
     #[test]
@@ -260,7 +284,7 @@ mod tests {
             pane("/first", "cmd-first", None),
             pane("/second", "cmd-second", None),
         ]);
-        let dead = parse_dead_panes("main|2|1\n", &pod);
+        let dead = parse_dead_panes("1|2|%4|main\n", &pod);
         assert_eq!(dead[0].cwd, "/second");
         assert_eq!(dead[0].command, "cmd-second");
     }
@@ -268,7 +292,7 @@ mod tests {
     #[test]
     fn out_of_range_index_clamps_instead_of_panicking() {
         let pod = pod_with(vec![pane("/only", "cmd", None)]);
-        let dead = parse_dead_panes("main|99|1\n", &pod);
+        let dead = parse_dead_panes("1|99|%4|main\n", &pod);
         assert_eq!(dead.len(), 1);
         assert_eq!(dead[0].cwd, "/only");
     }
@@ -276,10 +300,10 @@ mod tests {
     #[test]
     fn unknown_window_and_malformed_lines_are_skipped() {
         let pod = pod_with(vec![pane("/a", "cmd", None)]);
-        assert!(parse_dead_panes("ghost|1|1\n", &pod).is_empty());
+        assert!(parse_dead_panes("1|1|%4|ghost\n", &pod).is_empty());
         assert!(parse_dead_panes("garbage\n", &pod).is_empty());
         assert!(
-            parse_dead_panes("main|notanumber|1\n", &pod).is_empty(),
+            parse_dead_panes("1|notanumber|%4|main\n", &pod).is_empty(),
             "a non-numeric index must be skipped, not panic"
         );
         assert!(parse_dead_panes("", &pod).is_empty());
@@ -305,14 +329,14 @@ mod tests {
     #[test]
     fn task_binding_is_carried_through_recovery() {
         let pod = pod_with(vec![pane("/proj", "ccyolo", Some("T-042"))]);
-        let dead = parse_dead_panes("main|1|1\n", &pod);
+        let dead = parse_dead_panes("1|1|%4|main\n", &pod);
         assert_eq!(dead[0].task.as_deref(), Some("T-042"));
     }
 
     #[test]
     fn pane_without_a_task_binding_recovers_with_no_task() {
         let pod = pod_with(vec![pane("/proj", "htop", None)]);
-        let dead = parse_dead_panes("main|1|1\n", &pod);
+        let dead = parse_dead_panes("1|1|%4|main\n", &pod);
         assert_eq!(dead[0].task, None);
     }
 
@@ -323,6 +347,7 @@ mod tests {
         let p = DeadPane {
             window: "main".into(),
             index: 1,
+            id: "%4".into(),
             cwd: dir.display().to_string(),
             command: "x".into(),
             task: Some("T-1".into()),
@@ -343,6 +368,7 @@ mod tests {
         let p = DeadPane {
             window: "main".into(),
             index: 1,
+            id: "%4".into(),
             cwd: dir.display().to_string(),
             command: "ccyolo".into(),
             task: Some("T-042".into()),

@@ -204,8 +204,7 @@ impl StateManager {
     pub fn save(&self, state: &ForgeState) -> anyhow::Result<()> {
         std::fs::create_dir_all(&self.forge_dir)?;
         let content = serde_json::to_string_pretty(state)?;
-        std::fs::write(self.state_path(), content)?;
-        Ok(())
+        super::task::write_atomic(&self.state_path(), content.as_bytes())
     }
 
     /// Replace the cached task summary and bump `updated_at`.
