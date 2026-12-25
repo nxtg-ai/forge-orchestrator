@@ -86,11 +86,14 @@ fn knowledge_category_must_stay_in_its_folder() {
         other.to_str().unwrap(),
         "..",
         ".",
-        "",
     ] {
         let reply = call(&a, "forge_get_knowledge", json!({"category": category}));
         assert!(reply.is_err(), "{category:?} was accepted: {reply:?}");
     }
+    // Some clients send an optional field as "": the same as none.
+    let b = root.path().join("b");
+    let all = call(&b, "forge_get_knowledge", json!({"category": ""})).unwrap();
+    assert!(all.contains("ONLY-IN-B"), "{all}");
 }
 
 #[test]
@@ -121,7 +124,7 @@ fn task_id_must_stay_in_its_folder() {
             .output()
             .unwrap();
         let said = String::from_utf8(output.stdout).unwrap();
-        assert!(said.contains("not found"), "forge run {id:?}: {said}");
+        assert!(said.contains("invalid name"), "forge run {id:?}: {said}");
     }
     assert_eq!(files(root.path()), before, "a refused id changed a file");
 }
@@ -356,4 +359,118 @@ fn a_root_file_that_links_out_of_the_project_is_left_alone() {
     assert!(ok, "{said}");
     let (ok, said) = forge(&["plan", "--generate", "--spec", outside.to_str().unwrap()]);
     assert!(ok, "{said}");
+}
+
+/// `--project`, `--project .` included, binds the server. Without it the server may switch.
+#[test]
+fn an_explicit_project_binds_the_server() {
+    let root = projects();
+    let request = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params":
+        {"name": "forge_set_project", "arguments": {"path": root.path().join("b")}}});
+    let switch = |args: &[&str]| {
+        let output = common::forge()
+            .current_dir(root.path().join("a"))
+            .env_remove("FORGE_PROJECT_ROOT")
+            .args(args)
+            .arg("mcp")
+            .write_stdin(format!("{request}\n"))
+            .output()
+            .unwrap();
+        String::from_utf8(output.stdout).unwrap()
+    };
+    assert!(switch(&[]).contains("Project switched to"));
+    assert!(switch(&["--project", "."]).contains("explicitly bound"));
+}
+
+/// `status --budget` shows the whole machine, so a bad link in one project does not stop it.
+#[cfg(unix)]
+#[test]
+fn the_budget_does_not_depend_on_this_project() {
+    let root = projects();
+    let a = root.path().join("a");
+    std::os::unix::fs::symlink("/", a.join(".forge/out")).unwrap();
+    let run = |args: &[&str]| {
+        common::forge()
+            .env("FORGE_FLEET_TMUX_SOCKET", "forge-names-none")
+            .args(["--project", a.to_str().unwrap()])
+            .args(args)
+            .output()
+            .unwrap()
+            .status
+            .success()
+    };
+    assert!(!run(&["status"]));
+    assert!(run(&["status", "--budget"]));
+}
+
+/// The pod of a session is found by name in the pod folders, and it has to be that session's pod.
+#[cfg(unix)]
+#[test]
+fn preflight_takes_neither_a_stray_file_nor_another_pod_for_covered() {
+    let root = projects();
+    let home = root.path().join("home");
+    let pods = home.join(".config/cosmux/pods");
+    std::fs::create_dir_all(&pods).unwrap();
+    let pod = |name: &str| {
+        format!("name: {name}\nwindows:\n  - name: main\n    panes:\n      - command: x\n")
+    };
+    let heartbeat = root.path().join("heartbeat.sh");
+    std::fs::write(&heartbeat, "  [\"team:main.0\"]=1\n").unwrap();
+    let run = |more: &[&str]| {
+        let output = common::forge()
+            .current_dir(root.path())
+            .env("HOME", &home)
+            .args(["pod", "preflight", "--against", heartbeat.to_str().unwrap()])
+            .args(more)
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&output.stdout).into_owned()
+    };
+
+    let preflight = || run(&[]);
+
+    // A file in the current folder that is called like the session.
+    std::fs::write(root.path().join("team"), pod("other")).unwrap();
+    std::fs::write(pods.join("team.yaml"), pod("team")).unwrap();
+    assert!(preflight().contains("all 1 target(s) covered"));
+
+    // The right file name, another pod inside.
+    std::fs::write(pods.join("team.yaml"), pod("other")).unwrap();
+    let said = preflight();
+    assert!(
+        said.contains("FAIL 1 of 1") && said.contains("declares pod 'other'"),
+        "{said}"
+    );
+    std::fs::remove_file(root.path().join("team")).unwrap();
+    let said = run(&["team"]);
+    assert!(said.contains("declares pod 'other'"), "{said}");
+}
+
+/// A linked pane template is used, and the user reads which file it came from.
+#[cfg(unix)]
+#[test]
+fn a_linked_pod_template_is_named() {
+    let root = projects();
+    let home = root.path().join("home");
+    let templates = home.join(".config/cosmux/templates");
+    std::fs::create_dir_all(&templates).unwrap();
+    let real = root.path().join("shared.yaml");
+    std::fs::write(&real, "default_command: from-the-link\n").unwrap();
+    std::os::unix::fs::symlink(&real, templates.join("t.yaml")).unwrap();
+    let pod = root.path().join("pod.yaml");
+    let text = "name: p\nwindows:\n  - name: main\n    panes:\n      - template: t\n";
+    std::fs::write(&pod, text).unwrap();
+    let output = common::forge()
+        .env("HOME", &home)
+        .env_remove("FORGE_POD_TEMPLATE_DIR")
+        .args(["pod", "show", pod.to_str().unwrap()])
+        .output()
+        .unwrap();
+    let (out, err) = (
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
+    assert!(out.contains("from-the-link"), "{out}{err}");
+    let real = real.canonicalize().unwrap();
+    assert!(err.contains(real.to_str().unwrap()), "{out}{err}");
 }

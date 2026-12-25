@@ -723,8 +723,11 @@ fn handle_get_knowledge(args: &Value, forge_dir: &Path) -> CallToolResult {
         return CallToolResult::text(serde_json::to_string_pretty(&output).unwrap_or_default());
     }
 
-    // Category filter mode
-    let category = args.get("category").and_then(|v| v.as_str());
+    // Category filter mode. Some clients send an optional field as "".
+    let category = args
+        .get("category")
+        .and_then(|v| v.as_str())
+        .filter(|c| !c.is_empty());
     let entries = match knowledge_mgr.list(category) {
         Ok(e) => e,
         Err(e) => return CallToolResult::error(format!("Failed to list knowledge: {e}")),

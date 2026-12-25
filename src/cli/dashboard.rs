@@ -24,16 +24,14 @@ pub async fn execute(
         anyhow::bail!("Forge is not initialized. Run `forge init` first.");
     }
 
-    // Determine PTY mode: CLI flag > config > default (piped)
-    let pty_mode = if pty_flag {
-        true
-    } else {
-        let state_mgr = crate::core::state::StateManager::new(&forge_dir);
-        state_mgr
-            .load()
-            .map(|s| s.dashboard_mode == "pty")
-            .unwrap_or(false)
-    };
+    // PTY mode opens the agents' own programs: by the user's flag, or by a setting they have allowed.
+    // Watch mode starts nothing, so there only the flag counts.
+    let pty_mode = pty_flag || (!watch_mode && crate::consent::pty_mode(project_root));
+
+    // The user has just allowed this project, or did so before.
+    if pty_mode && let Err(e) = crate::adapters::gemini::trust(project_root) {
+        eprintln!("forge: agy may ask whether it can trust this folder: {e}");
+    }
 
     // Install a panic hook that restores the terminal before printing the panic
     let original_hook = std::panic::take_hook();
@@ -64,9 +62,12 @@ pub async fn execute(
     // Load initial tasks
     app.reload_tasks()?;
 
-    // DX-021 Part 2: Reset any orphaned in-progress tasks from a previous run
-    app.reset_orphaned_tasks()?;
-    app.reload_tasks()?;
+    // DX-021 Part 2: Reset any orphaned in-progress tasks from a previous run. In watch mode they are
+    // the running tasks of someone else.
+    if !watch_mode {
+        app.reset_orphaned_tasks()?;
+        app.reload_tasks()?;
+    }
 
     // Load recent events from disk
     let event_logger = EventLogger::new(&forge_dir);

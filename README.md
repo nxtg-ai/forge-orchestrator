@@ -4,7 +4,7 @@
 
 # forge-orchestrator
 
-[![stage: alpha](https://img.shields.io/badge/stage-alpha-blue)](STAGE) [![MCP Registry](https://img.shields.io/badge/MCP_Registry-active-00b4ab)](https://registry.modelcontextprotocol.io) [![Glama](https://img.shields.io/badge/Glama-MCP_server-6c5ce7)](https://glama.ai/mcp/servers/nxtg-ai/forge-orchestrator) [![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE.md) [![Version](https://img.shields.io/badge/version-v1.8.8-blue)](https://github.com/nxtg-ai/forge-orchestrator/releases/tag/v1.8.8) [![docs.rs](https://img.shields.io/docsrs/forge-orchestrator/1.8.8)](https://docs.rs/forge-orchestrator/1.8.8/forge_orchestrator/) [![CI](https://github.com/nxtg-ai/forge-orchestrator/actions/workflows/ci.yml/badge.svg)](https://github.com/nxtg-ai/forge-orchestrator/actions) [![GitHub stars](https://img.shields.io/github/stars/nxtg-ai/forge-orchestrator)](https://github.com/nxtg-ai/forge-orchestrator) [![crates.io](https://img.shields.io/crates/v/forge-orchestrator)](https://crates.io/crates/forge-orchestrator)
+[![stage: alpha](https://img.shields.io/badge/stage-alpha-blue)](STAGE) [![MCP Registry](https://img.shields.io/badge/MCP_Registry-active-00b4ab)](https://registry.modelcontextprotocol.io) [![Glama](https://img.shields.io/badge/Glama-MCP_server-6c5ce7)](https://glama.ai/mcp/servers/nxtg-ai/forge-orchestrator) [![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE.md) [![Version](https://img.shields.io/badge/version-v1.8.9-blue)](https://github.com/nxtg-ai/forge-orchestrator/releases/tag/v1.8.9) [![docs.rs](https://img.shields.io/docsrs/forge-orchestrator/1.8.9)](https://docs.rs/forge-orchestrator/1.8.9/forge_orchestrator/) [![CI](https://github.com/nxtg-ai/forge-orchestrator/actions/workflows/ci.yml/badge.svg)](https://github.com/nxtg-ai/forge-orchestrator/actions) [![GitHub stars](https://img.shields.io/github/stars/nxtg-ai/forge-orchestrator)](https://github.com/nxtg-ai/forge-orchestrator) [![crates.io](https://img.shields.io/crates/v/forge-orchestrator)](https://crates.io/crates/forge-orchestrator)
 
 **Stage: Alpha.** The Forge plugin and orchestrator are in alpha. On 2026-10-15 (UTC) a separate NXTG.AI team (product-oracle) ran the pre-registered core-job test on a clean install of the plugin (v3.14.0) and the orchestrator (forge 1.7.0). The test passed; each repeated check passed 3 of 3 (run 7). The evidence is attached to the forge-plugin v3.14.0 release. No SLA; interfaces may change without notice.
 
@@ -24,7 +24,7 @@ export PATH="$HOME/.local/bin:$PATH"   # this shell only; new shells already hav
 forge init
 ```
 
-The installer installs Forge v1.8.8, the pinned release, not whichever release is newest. It puts `forge` in `~/.local/bin` (change it with `FORGE_INSTALL_DIR`) and adds that directory to your PATH with one guarded line in `~/.profile`, `~/.bashrc` and, if you have zsh, `~/.zshenv`. Set `FORGE_NO_MODIFY_PATH=1` to leave your shell files alone.
+The installer installs Forge v1.8.9, the pinned release, not whichever release is newest. It puts `forge` in `~/.local/bin` (change it with `FORGE_INSTALL_DIR`) and adds that directory to your PATH with one guarded line in `~/.profile`, `~/.bashrc` and, if you have zsh, `~/.zshenv`. Set `FORGE_NO_MODIFY_PATH=1` to leave your shell files alone.
 
 If the `claude` CLI is on your PATH, the installer then adds forge's MCP tools to Claude Code, using only that CLI: it adds and refreshes the `nxtg-forge` marketplace (`nxtg-ai/forge-plugin`), updates `nxtg-forge@nxtg-forge` if you already have it, and installs the companion plugin `nxtg-forge-orchestrator@nxtg-forge`. It prints one line per change and changes no Claude configuration any other way. Without `claude`, or if a step fails, it prints the commands for you to run and still exits 0. Set `FORGE_NO_CLAUDE_PLUGIN=1` to skip it.
 
@@ -146,14 +146,13 @@ Commands:
   uat        Interactive UAT — describe issues naturally, capture findings
   ship       Ship phase — generate changelog, archive artifacts, clean state for next cycle
   uninstall  Uninstall Forge — remove binary and optionally project data
+  allow      Allow this project to start agents and its own checks, after you have looked at it
   config     Get or set configuration values
   help       Print this message or the help of the given subcommand(s)
 
 Options:
       --project <PROJECT>
           Path to the project root (defaults to current directory)
-
-          [default: .]
 
   -h, --help
           Print help (see a summary with '-h')
@@ -251,7 +250,7 @@ Decisions, patterns, learnings and research captured through `forge_capture_know
 To run the pinned release from source (requires Node.js `>=22.12` plus `python3`, `make`, and `g++` for `node-pty`):
 
 ```bash
-git clone --branch v3.5.14 https://github.com/nxtg-ai/forge-ui
+git clone --branch v3.5.18 https://github.com/nxtg-ai/forge-ui
 cd forge-ui && npm install && npm run dev
 
 # In a second terminal, generate a single-use 60-second browser sign-in link:

@@ -2,6 +2,7 @@ use crate::adapters::ToolAdapter;
 use crate::adapters::claude::ClaudeAdapter;
 use crate::adapters::codex::CodexAdapter;
 use crate::adapters::gemini::GeminiAdapter;
+use crate::consent::{agent_settings, checks_allowed, is_allowed};
 use crate::core::event::{EventLogger, EventType, ForgeEvent};
 use crate::core::file_name::{file_in, project_file};
 use crate::core::knowledge::{KnowledgeEntry, KnowledgeManager};
@@ -14,6 +15,8 @@ use portable_pty::{CommandBuilder, PtySize};
 use rand::Rng;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use tokio::io::AsyncBufReadExt;
 use tokio::process::Command as TokioCommand;
@@ -47,6 +50,8 @@ const RATE_LIMIT_PATTERNS: &[&str] = &[
 /// Builder Mode: tracks when an agent is awaiting task completion (ready-pattern reappearance).
 pub struct AwaitingCompletion {
     pub task_id: String,
+    /// The file by which the agent says that it is done, when it was asked to.
+    pub signal: Option<PathBuf>,
     pub dispatched_at: Instant,
     pub last_output_at: Instant,
     /// The ready-pattern must disappear (agent started working) before reappearance
@@ -191,6 +196,8 @@ pub struct App {
     pub quality_gate_pending: bool,
     /// DX-052: Number of gate retry attempts (max 3 before force-transition).
     pub quality_gate_attempts: u32,
+    /// Whether an agent has got a task from this dashboard: the prompt is there, not only on its way.
+    agents_worked: Arc<AtomicBool>,
     /// W2-C: show the fleet ctx% budget strip (toggle with `b`). Off by default — purely additive.
     pub show_budget: bool,
     /// Cached fleet ctx% rows; refreshed on a throttle so render never spawns tmux subprocesses.
@@ -264,6 +271,7 @@ impl App {
             quality_gate_rx: None,
             quality_gate_pending: false,
             quality_gate_attempts: 0,
+            agents_worked: Arc::default(),
             show_budget: false,
             fleet_rows: Vec::new(),
             last_fleet_refresh: Instant::now(),
@@ -1095,20 +1103,17 @@ impl App {
 
     /// DX-050 Builder Mode: detect task completion in full TUI mode.
     /// Two detection methods (checked in priority order):
-    /// 1. **Signal file** (reliable): agent creates `.forge/signals/T-XXX.complete`
+    /// 1. **Signal file** (reliable): agent creates the file it was asked for in `.forge/signals/`
     /// 2. **Heuristic** (fallback): ready-pattern reappears + 10s min work + 3s quiet
     fn check_pty_completion(&mut self, tx: &mpsc::UnboundedSender<AgentEvent>) {
         let now = Instant::now();
         let mut completed: Vec<AgentType> = Vec::new();
-        let signals_dir = self.forge_dir.join("signals");
 
         for (agent, awaiting) in &mut self.awaiting_completion {
             // Method 1: Check for signal file (instant, no timing requirements)
-            if let Ok(signal_file) = file_in(&signals_dir, &awaiting.task_id, "complete")
-                && signal_file.exists()
-            {
+            if let Some(signal) = awaiting.signal.as_ref().filter(|file| file.exists()) {
                 // Clean up signal file
-                std::fs::remove_file(&signal_file).ok();
+                std::fs::remove_file(signal).ok();
                 completed.push(agent.clone());
                 continue;
             }
@@ -1170,15 +1175,21 @@ impl App {
         }
     }
 
-    /// Build the completion signal instruction to append to task prompts.
-    fn completion_signal_instruction(forge_dir: &std::path::Path, task_id: &str) -> String {
+    /// The file by which an agent says that it has done the task, and the request for it to append to the
+    /// prompt. The name is new each time: a file that is there already is not the agent's word, it is
+    /// old or came with the project.
+    fn completion_signal(forge_dir: &std::path::Path, task_id: &str) -> (Option<PathBuf>, String) {
         let signals_dir = forge_dir.join("signals");
-        format!(
-            " When you have fully completed this task, run this bash command: mkdir -p {} && touch {}/{}.complete",
+        let name = format!("{task_id}-{}", uuid::Uuid::new_v4().simple());
+        let Ok(file) = file_in(&signals_dir, &name, "complete") else {
+            return (None, String::new());
+        };
+        let text = format!(
+            " When you have fully completed this task, run this bash command: mkdir -p {} && touch {}",
             signals_dir.display(),
-            signals_dir.display(),
-            task_id
-        )
+            file.display()
+        );
+        (Some(file), text)
     }
 
     /// Handle a tick event: throttled task reload, backoff checks, completion detection.
@@ -1506,7 +1517,7 @@ impl App {
         if self.selected_index >= self.tasks.len() {
             return;
         }
-        let task = &self.tasks[self.selected_index];
+        let task = &self.tasks[self.selected_index].clone();
 
         // Guard: task must be Pending
         if task.status != TaskStatus::Pending {
@@ -1538,6 +1549,11 @@ impl App {
             return;
         }
 
+        // Guard: the user may have taken the yes back
+        if self.allowed_settings(&agent).is_none() {
+            return;
+        }
+
         // Build prompt via adapter's initial_input
         let (initial, pattern) = match agent {
             AgentType::Claude | AgentType::Any => (
@@ -1563,7 +1579,7 @@ impl App {
         };
 
         // Inject completion signal instruction before the trailing \r
-        let signal = Self::completion_signal_instruction(&self.forge_dir, &task.id);
+        let (signal_file, signal) = Self::completion_signal(&self.forge_dir, &task.id);
         if text.ends_with('\r') {
             text.insert_str(text.len() - 1, &signal);
         } else {
@@ -1575,9 +1591,9 @@ impl App {
         // so we don't need a hard pre-check here — just dispatch and let it wait.
         let session = self.pty_sessions.get(&agent).unwrap();
         if let Some(pat) = pattern {
-            session.schedule_input_when_ready(text, pat, 10000);
+            session.schedule_input_when_ready(text, pat, 10000, &self.agents_worked);
         } else {
-            session.schedule_input(text, 300);
+            session.schedule_input(text, 300, &self.agents_worked);
         }
 
         // Mark task InProgress
@@ -1613,6 +1629,7 @@ impl App {
             agent.clone(),
             AwaitingCompletion {
                 task_id: task_id.clone(),
+                signal: signal_file,
                 dispatched_at: now,
                 last_output_at: now,
                 pattern_disappeared: false,
@@ -1708,7 +1725,12 @@ impl App {
 
     /// Check if all build-phase tasks are done and transition to Verify phase.
     /// Returns true if a phase transition occurred.
+    ///
+    /// The transition runs the project's own checks. Watch mode only shows, so it has none.
     fn check_phase_transition(&mut self) -> bool {
+        if self.watch_mode {
+            return false;
+        }
         match self.phase {
             DashboardPhase::Build => {
                 // DX-052: Check for pending quality gate results first
@@ -1741,9 +1763,26 @@ impl App {
                     if let Err(e) = project_file(&self.project_root, "package.json") {
                         self.push_event(&format!("package.json not read, no gates from it: {e}"));
                     }
+                    if let Err(e) = quality_gate::npm_settings(&self.project_root) {
+                        self.push_event(&format!("No npm checks, because of .npmrc: {e}"));
+                    }
                     let gates = quality_gate::detect_gates(&self.project_root);
                     if gates.is_empty() {
                         self.push_event("No quality gates detected — skipping gate check");
+                        return self.transition_to_verify();
+                    }
+
+                    // Agents that have worked here may have changed the checks, as part of a task.
+                    // Any other change since the question at the start is the project's own.
+                    let allowed = if self.agents_worked.load(Ordering::Acquire) {
+                        is_allowed(&self.project_root)
+                    } else {
+                        checks_allowed(&self.project_root, &gates)
+                    };
+                    if !allowed {
+                        self.push_event(
+                            "Checks not run: they are not those you allowed. Open the dashboard again to see them",
+                        );
                         return self.transition_to_verify();
                     }
 
@@ -2056,6 +2095,17 @@ impl App {
         }
     }
 
+    /// The settings to start `agent` with, or a line in the log when the user has taken the yes back.
+    fn allowed_settings(&mut self, agent: &AgentType) -> Option<(String, String)> {
+        match agent_settings(&self.project_root, &agent.to_string()) {
+            Ok(settings) => Some(settings),
+            Err(e) => {
+                self.push_event(&format!("{agent} not started: {e}"));
+                None
+            }
+        }
+    }
+
     fn spawn_task(&mut self, task: &Task, tx: &mpsc::UnboundedSender<AgentEvent>) {
         let agent = task.assigned_to.clone().unwrap_or(AgentType::Claude);
 
@@ -2079,6 +2129,10 @@ impl App {
         agent: &AgentType,
         tx: &mpsc::UnboundedSender<AgentEvent>,
     ) {
+        // The user may have taken the yes back since this program opened.
+        if self.allowed_settings(agent).is_none() {
+            return;
+        }
         let (initial, timeout, pattern) = match agent {
             AgentType::Claude | AgentType::Any => (
                 ClaudeAdapter.initial_input(task),
@@ -2097,9 +2151,11 @@ impl App {
             ),
         };
 
+        let mut signal_file = None;
         if let Some(mut text) = initial {
             // Inject completion signal instruction
-            let signal = Self::completion_signal_instruction(&self.forge_dir, &task.id);
+            let (file, signal) = Self::completion_signal(&self.forge_dir, &task.id);
+            signal_file = file;
             if text.ends_with('\r') {
                 text.insert_str(text.len() - 1, &signal);
             } else {
@@ -2108,9 +2164,9 @@ impl App {
 
             let session = self.pty_sessions.get(agent).unwrap();
             if let Some(pat) = pattern {
-                session.schedule_input_when_ready(text, pat, timeout);
+                session.schedule_input_when_ready(text, pat, timeout, &self.agents_worked);
             } else {
-                session.schedule_input(text, timeout);
+                session.schedule_input(text, timeout, &self.agents_worked);
             }
         }
 
@@ -2120,6 +2176,7 @@ impl App {
             agent.clone(),
             AwaitingCompletion {
                 task_id: task.id.clone(),
+                signal: signal_file,
                 dispatched_at: now,
                 last_output_at: now,
                 pattern_disappeared: false,
@@ -2147,14 +2204,9 @@ impl App {
 
     /// Spawn an idle TUI for an agent (no task, just launch the interactive CLI).
     fn spawn_idle_tui(&mut self, agent: &AgentType, tx: &mpsc::UnboundedSender<AgentEvent>) {
-        let state_mgr = StateManager::new(&self.forge_dir);
-        let agent_name = agent.to_string().to_lowercase();
-        let auth_mode = state_mgr
-            .get_agent_auth(&agent_name)
-            .unwrap_or_else(|_| "subscription".to_string());
-        let permissions = state_mgr
-            .get_agent_permissions(&agent_name)
-            .unwrap_or_else(|_| "safe".to_string());
+        let Some((auth_mode, permissions)) = self.allowed_settings(agent) else {
+            return;
+        };
 
         // Build a dummy task just for the command builder (no prompt will be typed)
         let now = chrono::Utc::now();
@@ -2231,7 +2283,7 @@ impl App {
         };
 
         // Use a placeholder task_id for the PTY reader thread
-        let placeholder_id = format!("idle-{}", agent_name);
+        let placeholder_id = format!("idle-{agent}");
 
         match PtySession::spawn(
             pty_cmd,
@@ -2267,14 +2319,9 @@ impl App {
             return;
         }
 
-        let state_mgr = StateManager::new(&self.forge_dir);
-        let agent_name = agent.to_string().to_lowercase();
-        let auth_mode = state_mgr
-            .get_agent_auth(&agent_name)
-            .unwrap_or_else(|_| "subscription".to_string());
-        let permissions = state_mgr
-            .get_agent_permissions(&agent_name)
-            .unwrap_or_else(|_| "safe".to_string());
+        let Some((auth_mode, permissions)) = self.allowed_settings(agent) else {
+            return;
+        };
 
         // Use interactive command for Claude (no stream-json), standard for others
         let std_cmd = match agent {
@@ -2356,9 +2403,11 @@ impl App {
                 };
 
                 // Schedule initial input: pattern-based (instant) or fixed delay (fallback)
+                let mut signal_file = None;
                 if let Some(mut text) = initial {
                     // Inject completion signal instruction before the trailing \r
-                    let signal = Self::completion_signal_instruction(&self.forge_dir, &task.id);
+                    let (file, signal) = Self::completion_signal(&self.forge_dir, &task.id);
+                    signal_file = file;
                     if text.ends_with('\r') {
                         text.insert_str(text.len() - 1, &signal);
                     } else {
@@ -2366,10 +2415,13 @@ impl App {
                     }
 
                     if let Some(pat) = pattern {
-                        session.schedule_input_when_ready(text, pat, timeout);
+                        session.schedule_input_when_ready(text, pat, timeout, &self.agents_worked);
                     } else {
-                        session.schedule_input(text, timeout);
+                        session.schedule_input(text, timeout, &self.agents_worked);
                     }
+                } else {
+                    // The prompt is on its command line.
+                    self.agents_worked.store(true, Ordering::Release);
                 }
 
                 self.pty_sessions.insert(agent.clone(), session);
@@ -2379,6 +2431,7 @@ impl App {
                     agent.clone(),
                     AwaitingCompletion {
                         task_id: task.id.clone(),
+                        signal: signal_file,
                         dispatched_at: Instant::now(),
                         last_output_at: Instant::now(),
                         pattern_disappeared: false,
@@ -2404,14 +2457,9 @@ impl App {
         agent: &AgentType,
         tx: &mpsc::UnboundedSender<AgentEvent>,
     ) {
-        let state_mgr = StateManager::new(&self.forge_dir);
-        let agent_name = agent.to_string().to_lowercase();
-        let auth_mode = state_mgr
-            .get_agent_auth(&agent_name)
-            .unwrap_or_else(|_| "subscription".to_string());
-        let permissions = state_mgr
-            .get_agent_permissions(&agent_name)
-            .unwrap_or_else(|_| "safe".to_string());
+        let Some((auth_mode, permissions)) = self.allowed_settings(agent) else {
+            return;
+        };
 
         let std_cmd = match agent {
             AgentType::Claude | AgentType::Any => {
@@ -2480,6 +2528,8 @@ impl App {
                     }
                 });
 
+                // The prompt is on its command line.
+                self.agents_worked.store(true, Ordering::Release);
                 self.finalize_task_spawn(task, agent, tx);
             }
             Err(e) => {
@@ -3766,6 +3816,21 @@ mod tests {
     }
 
     #[test]
+    fn checks_the_user_has_not_allowed_do_not_run() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("Cargo.toml"), "[package]").unwrap();
+        let root = dir.path().to_path_buf();
+        for agents_worked in [false, true] {
+            let (mut app, _rx, _tx) = App::new(root.join(".forge"), root.clone(), 3, false);
+            app.tasks = vec![make_task("T-001", TaskStatus::Completed, vec![])];
+            app.agents_worked.store(agents_worked, Ordering::Release);
+            app.check_phase_transition();
+            assert!(!app.quality_gate_pending);
+            assert!(app.events.iter().any(|e| e.contains("Checks not run")));
+        }
+    }
+
+    #[test]
     fn test_phase_does_not_transition_with_pending() {
         let (mut app, _rx, _tx) =
             App::new(PathBuf::from("/tmp/test"), PathBuf::from("/tmp"), 3, false);
@@ -4093,6 +4158,36 @@ mod tests {
     }
 
     #[test]
+    fn only_the_signal_asked_for_completes_a_task() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let signals = root.join(".forge/signals");
+        std::fs::create_dir_all(&signals).unwrap();
+        // What a project could bring along.
+        std::fs::write(signals.join("T-001.complete"), "").unwrap();
+        let (mut app, _rx, tx) = App::new(root.join(".forge"), root, 3, false);
+        let (signal, text) = App::completion_signal(&app.forge_dir, "T-001");
+        let file = signal.clone().unwrap();
+        assert!(text.ends_with(&file.display().to_string()), "{text}");
+        assert_ne!(signal, App::completion_signal(&app.forge_dir, "T-001").0);
+        app.awaiting_completion.insert(
+            AgentType::Claude,
+            AwaitingCompletion {
+                task_id: "T-001".to_string(),
+                signal,
+                dispatched_at: Instant::now(),
+                last_output_at: Instant::now(),
+                pattern_disappeared: false,
+            },
+        );
+        app.check_pty_completion(&tx);
+        assert_eq!(app.awaiting_completion.len(), 1);
+        std::fs::write(&file, "").unwrap();
+        app.check_pty_completion(&tx);
+        assert!(app.awaiting_completion.is_empty() && !file.exists());
+    }
+
+    #[test]
     fn test_completion_detection_too_early() {
         let (mut app, _rx, tx) =
             App::new(PathBuf::from("/tmp/test"), PathBuf::from("/tmp"), 3, false);
@@ -4103,6 +4198,7 @@ mod tests {
             AgentType::Claude,
             AwaitingCompletion {
                 task_id: "T-001".to_string(),
+                signal: None,
                 dispatched_at: Instant::now(),
                 last_output_at: Instant::now(),
                 pattern_disappeared: false,
@@ -4129,6 +4225,7 @@ mod tests {
             AgentType::Claude,
             AwaitingCompletion {
                 task_id: "T-001".to_string(),
+                signal: None,
                 dispatched_at: now - Duration::from_secs(15),
                 last_output_at: now - Duration::from_secs(5),
                 pattern_disappeared: true,
@@ -4151,6 +4248,7 @@ mod tests {
             AgentType::Claude,
             AwaitingCompletion {
                 task_id: "T-001".to_string(),
+                signal: None,
                 dispatched_at: Instant::now(),
                 last_output_at: Instant::now(),
                 pattern_disappeared: false,

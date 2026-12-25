@@ -5,6 +5,10 @@
 //! the knowledge base and the plan). Other tools can use it to inspect or drive a Forge project
 //! without shelling out to `forge`.
 //!
+//! The managers in [`core`] check ids and categories, but not links. Before you use them on a project
+//! that came from someone else, call [`core::file_name::links_stay_inside`] as the binary does: it
+//! refuses a `.forge/` that holds a link out of the project. It says there what it does not search.
+//!
 //! The other modules are the binary's internals. They are public only so the binary can use them,
 //! are hidden from these docs, and may change in any release.
 //!
@@ -53,6 +57,10 @@ pub mod brain;
 #[allow(rustdoc::broken_intra_doc_links, rustdoc::private_intra_doc_links)]
 // internals; not rendered
 pub mod cli;
+#[doc(hidden)]
+#[allow(rustdoc::broken_intra_doc_links, rustdoc::private_intra_doc_links)]
+// internals; not rendered
+pub mod consent;
 #[doc(hidden)]
 #[allow(rustdoc::broken_intra_doc_links, rustdoc::private_intra_doc_links)]
 // internals; not rendered

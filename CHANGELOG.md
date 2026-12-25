@@ -14,9 +14,45 @@ Generated from the conventional-commit subjects merged since the last release ta
 <!-- changelog:generated unreleased -->
 ### Fixed
 - **install:** check the forge just installed, and name another one that starts first (#177)
+- **install:** install v1.8.9 by default (#181)
+<!-- changelog:end -->
+
+## [1.8.9] - 2026-12-25
+
+**Security: please upgrade if you open projects that came from someone else.** A project carries its own tasks, settings and test script. Opening such a project in the dashboard could start them without a question. We found this ourselves. We know of no case where it was used. Details will follow in a security advisory.
+
+- **What you notice first:** forge asks you once about each project you already have, before it runs tasks or checks there. It shows the number of open tasks and the agents with their permissions; the dashboard, which also runs the project's checks, shows those too. For projects you make with `forge init` from now on, it asks only about checks that are in the folder already.
+- **What changed:** a project alone never runs its tasks or its checks. You say yes once per project, for `forge dashboard`, `forge run` and `forge start`. A setting that gives more than you allowed asks again. A changed check asks again when you open the dashboard, not with `--watch`; `forge run` and `forge start` run no checks. Forge shows old and new. Once an open dashboard has given an agent a task, it runs the checks as they then are. Your answer is kept in `~/.forge/allowed/`, not in the project. It belongs to the folder: before you put another project in the same place, take it back with `forge allow --remove`.
+- **Without a terminal,** in CI for example, forge cannot ask, so a project you have not allowed runs no task and no check there. Look at the project, then allow it with `forge --project <path> allow`. `forge allow --remove` takes that back.
+- **`forge dashboard --watch` starts nothing by itself.** It runs no check, and opening it resets no task. It starts no agent either, unless you add `--pty` yourself.
+- **Who is affected:** `forge dashboard` from v0.3.0 to v1.8.8, `forge dashboard --watch` from v1.3.0 to v1.8.8.
+- **How to upgrade:** install 1.8.9, check that `forge --version` prints it, then restart your AI tool, so that it starts the new server.
+
+**Project files:**
+- A pipe or a device in place of a project file is refused. Forge used to wait without end.
+- Forge reads the first 64 KB of a project's `.env`. In a file that fits, a quote that is never closed no longer hides the key below it.
+- Where forge starts TypeScript or Playwright itself, it uses the one installed in the project or in a folder above it. Without one there is no such check: forge no longer fetches it or uses a global one.
+- npm checks run in the project's own folder only, so a `workspace` setting in its `.npmrc` makes them fail. They do not run at all when `.npmrc` leads to settings in another file (`userconfig`, `globalconfig`, `prefix`), or holds sections, or names in quotes or with variables. The dashboard says so. A project with a `typecheck` script then has no type check.
+- Forge does not start agents in a project that holds your home folder, or is your home folder: the project could then bring its own yes.
+- `forge sync` tells agy to trust a project only after you have allowed it.
+- `forge dashboard --pty`: where forge asks an agent to say with a file that it is done, the file now has a new name each time. A script of yours that writes `.forge/signals/<task>.complete` no longer ends a task.
+- The check for links that lead out of the project skips `.forge/worktrees/`, so a Python environment there no longer stops forge, unless another link below `.forge/` leads to it. What cannot be read is now named as such.
+- In a project, `forge doctor` no longer lets git fetch what is missing, and it no longer compares versions of files below `.forge/`.
+- `forge --project . mcp` now ties the server to that project. Leave the flag out if you want `forge_set_project` to switch.
+
+**`forge pod`:**
+- Sessions are found by their exact name: `forge pod stop pl` no longer ends `plain`. Names with `$`, `%`, `;` or outer spaces work.
+- Panes restart in the folder they started in. Start a pod from an older version once again, so that tmux knows the folder.
+- A hook that cannot be set, read or removed is reported, and `forge pod preflight` reports a pod file that declares another pod. A pod name may no longer hold a line break or another control character.
+- A bare name such as `forge pod start work` finds your own pod first, then a file with that name in the folder you are in. It was the other way round.
+- A pane template behind a link still loads. Forge names the real file.
+
+<!-- changelog:generated v1.8.9 -->
+### Fixed
 - **install:** install v1.8.8 by default (#174)
 
 ### Documentation
+- **readme:** quickstart pins forge-ui v3.5.18 (#178)
 - say what file locking does, and no more (#175)
 <!-- changelog:end -->
 

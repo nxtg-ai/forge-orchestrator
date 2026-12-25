@@ -14,9 +14,8 @@
 //!   targets in this heartbeat script."
 //! - Exit codes: 0 = all covered, 2 = uncovered targets, 1 = operational error.
 
-use super::config::{PodConfig, resolve_pod_path};
+use super::config::{PodConfig, resolve_pod_name, resolve_pod_path};
 use super::error::{PodError, Result};
-use crate::core::file_name::stays_below;
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -93,8 +92,7 @@ pub struct Gap {
 
 /// Check a single pod-yaml against the targets that match its session name.
 /// Returns all gaps (uncovered target -> reason) for this pod.
-fn check_pod_against_targets(pod_path: &Path, targets: &[Target]) -> Result<Vec<Gap>> {
-    let pod = PodConfig::load(pod_path)?;
+fn check_pod_against_targets(pod: &PodConfig, pod_path: &Path, targets: &[Target]) -> Vec<Gap> {
     let matching: Vec<&Target> = targets.iter().filter(|t| t.session == pod.name).collect();
     let mut gaps = Vec::new();
 
@@ -124,7 +122,7 @@ fn check_pod_against_targets(pod_path: &Path, targets: &[Target]) -> Result<Vec<
             });
         }
     }
-    Ok(gaps)
+    gaps
 }
 
 /// Auto-detect heartbeat script by hostname suffix. Falls back to generic.
@@ -217,18 +215,35 @@ pub fn run(pod_scope: Option<&str>, against: Option<&Path>) -> Result<Report> {
     let mut gaps = Vec::new();
 
     for session in &sessions {
-        // `--pod` may be a path. A session read from the heartbeat script is only a name.
-        let found = match pod_scope {
-            Some(_) => resolve_pod_path(session),
-            None => stays_below(session)
-                .map_err(PodError::Other)
-                .and_then(resolve_pod_path),
+        // The pod to check may be a path. A session read from the heartbeat script is only a name.
+        let by_path = pod_scope.is_some() && Path::new(session).exists();
+        let found = if by_path {
+            resolve_pod_path(session)
+        } else {
+            resolve_pod_name(session)
         };
         match found {
             Ok(path) => {
                 pods_checked.push(path.clone());
-                let pod_gaps = check_pod_against_targets(&path, &targets)?;
-                gaps.extend(pod_gaps);
+                let pod = PodConfig::load(&path)?;
+                // The file is named after the session, but may declare another pod: then it covers
+                // none of this session's targets. Asked for by name, the pod in the file is checked too.
+                if !by_path && &pod.name != session {
+                    for t in targets.iter().filter(|t| &t.session == session) {
+                        gaps.push(Gap {
+                            target: t.clone(),
+                            reason: format!(
+                                "{} declares pod '{}', not '{session}'",
+                                path.display(),
+                                pod.name
+                            ),
+                        });
+                    }
+                    if pod_scope.is_none() {
+                        continue;
+                    }
+                }
+                gaps.extend(check_pod_against_targets(&pod, &path, &targets));
             }
             Err(_) => {
                 // No pod YAML found for this session. Record as a gap for every

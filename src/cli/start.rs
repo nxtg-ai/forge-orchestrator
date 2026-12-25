@@ -1077,21 +1077,8 @@ async fn execute_task(
     agent: &AgentType,
     project_root: &Path,
 ) -> anyhow::Result<crate::adapters::ExecutionResult> {
-    // Read per-agent config from state
-    let forge_dir = project_root.join(".forge");
-    let agent_name = agent.to_string().to_lowercase();
-    let (auth_mode, permissions) = if forge_dir.exists() {
-        let state_mgr = crate::core::state::StateManager::new(&forge_dir);
-        let auth = state_mgr
-            .get_agent_auth(&agent_name)
-            .unwrap_or_else(|_| "subscription".to_string());
-        let perms = state_mgr
-            .get_agent_permissions(&agent_name)
-            .unwrap_or_else(|_| "safe".to_string());
-        (auth, perms)
-    } else {
-        ("subscription".to_string(), "safe".to_string())
-    };
+    let (auth_mode, permissions) =
+        crate::consent::agent_settings(project_root, &agent.to_string())?;
 
     let cmd = match agent {
         AgentType::Claude => {
