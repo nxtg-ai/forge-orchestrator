@@ -15,6 +15,9 @@ Generated from the conventional-commit subjects merged since the last release ta
 ### Fixed
 - **install:** check the forge just installed, and name another one that starts first (#177)
 - **install:** install v1.8.9 by default (#181)
+
+### Documentation
+- **readme:** forge allow, the stable forge-ui branch, and the past run as one internal run (#183)
 <!-- changelog:end -->
 
 ## [1.8.9] - 2026-12-25
