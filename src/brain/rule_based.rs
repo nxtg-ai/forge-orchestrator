@@ -1,3 +1,4 @@
+use super::drift::{stem, words};
 use super::{DriftScore, ForgeBrain, KnowledgeCategory};
 use crate::core::task::{AgentType, Task};
 
@@ -153,6 +154,50 @@ pub fn classify_task_type(title: &str, description: &str) -> Option<String> {
     None
 }
 
+/// Architecture and strategy: Claude (strongest reasoning).
+const DESIGN_WORDS: &[&str] = &[
+    "architect",
+    "architecture",
+    "architectural",
+    "design",
+    "plan",
+    "review",
+    "evaluate",
+    "decide",
+    "strategy",
+];
+/// Tests and documentation: Antigravity (good at structured output).
+const TEST_AND_DOC_WORDS: &[&str] = &[
+    "test",
+    "coverage",
+    "doc",
+    "document",
+    "documentation",
+    "readme",
+];
+/// Writing code: Codex (fast code generation).
+const BUILD_WORDS: &[&str] = &[
+    "implement",
+    "implementation",
+    "code",
+    "build",
+    "refactor",
+    "create",
+    "add",
+    "fix",
+    "develop",
+];
+/// Antigravity too, but only when nothing says that something is built: "Sales report" and
+/// "Validate input" are features.
+const CHECKING_WORDS: &[&str] = &["report", "summary", "validate", "verify", "quality"];
+
+/// Whether the text has one of the words, in any form ("test", "tests", "testing"), but not inside
+/// another word ("add" in "address").
+fn has_word(text: &str, any_of: &[&str]) -> bool {
+    let stems: Vec<String> = any_of.iter().map(|w| stem(w)).collect();
+    words(text).iter().any(|w| stems.contains(&stem(w)))
+}
+
 impl ForgeBrain for RuleBasedBrain {
     fn decompose_plan(
         &self,
@@ -225,56 +270,25 @@ impl ForgeBrain for RuleBasedBrain {
             return Ok(AgentType::Any);
         }
 
-        let title_lower = task.title.to_lowercase();
-        let desc_lower = task.description.to_lowercase();
-        let text = format!("{title_lower} {desc_lower}");
-
-        // Keyword-based assignment heuristics (check title + description)
-        if text.contains("architect")
-            || text.contains("design")
-            || text.contains("plan")
-            || text.contains("review")
-            || text.contains("evaluate")
-            || text.contains("decide")
-            || text.contains("strategy")
-        {
-            // Architecture/strategy tasks → Claude (strongest reasoning)
-            if available_tools.contains(&AgentType::Claude) {
-                return Ok(AgentType::Claude);
+        // The title says what the task is; the description of a planned task always begins with
+        // "Implement:". Building comes last: "Add tests for login" is a task about tests.
+        for text in [&task.title, &task.description] {
+            for (kind, tool) in [
+                (DESIGN_WORDS, AgentType::Claude),
+                (TEST_AND_DOC_WORDS, AgentType::Gemini),
+                (BUILD_WORDS, AgentType::Codex),
+            ] {
+                if has_word(text, kind) && available_tools.contains(&tool) {
+                    return Ok(tool);
+                }
             }
         }
-
-        if text.contains("implement")
-            || text.contains("code")
-            || text.contains("build")
-            || text.contains("refactor")
-            || text.contains("create")
-            || text.contains("add")
-            || text.contains("fix")
-            || text.contains("develop")
-            || text.contains("write code")
+        if [&task.title, &task.description]
+            .iter()
+            .any(|text| has_word(text, CHECKING_WORDS))
+            && available_tools.contains(&AgentType::Gemini)
         {
-            // Implementation tasks → Codex (fast code generation)
-            if available_tools.contains(&AgentType::Codex) {
-                return Ok(AgentType::Codex);
-            }
-        }
-
-        if text.contains("test")
-            || text.contains("doc")
-            || text.contains("document")
-            || text.contains("documentation")
-            || text.contains("report")
-            || text.contains("summary")
-            || text.contains("validate")
-            || text.contains("verify")
-            || text.contains("quality")
-            || text.contains("coverage")
-        {
-            // Testing/docs/validation → Gemini (good at structured output)
-            if available_tools.contains(&AgentType::Gemini) {
-                return Ok(AgentType::Gemini);
-            }
+            return Ok(AgentType::Gemini);
         }
 
         // Round-robin fallback: distribute by task ID number
@@ -404,6 +418,75 @@ mod tests {
         let tools = vec![AgentType::Claude, AgentType::Codex, AgentType::Gemini];
         let result = brain.assign_task(&task, &tools).unwrap();
         assert_eq!(result, AgentType::Gemini);
+    }
+
+    /// The tool each heading of a spec gets, through the same two steps as `forge plan`.
+    fn planned(title: &str, tools: &[AgentType]) -> AgentType {
+        let brain = RuleBasedBrain;
+        let spec = format!("# App\n\n## {title}\n");
+        let task = &brain.decompose_plan(&spec, tools, 1).unwrap()[0];
+        assert_eq!(task.title, title);
+        brain.assign_task(task, tools).unwrap()
+    }
+
+    #[test]
+    fn a_planned_task_goes_to_the_tool_its_title_asks_for() {
+        use AgentType::{Claude, Codex, Gemini};
+        let all = [Claude, Codex, Gemini];
+        for (title, tool) in [
+            ("Unit tests for login", Gemini),
+            ("Add tests for the parser", Gemini),
+            ("Testing", Gemini),
+            ("Test coverage", Gemini),
+            ("User documentation", Gemini),
+            ("Create the API docs", Gemini),
+            ("README", Gemini),
+            ("Database schema design", Claude),
+            ("Architecture", Claude),
+            ("Security review", Claude),
+            ("Test plan", Claude),
+            ("User accounts", Codex),
+            ("Implement search", Codex),
+            ("Refactor the importer", Codex),
+            // One word inside another says nothing.
+            ("Contest page", Codex),
+            ("Latest news", Codex),
+            ("Doctor appointments", Codex),
+            ("Planet list", Codex),
+            // Features, not checking work.
+            ("Sales report", Codex),
+            ("Validate input", Codex),
+        ] {
+            assert_eq!(planned(title, &all), tool, "{title}");
+        }
+    }
+
+    #[test]
+    fn a_tool_that_is_not_there_gets_nothing() {
+        use AgentType::{Claude, Codex, Gemini};
+        assert_eq!(planned("Unit tests", &[Claude, Codex]), Codex);
+        assert_eq!(planned("Architecture", &[Codex, Gemini]), Codex);
+        assert_eq!(planned("User accounts", &[Claude, Gemini]), Gemini);
+        assert_eq!(planned("Unit tests", &[Claude]), Claude);
+    }
+
+    #[test]
+    fn the_title_decides_before_the_description() {
+        let task = Task::new("T-001", "Unit tests for login", "Read the design first");
+        let tools = [AgentType::Claude, AgentType::Codex, AgentType::Gemini];
+        assert_eq!(
+            RuleBasedBrain.assign_task(&task, &tools).unwrap(),
+            AgentType::Gemini
+        );
+    }
+
+    #[test]
+    fn a_word_inside_another_does_not_choose_the_tool() {
+        let brain = RuleBasedBrain;
+        // "add" is in "address"; the words that count are in neither place, so the id decides.
+        let task = Task::new("T-003", "Address book", "Latest contestants");
+        let tools = [AgentType::Claude, AgentType::Codex, AgentType::Gemini];
+        assert_eq!(brain.assign_task(&task, &tools).unwrap(), AgentType::Claude);
     }
 
     #[test]
