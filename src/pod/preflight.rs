@@ -127,12 +127,12 @@ fn check_pod_against_targets(pod: &PodConfig, pod_path: &Path, targets: &[Target
 
 /// Auto-detect heartbeat script by hostname suffix. Falls back to generic.
 pub fn detect_heartbeat_script() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME").map(PathBuf::from)?;
+    let scripts = super::config::fleet_dir()?.join("scripts");
     let hostname = hostname_lower();
 
-    let nxtg = home.join("ASIF/scripts/cos-heartbeat-nxtg.sh");
-    let clx9 = home.join("ASIF/scripts/cos-heartbeat-clx9.sh");
-    let generic = home.join("ASIF/scripts/cos-heartbeat.sh");
+    let nxtg = scripts.join("cos-heartbeat-nxtg.sh");
+    let clx9 = scripts.join("cos-heartbeat-clx9.sh");
+    let generic = scripts.join("cos-heartbeat.sh");
 
     if hostname.contains("nxtg") && nxtg.exists() {
         return Some(nxtg);
@@ -193,11 +193,15 @@ pub fn run(pod_scope: Option<&str>, against: Option<&Path>) -> Result<Report> {
     let heartbeat_path = match against {
         Some(p) => p.to_path_buf(),
         None => detect_heartbeat_script().ok_or_else(|| {
-            PodError::InvalidConfig(
-                "no heartbeat script provided and none auto-detected (looked for \
-                 ~/ASIF/scripts/cos-heartbeat{,-nxtg,-clx9}.sh)"
-                    .into(),
-            )
+            let searched = super::config::fleet_dir().map_or_else(
+                || "HOME is not set, so no folder was searched".to_string(),
+                |fleet| format!("None was found in {}", fleet.join("scripts").display()),
+            );
+            PodError::InvalidConfig(format!(
+                "no heartbeat script: name one with --against <file>. {searched} \
+                 ({} sets the folder above scripts)",
+                super::config::FLEET_DIR_ENV
+            ))
         })?,
     };
 

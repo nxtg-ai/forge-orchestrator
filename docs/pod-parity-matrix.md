@@ -75,6 +75,7 @@ the two live surfaces here are destructive to touch from a test.
 | `FORGE_POD_STATE_DIR` | `~/.cosmux` | Redirect the store. Under `cfg(test)` a write outside the temp dir **panics** — an override alone is not enough when the default is destructive. |
 | `FORGE_POD_TMUX_SOCKET` | *(unset — default server)* | `tmux -L <socket>`, so no test can reach the operator's real tmux server. |
 | `FORGE_POD_TEMPLATE_DIR` | `~/.config/cosmux/templates` | Redirect template lookup. |
+| `FORGE_POD_FLEET_DIR` | `~/ASIF` | The folder with your pods (`infra/tmux/<name>.yaml`) and heartbeat scripts (`scripts/`). It comes from your shell or `~/.forge/.env`, never from a project's `.env`. |
 
 ## How parity is verified
 

@@ -2,7 +2,7 @@
 //!
 //! Per the consolidation RFC's single-store protocol, this operates on the **existing** cosmux
 //! store and pod locations in place: `~/.cosmux/state.json`, `~/.config/cosmux/templates/`, and the
-//! legacy pod search order rooted at `~/ASIF/infra/tmux/`. There is no import step and no new
+//! legacy pod search order rooted at `~/ASIF/infra/tmux/` (`FORGE_POD_FLEET_DIR` moves it). There is no import step and no new
 //! store path — a `forge pod` invocation and a `cosmux` invocation see the same files.
 //!
 //! Structure mirrors the split used elsewhere in this crate: pure parsing/merging/aggregation with

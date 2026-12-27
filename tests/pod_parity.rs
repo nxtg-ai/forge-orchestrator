@@ -197,6 +197,116 @@ fn preflight_is_fail_closed_on_an_empty_target_set() {
 }
 
 #[test]
+fn the_fleet_folder_can_be_moved_and_the_errors_name_the_real_one() {
+    let dir = scratch("fleet");
+    let (home, fleet, project) = (dir.join("home"), dir.join("fleet"), dir.join("project"));
+    std::fs::create_dir_all(&project).unwrap();
+    let run = |args: &[&str], set: Option<&Path>| {
+        let mut cmd = common::forge_std();
+        cmd.arg("pod")
+            .args(args)
+            .current_dir(&project)
+            .env("HOME", &home)
+            .env("FORGE_POD_STATE_DIR", dir.join("state"))
+            .env("NO_COLOR", "1")
+            .env_remove("FORGE_POD_FLEET_DIR");
+        if let Some(set) = set {
+            cmd.env("FORGE_POD_FLEET_DIR", set);
+        }
+        let out = cmd.output().expect("run forge pod");
+        let said = [out.stdout, out.stderr].concat();
+        (
+            out.status.code(),
+            String::from_utf8_lossy(&said).to_string(),
+        )
+    };
+    let nowhere = Path::new("");
+
+    // Nothing is there yet: each error names the folder that was really searched.
+    for (set, at) in [
+        (None, home.join("ASIF")),
+        (Some(nowhere), home.join("ASIF")),
+        (Some(fleet.as_path()), fleet.clone()),
+    ] {
+        let (code, said) = run(&["show", "sample"], set);
+        assert_eq!(code, Some(1), "{said}");
+        let pod = at.join("infra/tmux/sample.yaml").display().to_string();
+        assert!(said.contains(&pod), "{pod}: {said}");
+        let (code, said) = run(&["preflight"], set);
+        assert_eq!(code, Some(1), "{said}");
+        let scripts = at.join("scripts").display().to_string();
+        assert!(
+            said.contains(&scripts) && said.contains("--against"),
+            "{said}"
+        );
+    }
+
+    // The same pod name in both folders, each with another window, and one heartbeat script.
+    for (at, window) in [
+        (home.join("ASIF"), "home-window"),
+        (fleet.clone(), "fleet-window"),
+    ] {
+        std::fs::create_dir_all(at.join("infra/tmux")).unwrap();
+        std::fs::create_dir_all(at.join("scripts")).unwrap();
+        std::fs::write(
+            at.join("infra/tmux/sample.yaml"),
+            format!(
+                "name: sample\nwindows:\n  - name: {window}\n    panes:\n      - cwd: \"/tmp\"\n"
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            at.join("scripts/cos-heartbeat.sh"),
+            "# no targets in here\n",
+        )
+        .unwrap();
+    }
+    // A project's .env has no say in where the user's pods are.
+    let line = format!("FORGE_POD_FLEET_DIR={}\n", fleet.display());
+    std::fs::write(project.join(".env"), line).unwrap();
+    for (set, window) in [
+        (None, "home-window"),
+        (Some(nowhere), "home-window"),
+        (Some(fleet.as_path()), "fleet-window"),
+    ] {
+        let (code, said) = run(&["show", "sample"], set);
+        assert_eq!(code, Some(0), "{said}");
+        assert!(said.contains(window), "{set:?}: {said}");
+    }
+    // A pod runs commands: a file of the project with the same name does not come before the user's.
+    let own = std::fs::read_to_string(home.join("ASIF/infra/tmux/sample.yaml")).unwrap();
+    for name in ["sample", "sample.yaml"] {
+        std::fs::write(
+            project.join(name),
+            own.replace("home-window", "project-window"),
+        )
+        .unwrap();
+    }
+    for (set, window) in [
+        (None, "home-window"),
+        (Some(fleet.as_path()), "fleet-window"),
+    ] {
+        let (code, said) = run(&["show", "sample"], set);
+        assert_eq!(code, Some(0), "{said}");
+        assert!(said.contains(window), "{set:?}: {said}");
+    }
+    for set in [None, Some(nowhere)] {
+        let (code, said) = run(&["preflight"], set);
+        assert_eq!(
+            code,
+            Some(2),
+            "the script in ~/ASIF is found, and empty: {said}"
+        );
+        assert!(said.contains("no targets extracted"), "{said}");
+    }
+    std::fs::remove_file(home.join("ASIF/scripts/cos-heartbeat.sh")).unwrap();
+    let (code, said) = run(&["preflight"], Some(&fleet));
+    assert_eq!(code, Some(2), "found, and empty: {said}");
+    assert!(said.contains("no targets extracted"), "{said}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn missing_tmux_degrades_with_a_clear_message() {
     // Lego Snap: tmux absent must produce a named, actionable error — not a panic or a raw
     // subprocess failure. Simulated with an empty PATH so the binary cannot be found.
