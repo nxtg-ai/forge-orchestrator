@@ -437,7 +437,7 @@ impl App {
         match event {
             AgentEvent::Output {
                 ref task_id,
-                ref agent,
+                agent: _,
                 ref line,
             } if task_id == "__shell__" => {
                 self.shell_output.push_back(line.clone());
