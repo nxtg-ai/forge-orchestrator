@@ -26,9 +26,9 @@ You also need:
 curl -sSL https://raw.githubusercontent.com/nxtg-ai/forge-orchestrator/main/install.sh | sh
 ```
 
-The installer installs Forge v1.8.8, the pinned release, not whichever release is newest.
+The installer installs Forge v1.8.9, the pinned release, not whichever release is newest.
 
-Verify: `forge --version` should print `forge 1.8.8`
+Verify: `forge --version` should print `forge 1.8.9`
 
 ## Step 2: Initialize Your Project
 
@@ -132,11 +132,26 @@ agy --version
 
 ## Step 7: Run Everything
 
+Forge asks before it runs a project from v1.8.9 on. With an older version (`forge --version`), update first: earlier versions run a project's tasks and checks without asking.
+
+A project you made with `forge init` can start its agents right away; checks that were in the folder already, such as a test script, are shown to you once. A project that came with a `.forge/` folder of its own, from a clone for example, cannot: its tasks, its settings and its scripts were written by someone else. `forge run`, `forge start` and `forge dashboard` then show what would start and ask you once. Forge keeps your answer in `~/.forge/allowed/`, not in the project. It belongs to the folder: before you put another project in the same place, take it back with `forge allow --remove`. It asks again when the project wants more than you allowed: `yolo` permissions, `api` auth, the `pty` dashboard or another check script. New tasks alone are no new question. Only the dashboard runs checks, so it asks about a changed one when you open it, but not with `--watch`. Once it has given an agent a task, it runs the checks as they then are.
+
+Without a terminal, in CI for example, forge cannot ask, so a project you have not allowed runs no task and no check there. Look at the project, then allow it with a command:
+
+```bash
+forge allow            # shows what the project may start now, and allows it
+forge allow --remove   # takes that back
+```
+
+`forge dashboard --watch` shows the tasks and starts nothing by itself.
+
 ### Option A: Full Autonomous Mode (Recommended)
 
 ```bash
 forge start
 ```
+
+When Claude uses your subscription, `forge start` first stops at a notice about the risk for your account, with both ways to go on.
 
 This launches ALL detected agents in parallel:
 - Each agent gets its own thread

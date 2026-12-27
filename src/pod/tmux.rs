@@ -14,7 +14,7 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
-use super::config::{Pane, PodConfig, Window, expand_path};
+use super::config::{PodConfig, Window, pane_dir};
 use super::error::{PodError, Result};
 
 /// Points tmux at a private server. Test isolation only — unset in production.
@@ -76,48 +76,64 @@ impl Tmux {
         Ok(out)
     }
 
+    /// The tmux id (`$3`) of the session with exactly this name, `None` when there is none.
+    ///
+    /// Every other lookup goes through here. `-t <name>` is no lookup by name: tmux reads `$x`, `@x`
+    /// and `%x` as ids and a `;` at the end as the end of the command, and it takes `pl` for a
+    /// session called `plain`.
+    pub fn session_id(name: &str) -> Result<Option<String>> {
+        let out = Self::run(&["list-sessions", "-F", "#{session_id} #{session_name}"])?;
+        Ok(String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .filter_map(|line| line.split_once(' '))
+            .find(|(_, found)| *found == name)
+            .map(|(id, _)| id.to_string()))
+    }
+
+    /// The `-t` value for a session that must be there.
+    pub fn session_target(name: &str) -> Result<String> {
+        Self::session_id(name)?
+            .ok_or_else(|| PodError::Other(anyhow::anyhow!("tmux has no session named '{name}'")))
+    }
+
     /// List a session's panes for recovery — **socket-aware and exit-status validated**, because it
     /// routes through [`Tmux::run`] (which prepends `-L <socket>` and returns `Err` on a non-zero
     /// tmux exit). An earlier version shelled out to `tmux` directly: it ignored
     /// `FORGE_POD_TMUX_SOCKET` (hitting the operator's real server) and swallowed the exit status, so
-    /// a failed enumeration looked like "no dead panes". Format: `window|pane_index|pane_dead`.
+    /// a failed enumeration looked like "no dead panes".
+    /// Format: `pane_dead|pane_index|pane_id|window`. The name is free text, so it comes last.
     pub fn list_panes_for(session: &str) -> Result<String> {
         let out = Self::run(&[
             "list-panes",
             "-t",
-            session,
+            &Self::session_target(session)?,
             "-s",
             "-F",
-            "#{window_name}|#{pane_index}|#{pane_dead}",
+            "#{pane_dead}|#{pane_index}|#{pane_id}|#{window_name}",
         ])?;
         Ok(String::from_utf8_lossy(&out.stdout).into_owned())
     }
 
+    /// The folder tmux started a pane in, `None` when this tmux does not say (3.2a does not).
+    pub fn pane_start_path(pane_id: &str) -> Result<Option<String>> {
+        let out = Self::run(&["display-message", "-p", "-t", pane_id, "#{pane_start_path}"])?;
+        let path = String::from_utf8_lossy(&out.stdout);
+        let path = path.strip_suffix('\n').unwrap_or(&path);
+        Ok((!path.is_empty()).then(|| path.to_string()))
+    }
+
     pub fn session_exists(name: &str) -> bool {
-        tmux_command()
-            .args(["has-session", "-t", name])
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false)
+        matches!(Self::session_id(name), Ok(Some(_)))
     }
 
     /// Tri-state session existence — the recovery guard must distinguish "server up, session gone"
     /// (benign) from "cannot reach the server" (an error to surface). `session_exists` collapses
     /// BOTH to `false`, so a dead/unreachable server there reads as benign absence and a recovery
-    /// silently no-ops (regate round-2 A). `has-session` exits 1 either way; only the stderr
-    /// distinguishes them: `can't find session` ⇒ absent; `no server running` / `error connecting`
-    /// (or a spawn failure) ⇒ error.
+    /// silently no-ops (regate round-2 A).
     pub fn session_existence(name: &str) -> Existence {
-        match tmux_command().args(["has-session", "-t", name]).output() {
-            Ok(out) if out.status.success() => Existence::Present,
-            Ok(out) => {
-                let stderr = String::from_utf8_lossy(&out.stderr);
-                if stderr.to_lowercase().contains("can't find session") {
-                    Existence::ConfirmedAbsent
-                } else {
-                    Existence::Error(stderr.trim().to_string())
-                }
-            }
+        match Self::session_id(name) {
+            Ok(Some(_)) => Existence::Present,
+            Ok(None) => Existence::ConfirmedAbsent,
             Err(e) => Existence::Error(e.to_string()),
         }
     }
@@ -127,20 +143,29 @@ impl Tmux {
             .args(["list-sessions", "-F", "#{session_name}"])
             .output()?;
         if !out.status.success() {
-            // No server running is not an error — it means no sessions.
-            return Ok(Vec::new());
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            // No server running is not an error — it means no sessions. Anything else is one: an
+            // empty list would read as "nothing to do".
+            if stderr.contains("no server running") || stderr.contains("No such file or directory")
+            {
+                return Ok(Vec::new());
+            }
+            return Err(PodError::TmuxFailed {
+                cmd: "tmux list-sessions".into(),
+                code: out.status.code().unwrap_or(-1),
+                stderr: stderr.into_owned(),
+            });
         }
         Ok(String::from_utf8_lossy(&out.stdout)
             .lines()
-            .map(|s| s.to_string())
+            .map(String::from)
             .collect())
     }
 
     pub fn kill_session(name: &str) -> Result<()> {
-        if !Self::session_exists(name) {
-            return Ok(());
+        if let Ok(Some(id)) = Self::session_id(name) {
+            Self::run(&["kill-session", "-t", &id])?;
         }
-        Self::run(&["kill-session", "-t", name])?;
         Ok(())
     }
 }
@@ -166,7 +191,7 @@ pub fn spawn_plan(pod: &PodConfig) -> Result<Vec<TmuxArgs>> {
         .first()
         .ok_or_else(|| PodError::InvalidConfig("no panes in first window".into()))?;
 
-    let first_cwd = resolve_cwd(first_pane, pod_root.as_ref());
+    let first_cwd = pane_dir(first_pane, pod_root.as_deref());
     plan.push(owned(&[
         "new-session",
         "-d",
@@ -184,7 +209,7 @@ pub fn spawn_plan(pod: &PodConfig) -> Result<Vec<TmuxArgs>> {
     }
 
     for pane in first_window.panes.iter().skip(1) {
-        let pane_cwd = resolve_cwd(pane, pod_root.as_ref());
+        let pane_cwd = pane_dir(pane, pod_root.as_deref());
         plan.push(owned(&[
             "split-window",
             "-t",
@@ -207,23 +232,19 @@ pub fn spawn_plan(pod: &PodConfig) -> Result<Vec<TmuxArgs>> {
     }
 
     for window in pod.windows.iter().skip(1) {
-        plan.extend(window_plan(pod, window, pod_root.as_ref())?);
+        plan.extend(window_plan(pod, window, pod_root.as_deref())?);
     }
 
     Ok(plan)
 }
 
-fn window_plan(
-    pod: &PodConfig,
-    window: &Window,
-    pod_root: Option<&PathBuf>,
-) -> Result<Vec<TmuxArgs>> {
+fn window_plan(pod: &PodConfig, window: &Window, pod_root: Option<&Path>) -> Result<Vec<TmuxArgs>> {
     let mut plan = Vec::new();
     let first_pane = window
         .panes
         .first()
         .ok_or_else(|| PodError::InvalidConfig(format!("window '{}' has no panes", window.name)))?;
-    let first_cwd = resolve_cwd(first_pane, pod_root);
+    let first_cwd = pane_dir(first_pane, pod_root);
     let target_session = format!("{}:", pod.name);
 
     plan.push(owned(&[
@@ -242,7 +263,7 @@ fn window_plan(
     }
 
     for pane in window.panes.iter().skip(1) {
-        let pane_cwd = resolve_cwd(pane, pod_root);
+        let pane_cwd = pane_dir(pane, pod_root);
         plan.push(owned(&[
             "split-window",
             "-t",
@@ -305,28 +326,29 @@ impl<'a> PodSpawner<'a> {
     fn install_session_hooks(&self) -> Result<()> {
         let session = &self.pod.name;
         let exe = current_exe();
+        // The pod runs without its hooks (older tmux versions may not know them), so a failure does
+        // not stop it. But the user has to know that recovery will not.
+        let set = |kind: SessionHook| {
+            if let Err(e) = Tmux::set_hook(session, kind, &forge_hook(&exe, kind, session)) {
+                eprintln!(
+                    "forge: pod '{session}' runs without its {} hook: {e}",
+                    kind.tmux_name()
+                );
+            }
+        };
 
         if !self.pod.on_pane_dead.is_empty() {
-            // Best-effort: older tmux versions may not support the pane-died hook target.
-            let _ = Tmux::run(&[
-                "set-hook",
-                "-t",
-                session,
-                "pane-died",
-                &forge_hook(&exe, SessionHook::PaneDied, session),
-            ]);
+            set(SessionHook::PaneDied);
             // Keep dead panes around so the hook can observe them.
-            let _ = Tmux::run(&["set-option", "-t", session, "remain-on-exit", "on"]);
+            if let Err(e) = Tmux::session_target(session)
+                .and_then(|id| Tmux::run(&["set-option", "-t", &id, "remain-on-exit", "on"]))
+            {
+                eprintln!("forge: pod '{session}' keeps no dead panes, so none is recovered: {e}");
+            }
         }
 
         if !self.pod.after_detach.is_empty() {
-            let _ = Tmux::run(&[
-                "set-hook",
-                "-t",
-                session,
-                "client-detached",
-                &forge_hook(&exe, SessionHook::ClientDetached, session),
-            ]);
+            set(SessionHook::ClientDetached);
         }
         Ok(())
     }
@@ -411,48 +433,39 @@ fn hook_word(text: &str) -> String {
 }
 
 impl Tmux {
-    /// Read a session hook's value, `None` when the hook is unset.
+    /// Read a session hook's value, `None` when the hook is unset. A session that is not there, or a
+    /// tmux that cannot answer, is an error: read as "unset", the hook would be skipped silently.
     ///
-    /// tmux prints `pane-died[0] <value>`; the value is everything after the first `] `. An unset
-    /// hook makes `show-options` fail, which is reported as `None`, not an error.
-    pub fn show_hook(session: &str, kind: SessionHook) -> Option<String> {
-        let out = tmux_command()
-            .args(["show-options", "-t", session, kind.tmux_name()])
-            .output()
-            .ok()?;
-        if !out.status.success() {
-            return None;
-        }
-        let line = String::from_utf8_lossy(&out.stdout);
-        let line = line.trim_end();
-        if line.is_empty() {
-            return None;
-        }
-        line.split_once("] ").map(|(_, value)| value.to_string())
+    /// tmux prints `pane-died[0] <value>`; the value is everything after the first `] `. For an unset
+    /// hook it prints nothing, or, in some versions, fails with "invalid option".
+    pub fn show_hook(session: &str, kind: SessionHook) -> Result<Option<String>> {
+        let target = Self::session_target(session)?;
+        let line = match Self::run(&["show-options", "-t", &target, kind.tmux_name()]) {
+            Ok(out) => String::from_utf8_lossy(&out.stdout).trim_end().to_string(),
+            Err(PodError::TmuxFailed { stderr, .. })
+                if stderr.contains("invalid option") || stderr.contains("unknown option") =>
+            {
+                return Ok(None);
+            }
+            Err(e) => return Err(e),
+        };
+        Ok(line.split_once("] ").map(|(_, value)| value.to_string()))
     }
 
     /// Set a session hook to a literal value (passed as one argv element — no shell re-parse).
     pub fn set_hook(session: &str, kind: SessionHook, value: &str) -> Result<()> {
-        Tmux::run(&["set-hook", "-t", session, kind.tmux_name(), value])?;
+        let target = Self::session_target(session)?;
+        Tmux::run(&["set-hook", "-t", &target, kind.tmux_name(), value])?;
         Ok(())
     }
 
     /// Remove a session hook entirely.
     pub fn unset_hook(session: &str, kind: SessionHook) -> Result<()> {
-        // `-u` on an already-unset hook is not an error in practice; ignore a benign failure.
-        let _ = Tmux::run(&["set-hook", "-u", "-t", session, kind.tmux_name()]);
+        // `-u` on an already-unset hook is not an error.
+        let target = Self::session_target(session)?;
+        Tmux::run(&["set-hook", "-u", "-t", &target, kind.tmux_name()])?;
         Ok(())
     }
-}
-
-fn resolve_cwd(pane: &Pane, pod_root: Option<&PathBuf>) -> PathBuf {
-    if let Some(cwd) = pane.cwd.as_deref() {
-        return expand_path(cwd);
-    }
-    if let Some(root) = pod_root {
-        return root.clone();
-    }
-    std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
 }
 
 #[cfg(test)]

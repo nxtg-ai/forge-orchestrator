@@ -186,6 +186,13 @@ pub fn execute(project_root: &Path, name: Option<String>) -> anyhow::Result<()> 
         "✓".green().bold(),
         project_name.cyan().bold()
     );
+    // The user makes this project here and now, so forge does not ask them about its agents later.
+    if let Err(e) = crate::consent::allow_new(project_root) {
+        println!(
+            "  {} not noted as yours, so forge will ask: {e}",
+            "!".yellow()
+        );
+    }
     println!();
     println!("Next steps:");
     println!(

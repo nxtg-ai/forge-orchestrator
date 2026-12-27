@@ -27,9 +27,10 @@ cargo run -- uat               # Interactive UAT TUI
 
 ```
 src/
-├── main.rs              # Entry: tokio + clap CLI (13 subcommands)
+├── main.rs              # Entry: tokio + clap CLI
 ├── cli/                 # Command handlers (init, plan, run, start, dashboard, status,
 │                        #   sync, mcp, config, verify, uat)
+├── consent.rs           # The user's yes before a project starts agents or checks (~/.forge/allowed/)
 ├── core/                # Deterministic engine
 │   ├── state.rs         #   .forge/state.json — project metadata, auth modes, locks
 │   ├── task.rs          #   Task lifecycle — Pending→InProgress→Completed/Failed
@@ -118,7 +119,7 @@ Every adapter's `build_command_interactive()` MUST pass the tool's auto-approve 
 `--pty` flag launches native agent TUIs inside the dashboard:
 - **vt100 crate** for full terminal emulation (cursor, scroll, alt-screen)
 - **Ready-pattern detection** polls every 200ms, 300ms grace, text→500ms→Enter
-- **Completion detection:** signal file (`.forge/signals/T-xxx.complete`) or heuristic (pattern disappear→reappear + 10s min + 3s quiet)
+- **Completion detection:** signal file (`.forge/signals/T-xxx-<random>.complete`, a new name for each hand-out) or heuristic (pattern disappear→reappear + 10s min + 3s quiet)
 - Text and Enter MUST be separate PTY writes
 
 ## .forge/ Directory
@@ -131,7 +132,7 @@ Every adapter's `build_command_interactive()` MUST pass the tool's auto-approve 
 ├── tasks/           # T-xxx.md, V-xxx.md, F-xxx.md
 ├── knowledge/       # decisions/, learnings/, research/, patterns/
 ├── findings/        # UAT findings (JSON)
-├── signals/         # Completion signal files (T-xxx.complete)
+├── signals/         # Completion signal files (T-xxx-<random>.complete)
 └── uat-status.json  # Persistent UAT pass/fail state
 ```
 

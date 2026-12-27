@@ -64,7 +64,16 @@ fn load_template_from(dir: &Path, name: &str) -> Result<Option<PaneTemplate>> {
     Ok(Some(tpl))
 }
 
+/// The file behind the template `name` in `dir`, when a link takes it out of there. The folder is the
+/// user's own, and a link in it is normal (settings kept in one repo), so it is used, and named.
+fn shared_template(dir: &Path, name: &str) -> Option<PathBuf> {
+    let real = dir.join(format!("{name}.yaml")).canonicalize().ok()?;
+    let dir = dir.canonicalize().ok()?;
+    (!real.starts_with(dir)).then_some(real)
+}
+
 pub fn apply_templates(pod: &mut PodConfig) -> Result<()> {
+    let mut named = std::collections::HashSet::new();
     let pod_template = pod.template.clone();
     for window in &mut pod.windows {
         for pane in &mut window.panes {
@@ -78,6 +87,14 @@ pub fn apply_templates(pod: &mut PodConfig) -> Result<()> {
                 );
                 continue;
             };
+            if named.insert(name.to_string())
+                && let Some(real) = template_dir().and_then(|dir| shared_template(&dir, name))
+            {
+                eprintln!(
+                    "forge: template '{name}' is a link, read from {}",
+                    real.display()
+                );
+            }
             merge_pane_template(pane, &tpl);
         }
     }
@@ -207,5 +224,21 @@ mod tests {
             pod.windows[0].panes[0].template.as_deref(),
             Some("pane-level")
         );
+    }
+
+    /// A linked template is used, as people keep their settings in one repo, and the real file named.
+    #[test]
+    fn a_linked_template_is_read_and_named() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let dir = tmp.path().join("templates");
+        std::fs::create_dir(&dir).unwrap();
+        let real = tmp.path().join("shared.yaml");
+        std::fs::write(&real, "default_command: x\n").unwrap();
+        std::os::unix::fs::symlink(&real, dir.join("linked.yaml")).unwrap();
+        std::fs::write(dir.join("own.yaml"), "default_command: x\n").unwrap();
+        assert!(load_template_from(&dir, "linked").unwrap().is_some());
+        let real = real.canonicalize().unwrap();
+        assert_eq!(shared_template(&dir, "linked"), Some(real));
+        assert_eq!(shared_template(&dir, "own"), None);
     }
 }

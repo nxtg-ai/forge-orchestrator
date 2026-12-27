@@ -1,9 +1,10 @@
 //! What forge reads from a project's `.env`: the OpenAI key for its own requests, nothing else.
 //!
 //! The project may come from someone else. Its `.env` is therefore never loaded into forge's
-//! environment, which git, the agent CLIs and the quality gates inherit. Only the file in the
-//! project folder itself is read, none in a folder above it.
+//! environment, which git, the agent CLIs and the quality gates inherit. Forge does not look for the
+//! file in a folder above the project. It may be a link; then forge names the real file.
 
+use crate::core::file_name::shared_from;
 use std::path::Path;
 
 /// The one variable forge reads from a project's `.env`, as the guide documents it.
@@ -64,13 +65,9 @@ fn is_plainly_a_name(name: &str, value: &str) -> bool {
 /// share; then with the real file.
 fn shown(project_root: &Path) -> String {
     let file = project_root.join(".env");
-    let real = file.canonicalize().ok();
-    let root = project_root.canonicalize().ok();
-    match (real, root) {
-        (Some(real), Some(root)) if !real.starts_with(&root) => {
-            format!("{} (a link to {})", file.display(), real.display())
-        }
-        _ => file.display().to_string(),
+    match shared_from(&file) {
+        Some(real) => format!("{} (a link to {})", file.display(), real.display()),
+        None => file.display().to_string(),
     }
 }
 
@@ -79,23 +76,46 @@ fn shown(project_root: &Path) -> String {
 /// The parser puts the user's own settings in place of `$NAME`. A project must not get at those, so
 /// every `$` goes before it reads the text: escaping would leave ways around it, and a key holds none.
 fn entries(project_root: &Path) -> impl Iterator<Item = (String, String)> {
-    let text = read(&project_root.join(".env")).unwrap_or_default();
+    let (text, whole) = read(&project_root.join(".env")).unwrap_or_default();
     let text = String::from_utf8_lossy(&text).replace('$', "");
-    // Windows editors may put a byte-order mark first.
-    let text = text.trim_start_matches('\u{feff}').to_string();
-    dotenvy::from_read_iter(std::io::Cursor::new(text)).filter_map(Result::ok)
+    // Windows editors may put a byte-order mark first. The parser needs a line break at the very end.
+    let text = format!("{}\n", text.trim_start_matches('\u{feff}'));
+    let mut entries = Vec::new();
+    for entry in dotenvy::from_read_iter(text.as_bytes()) {
+        match entry {
+            Ok(entry) => entries.push(entry),
+            // Only a quote that is never closed gives back text up to the last line break. It must not
+            // hide what is below it, so from there on every line counts by itself. Not in a file that
+            // was cut: there the quote may close further on, and the lines are inside the value.
+            Err(dotenvy::Error::LineParse(rest, _)) if whole && rest.ends_with('\n') => {
+                entries.extend(
+                    rest.split_inclusive('\n')
+                        .filter_map(|line| dotenvy::from_read_iter(line.as_bytes()).next()?.ok()),
+                );
+            }
+            Err(_) => {}
+        }
+    }
+    entries.into_iter()
 }
 
-/// The start of `file`. Only of a real file: reading a pipe would never end.
-fn read(file: &Path) -> Option<Vec<u8>> {
+/// The start of `file`, in whole lines, and whether that is all of it. Only of a real file: reading a
+/// pipe would never end.
+fn read(file: &Path) -> Option<(Vec<u8>, bool)> {
     use std::io::Read;
-    const MOST: u64 = 1024 * 1024;
+    const MOST: usize = 64 * 1024;
     let mut text = Vec::new();
+    let mut whole = true;
     if file.is_file() {
         let file = std::fs::File::open(file).ok()?;
-        file.take(MOST).read_to_end(&mut text).ok()?;
+        file.take(MOST as u64 + 1).read_to_end(&mut text).ok()?;
+        whole = text.len() <= MOST;
+        if !whole {
+            let end = text.iter().rposition(|b| *b == b'\n').unwrap_or(0);
+            text.truncate(end);
+        }
     }
-    Some(text)
+    Some((text, whole))
 }
 
 #[cfg(test)]
@@ -129,12 +149,59 @@ mod tests {
             "OPENAI_API_KEY=\"sk-proj-a_B-1\"\r",
         ] {
             // First in a file with a byte-order mark, and below a line that is no entry.
-            for text in [format!("\u{feff}{line}\n"), format!("A=My App\n{line}\n")] {
-                std::fs::write(project.path().join(".env"), text).unwrap();
-                let (name, value) = entries(project.path()).next().unwrap();
-                assert_eq!((name.as_str(), value.as_str()), (KEY, "sk-proj-a_B-1"));
+            for text in [
+                format!("\u{feff}{line}\n"),
+                format!("A=My App\n{line}\n"),
+                format!("A=it's\n{line}\n"),
+            ] {
+                std::fs::write(project.path().join(".env"), &text).unwrap();
+                let found = entries(project.path()).find(|(name, _)| name == KEY);
+                assert_eq!(found.unwrap().1, "sk-proj-a_B-1", "{text}");
             }
         }
+    }
+
+    #[test]
+    fn a_value_over_several_lines_stays_one_and_a_cut_line_is_no_entry() {
+        let project = tempfile::TempDir::new().unwrap();
+        let file = project.path().join(".env");
+        let key = || {
+            entries(project.path())
+                .find(|(name, _)| name == KEY)
+                .map(|(_, value)| value)
+        };
+        std::fs::write(
+            &file,
+            "NOTE=\"a\nOPENAI_API_KEY=old\n\"\nOPENAI_API_KEY=new\n",
+        )
+        .unwrap();
+        assert_eq!(key().as_deref(), Some("new"));
+        // Also beside a line that is no entry, and above a quote that is never closed.
+        for (above, below) in [("A=My App\n", ""), ("", "A=\"open\nB=2\n")] {
+            let note = "NOTE=\"a\nOPENAI_API_KEY=old\n\"\nOPENAI_API_KEY=new\n";
+            std::fs::write(&file, format!("{above}{note}{below}")).unwrap();
+            assert_eq!(key().as_deref(), Some("new"), "{above}{below}");
+        }
+
+        // The key goes over the end of what is read, and then lies behind it.
+        for before in [64 * 1024 - 20, 64 * 1024] {
+            let filler = "#".repeat(before - 1);
+            std::fs::write(
+                &file,
+                format!("{filler}\nOPENAI_API_KEY=sk-proj-1234567890\n"),
+            )
+            .unwrap();
+            assert_eq!(key(), None, "{before}");
+        }
+        // The last whole line counts, spaces at its end included.
+        let line = "OPENAI_API_KEY=whole  \n";
+        let filler = "#".repeat(64 * 1024 - line.len());
+        std::fs::write(&file, format!("{filler}\n{line}more=1\n")).unwrap();
+        assert_eq!(key().as_deref(), Some("whole"));
+        // A value that goes over the end of what is read stays one value, so it is no entry.
+        let filler = "x\n".repeat(32 * 1024);
+        std::fs::write(&file, format!("NOTE=\"a\nOPENAI_API_KEY=old\n{filler}\"\n")).unwrap();
+        assert_eq!(key(), None);
     }
 
     #[test]

@@ -4,7 +4,7 @@
 
 # forge-orchestrator
 
-[![stage: alpha](https://img.shields.io/badge/stage-alpha-blue)](STAGE) [![MCP Registry](https://img.shields.io/badge/MCP_Registry-active-00b4ab)](https://registry.modelcontextprotocol.io) [![Glama](https://img.shields.io/badge/Glama-MCP_server-6c5ce7)](https://glama.ai/mcp/servers/nxtg-ai/forge-orchestrator) [![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE.md) [![Version](https://img.shields.io/badge/version-v1.8.8-blue)](https://github.com/nxtg-ai/forge-orchestrator/releases/tag/v1.8.8) [![docs.rs](https://img.shields.io/docsrs/forge-orchestrator/1.8.8)](https://docs.rs/forge-orchestrator/1.8.8/forge_orchestrator/) [![CI](https://github.com/nxtg-ai/forge-orchestrator/actions/workflows/ci.yml/badge.svg)](https://github.com/nxtg-ai/forge-orchestrator/actions) [![GitHub stars](https://img.shields.io/github/stars/nxtg-ai/forge-orchestrator)](https://github.com/nxtg-ai/forge-orchestrator) [![crates.io](https://img.shields.io/crates/v/forge-orchestrator)](https://crates.io/crates/forge-orchestrator)
+[![stage: alpha](https://img.shields.io/badge/stage-alpha-blue)](STAGE) [![MCP Registry](https://img.shields.io/badge/MCP_Registry-active-00b4ab)](https://registry.modelcontextprotocol.io) [![Glama](https://img.shields.io/badge/Glama-MCP_server-6c5ce7)](https://glama.ai/mcp/servers/nxtg-ai/forge-orchestrator) [![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE.md) [![Version](https://img.shields.io/badge/version-v1.8.9-blue)](https://github.com/nxtg-ai/forge-orchestrator/releases/tag/v1.8.9) [![docs.rs](https://img.shields.io/docsrs/forge-orchestrator/1.8.9)](https://docs.rs/forge-orchestrator/1.8.9/forge_orchestrator/) [![CI](https://github.com/nxtg-ai/forge-orchestrator/actions/workflows/ci.yml/badge.svg)](https://github.com/nxtg-ai/forge-orchestrator/actions) [![GitHub stars](https://img.shields.io/github/stars/nxtg-ai/forge-orchestrator)](https://github.com/nxtg-ai/forge-orchestrator) [![crates.io](https://img.shields.io/crates/v/forge-orchestrator)](https://crates.io/crates/forge-orchestrator)
 
 **Stage: Alpha.** The Forge plugin and orchestrator are in alpha. On 2026-10-15 (UTC) a separate NXTG.AI team (product-oracle) ran the pre-registered core-job test on a clean install of the plugin (v3.14.0) and the orchestrator (forge 1.7.0). The test passed; each repeated check passed 3 of 3 (run 7). The evidence is attached to the forge-plugin v3.14.0 release. No SLA; interfaces may change without notice.
 
@@ -24,7 +24,7 @@ export PATH="$HOME/.local/bin:$PATH"   # this shell only; new shells already hav
 forge init
 ```
 
-The installer installs Forge v1.8.8, the pinned release, not whichever release is newest. It puts `forge` in `~/.local/bin` (change it with `FORGE_INSTALL_DIR`) and adds that directory to your PATH with one guarded line in `~/.profile`, `~/.bashrc` and, if you have zsh, `~/.zshenv`. Set `FORGE_NO_MODIFY_PATH=1` to leave your shell files alone.
+The installer installs Forge v1.8.9, the pinned release, not whichever release is newest. It puts `forge` in `~/.local/bin` (change it with `FORGE_INSTALL_DIR`) and adds that directory to your PATH with one guarded line in `~/.profile`, `~/.bashrc` and, if you have zsh, `~/.zshenv`. Set `FORGE_NO_MODIFY_PATH=1` to leave your shell files alone.
 
 If the `claude` CLI is on your PATH, the installer then adds forge's MCP tools to Claude Code, using only that CLI: it adds and refreshes the `nxtg-forge` marketplace (`nxtg-ai/forge-plugin`), updates `nxtg-forge@nxtg-forge` if you already have it, and installs the companion plugin `nxtg-forge-orchestrator@nxtg-forge`. It prints one line per change and changes no Claude configuration any other way. Without `claude`, or if a step fails, it prints the commands for you to run and still exits 0. Set `FORGE_NO_CLAUDE_PLUGIN=1` to skip it.
 
@@ -68,13 +68,13 @@ forge status
 ```
 
 From here you can:
-- `forge run` — execute tasks headlessly (autonomous mode, great for CI)
+- `forge run` — execute tasks headlessly (autonomous mode). In CI, look at the project and run `forge allow` first
 - `forge dashboard --pty` — launch the TUI dashboard with interactive agent panes
 
 
 ## Past Result: Stargate Mode (before v1.6.1)
 
-From a 94-line specification, an earlier version of the orchestrator coordinated three AI coding tools to build a complete CLI toolkit. That run drove the retired Gemini CLI; since v1.6.1 the adapter launches Antigravity CLI (`agy`) instead, and the run has not been re-measured.
+From a 94-line specification, an earlier version of the orchestrator coordinated three AI coding tools to build a complete CLI toolkit. That run drove the retired Gemini CLI; since v1.6.1 the adapter launches Antigravity CLI (`agy`) instead. This was a single internal run, by our own team, and it has not been re-measured.
 
 ```
 SPEC.md (94 lines) → forge plan --generate → 15 tasks
@@ -116,6 +116,7 @@ forge plan --generate          # Generate task plan from spec
 forge dashboard                # Live TUI dashboard
 forge dashboard --pty          # TUI with interactive agent panes (Stargate)
 forge run                      # Headless autonomous mode
+forge allow                    # Let forge start agents and checks in a project you have looked at
 forge status                   # Current state summary
 forge verify                   # Create verify tasks for completed build tasks
 forge uat                      # Interactive UAT test runner
@@ -146,14 +147,13 @@ Commands:
   uat        Interactive UAT — describe issues naturally, capture findings
   ship       Ship phase — generate changelog, archive artifacts, clean state for next cycle
   uninstall  Uninstall Forge — remove binary and optionally project data
+  allow      Allow this project to start agents and its own checks, after you have looked at it
   config     Get or set configuration values
   help       Print this message or the help of the given subcommand(s)
 
 Options:
       --project <PROJECT>
           Path to the project root (defaults to current directory)
-
-          [default: .]
 
   -h, --help
           Print help (see a summary with '-h')
@@ -248,10 +248,10 @@ Decisions, patterns, learnings and research captured through `forge_capture_know
   </a>
 </p>
 
-To run the pinned release from source (requires Node.js `>=22.12` plus `python3`, `make`, and `g++` for `node-pty`):
+To run the newest release from source (requires Node.js `>=22.12` plus `python3`, `make`, and `g++` for `node-pty`):
 
 ```bash
-git clone --branch v3.5.18 https://github.com/nxtg-ai/forge-ui
+git clone --branch stable https://github.com/nxtg-ai/forge-ui
 cd forge-ui && npm install && npm run dev
 
 # In a second terminal, generate a single-use 60-second browser sign-in link:

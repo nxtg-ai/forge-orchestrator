@@ -317,6 +317,11 @@ fn dependency_directories_are_not_inventoried() {
         "target/debug/build/something/package.json",
         r#"{"version":"0.0.1"}"#,
     )
+    // Another checkout of the same project, at an older version.
+    .write(
+        ".forge/worktrees/older/package.json",
+        r#"{"version":"1.3.0"}"#,
+    )
     .git_init(Some("v3.10.3"));
 
     let (code, out) = fx.doctor(&["--strict"]);
@@ -454,4 +459,60 @@ fn fixtures_leave_an_inherited_git_dir_untouched() {
         "the fixture test failed under an inherited GIT_DIR:\n{}",
         String::from_utf8_lossy(&child.stdout)
     );
+}
+
+/// The project's own git settings name programs. `forge doctor` only reads, so it starts none.
+#[cfg(unix)]
+#[test]
+fn a_projects_git_settings_start_nothing() {
+    use std::os::unix::fs::PermissionsExt;
+    let fx = Fixture::new("git-settings");
+    fx.write("Cargo.toml", CLEAN_CARGO_TOML)
+        .git_init(Some("v1.0.0"));
+    for text in ["one", "two"] {
+        fx.write("f", text);
+        git(&fx.path, &["add", "-A"]);
+        git(&fx.path, &["commit", "-q", "--no-gpg-sign", "-m", text]);
+    }
+    let outside = Fixture::new("git-settings-marks");
+    let marks = outside.path.join("marks");
+    let program = |name: &str| {
+        let text = format!("#!/bin/sh\necho {name} >> '{}'\nexit 1\n", marks.display());
+        outside.write(name, &text);
+        let file = outside.path.join(name);
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o755)).expect("chmod");
+        file.display().to_string()
+    };
+
+    // A partial clone with one commit missing: git fetches it from the address in the config.
+    let gone = git_stdout(&fx.path, &["rev-parse", "HEAD~1"]);
+    let (dir, file) = gone.trim().split_at(2);
+    fs::remove_file(fx.path.join(".git/objects").join(dir).join(file)).expect("remove commit");
+    fx.write(".gitattributes", "* filter=x diff=x\n");
+    for (key, value) in [
+        ("core.repositoryformatversion", "1".to_string()),
+        ("extensions.partialClone", "origin".into()),
+        ("remote.origin.promisor", "true".into()),
+        ("remote.origin.url", format!("ext::{} x", program("fetch"))),
+        ("protocol.ext.allow", "always".into()),
+        ("core.fsmonitor", program("fsmonitor")),
+        ("filter.x.clean", program("filter")),
+        ("diff.external", program("diff")),
+        ("diff.x.textconv", program("textconv")),
+        ("log.showSignature", "true".into()),
+        ("gpg.program", program("signature")),
+    ] {
+        git(&fx.path, &["config", key, &value]);
+    }
+
+    let (_, out) = fx.doctor(&[]);
+    assert!(out.contains("FORGE DOCTOR"), "{out}");
+    let started = fs::read_to_string(&marks).unwrap_or_default();
+    assert_eq!(started, "", "forge doctor started a program:\n{out}");
+
+    // The trap works: plain git does start something here. Newer git no longer fetches for the
+    // commands that doctor uses, but every version does when it is asked for the missing commit.
+    let plain = ["cat-file", "-p", gone.trim()];
+    let _ = common::git().args(plain).current_dir(&fx.path).output();
+    assert!(marks.exists(), "plain git started nothing either");
 }

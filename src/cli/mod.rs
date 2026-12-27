@@ -52,8 +52,8 @@ pub struct Cli {
     pub command: Commands,
 
     /// Path to the project root (defaults to current directory)
-    #[arg(long, global = true, default_value = ".")]
-    pub project: String,
+    #[arg(long, global = true)]
+    pub project: Option<String>,
 }
 
 /// All available `forge` subcommands.
@@ -141,7 +141,7 @@ pub enum Commands {
 
     /// Live TUI dashboard — task board, agent output, event log
     Dashboard {
-        /// Watch mode: display tasks without auto-executing
+        /// Watch mode: show the tasks. Starts no task, no check and, without --pty, no agent
         #[arg(short, long)]
         watch: bool,
 
@@ -201,6 +201,13 @@ pub enum Commands {
         /// Also remove .forge/ project data and ~/.forge/ global config
         #[arg(long)]
         force: bool,
+    },
+
+    /// Allow this project to start agents and its own checks, after you have looked at it
+    Allow {
+        /// Take the permission back
+        #[arg(long)]
+        remove: bool,
     },
 
     /// Get or set configuration values

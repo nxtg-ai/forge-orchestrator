@@ -1,6 +1,7 @@
 use std::path::Path;
 
 use crate::brain::project_env::openai_key;
+use crate::consent::follow_config;
 use crate::core::state::StateManager;
 
 /// Execute `forge config` subcommands
@@ -52,6 +53,7 @@ pub fn execute(project_root: &Path, key: &str, value: &str) -> anyhow::Result<()
                         .insert(agent.to_string(), value.to_string());
                     state.updated_at = chrono::Utc::now();
                     state_mgr.save(&state)?;
+                    follow_config(project_root, key, value)?;
                     println!("✓ {agent} auth mode set to: {value}");
                     match value {
                         "subscription" => {
@@ -115,6 +117,7 @@ pub fn execute(project_root: &Path, key: &str, value: &str) -> anyhow::Result<()
                         .insert(agent.to_string(), value.to_string());
                     state.updated_at = chrono::Utc::now();
                     state_mgr.save(&state)?;
+                    follow_config(project_root, key, value)?;
                     println!("✓ {agent} permissions set to: {value}");
                     match value {
                         "safe" => {
@@ -184,6 +187,7 @@ pub fn execute(project_root: &Path, key: &str, value: &str) -> anyhow::Result<()
                 state.dashboard_mode = value.to_string();
                 state.updated_at = chrono::Utc::now();
                 state_mgr.save(&state)?;
+                follow_config(project_root, key, value)?;
                 println!("✓ dashboard.mode = {value}");
                 match value {
                     "pty" => {

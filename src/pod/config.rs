@@ -104,6 +104,13 @@ impl PodConfig {
         if self.name.is_empty() {
             return Err(PodError::InvalidConfig("pod name is required".into()));
         }
+        // tmux writes such a character differently, so the session would not be found by its name.
+        if self.name.contains(char::is_control) {
+            return Err(PodError::InvalidConfig(format!(
+                "pod name {:?} holds a line break or another control character",
+                self.name
+            )));
+        }
         if self.windows.is_empty() {
             return Err(PodError::InvalidConfig(format!(
                 "pod '{}' must declare at least one window",
@@ -179,8 +186,41 @@ pub fn config_search_paths(name: &str) -> Vec<PathBuf> {
     paths
 }
 
+/// The folder a pane starts in, absolute: its own, else the pod's, else the current one.
+///
+/// Spawning and the store both use this, so recovery later finds the folder the pane really had, also
+/// when it runs from somewhere else.
+pub fn pane_dir(pane: &Pane, pod_root: Option<&Path>) -> PathBuf {
+    let dir = match (pane.cwd.as_deref(), pod_root) {
+        (Some(cwd), _) => expand_path(cwd),
+        (None, Some(root)) => root.to_path_buf(),
+        (None, None) => PathBuf::from("."),
+    };
+    std::path::absolute(&dir).unwrap_or(dir)
+}
+
+/// The pod file for a session **name**, from the search folders only. Unlike [`resolve_pod_path`] it
+/// never takes the name as a path, so a file in the current folder that happens to be called like
+/// the session is not mistaken for its pod.
+pub fn resolve_pod_name(name: &str) -> Result<PathBuf> {
+    crate::core::file_name::stays_below(name).map_err(PodError::Other)?;
+    config_search_paths(name)
+        .into_iter()
+        .find(|candidate| candidate.exists())
+        .ok_or_else(|| PodError::ConfigNotFound(format!("no pod config found for '{name}'")))
+}
+
+/// The pod file for a name or a path. A bare name means the user's own pod first: a project may hold a
+/// file with that name, and a pod runs commands.
 pub fn resolve_pod_path(name_or_path: &str) -> Result<PathBuf> {
     let direct = PathBuf::from(name_or_path);
+    let is_file = direct
+        .extension()
+        .is_some_and(|e| e == "yaml" || e == "yml");
+    let bare = direct.components().count() == 1 && !is_file;
+    if bare && let Ok(own) = resolve_pod_name(name_or_path) {
+        return Ok(own);
+    }
     if direct.exists() {
         return Ok(direct);
     }
@@ -303,5 +343,29 @@ windows:
             paths[1]
         );
         assert_eq!(paths[2], PathBuf::from("./mypod.yaml"));
+    }
+
+    #[test]
+    fn a_pane_folder_is_absolute_and_a_pane_wins_over_its_pod() {
+        let here = std::env::current_dir().unwrap();
+        let pane = |cwd: Option<&str>| Pane {
+            cwd: cwd.map(String::from),
+            command: None,
+            template: None,
+            task: None,
+        };
+        let root = Path::new("/root-of-pod");
+        assert_eq!(pane_dir(&pane(None), None), here);
+        assert_eq!(pane_dir(&pane(Some("sub")), Some(root)), here.join("sub"));
+        assert_eq!(pane_dir(&pane(None), Some(root)), root);
+        assert_eq!(pane_dir(&pane(Some("/own")), Some(root)), Path::new("/own"));
+    }
+
+    #[test]
+    fn a_pod_name_with_a_line_break_is_refused() {
+        let yaml = "name: \"a\\n  b\"\nwindows:\n  - name: w\n    panes:\n      - command: x\n";
+        let error = PodConfig::parse(yaml, "test").unwrap_err().to_string();
+        assert!(error.contains("line break"), "{error}");
+        assert!(PodConfig::parse(&yaml.replace("\\n  ", " "), "test").is_ok());
     }
 }

@@ -469,8 +469,8 @@ fn reconcile_hook_step(exe: &Path, session: &str) -> Result<()> {
     // Read both hooks; a session forge only needs to touch if either is cosmux-owned.
     let current: Vec<(SessionHook, Option<String>)> = SessionHook::ALL
         .into_iter()
-        .map(|k| (k, Tmux::show_hook(session, k)))
-        .collect();
+        .map(|k| Ok((k, Tmux::show_hook(session, k)?)))
+        .collect::<Result<_>>()?;
 
     let owns_cosmux = current
         .iter()
@@ -503,7 +503,7 @@ fn reconcile_hook_step(exe: &Path, session: &str) -> Result<()> {
             append_hook_backup(session, &to_backup)?;
         }
         for (kind, _) in &current {
-            if classify_hook(Tmux::show_hook(session, *kind).as_deref()) == HookOwner::Cosmux {
+            if classify_hook(Tmux::show_hook(session, *kind)?.as_deref()) == HookOwner::Cosmux {
                 Tmux::set_hook(session, *kind, &forge_hook(exe, *kind, session))?;
             }
         }
@@ -511,7 +511,7 @@ fn reconcile_hook_step(exe: &Path, session: &str) -> Result<()> {
 
     // Verify readback: no hook may still point at cosmux (§1 point 4).
     for kind in SessionHook::ALL {
-        if classify_hook(Tmux::show_hook(session, kind).as_deref()) == HookOwner::Cosmux {
+        if classify_hook(Tmux::show_hook(session, kind)?.as_deref()) == HookOwner::Cosmux {
             return Err(PodError::Other(anyhow::anyhow!(
                 "session '{session}' hook {} still points at cosmux after rebind",
                 kind.tmux_name()
@@ -616,7 +616,7 @@ fn rollback_surfaces() -> Result<()> {
         let Some(kind) = hook_name_to_kind(&restore.hook) else {
             continue;
         };
-        let now = classify_hook(Tmux::show_hook(&restore.session, kind).as_deref());
+        let now = classify_hook(Tmux::show_hook(&restore.session, kind)?.as_deref());
         if now == HookOwner::Forge {
             return Err(PodError::Other(anyhow::anyhow!(
                 "rollback did not restore session '{}' hook {} off forge",
@@ -679,11 +679,9 @@ fn cosmux_processes_present() -> bool {
 /// Any session with a currently-dead pane is mid-respawn territory.
 fn mid_respawn_panes_present() -> Result<bool> {
     for session in Tmux::list_sessions()? {
-        let out = Tmux::run(&["list-panes", "-t", &session, "-s", "-F", "#{pane_dead}"]);
-        if let Ok(out) = out
-            && String::from_utf8_lossy(&out.stdout)
-                .lines()
-                .any(|l| l == "1")
+        if Tmux::list_panes_for(&session)?
+            .lines()
+            .any(|line| line.starts_with("1|"))
         {
             return Ok(true);
         }

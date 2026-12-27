@@ -323,7 +323,7 @@ impl Task {
 
 /// Write `content` to `path` through a temp file in the same directory and a rename, so a reader
 /// never sees a partly written file, and a symlink at `path` is replaced instead of followed.
-fn write_atomic(path: &Path, content: &[u8]) -> anyhow::Result<()> {
+pub(crate) fn write_atomic(path: &Path, content: &[u8]) -> anyhow::Result<()> {
     use std::io::Write;
     let dir = path.parent().unwrap_or_else(|| Path::new("."));
     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("task");
