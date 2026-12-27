@@ -30,8 +30,8 @@ Most multi-agent AI development breaks when tools don't know about each other.
 forge-orchestrator is the policy core that makes it work: a single Rust binary with zero
 runtime dependencies that coordinates Claude Code on shared codebases, with Codex CLI and Antigravity CLI (agy)
 as task runners.
-File-level locking keeps a task from starting while another one holds a file it names, so an overlap shows up
-before the work (up to v1.8.9 only for MCP claims and single-task runs); it does not stop a tool from writing. A knowledge flywheel captures decisions and
+File-level locking refuses a claim when another task already holds one of its files, so an overlap shows up at
+the claim; it does not stop a tool from writing. A knowledge flywheel captures decisions and
 patterns across tool sessions so the next agent starts with context, not from scratch. With the openai
 brain, drift detection compares completed tasks against the spec (the default brain does not score drift). A
 12-tool MCP server lets any connected AI client query and update orchestration state via stdio.

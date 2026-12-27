@@ -18,11 +18,17 @@ mod common;
 /// (claude without a prompt) it waits for prompts and touches the signal file when done.
 const AGENT: &str = r#"#!/bin/sh
 [ "$1" = --version ] && { echo 1.0; exit; }
+trap '' HUP # it does not end only because its terminal does
 work() {
   id=$(printf '%s' "$1" | grep -o 'T-[0-9]*' | head -1)
   key=$(printf '%s' "$1" | grep -o 'key=[a-z]*' | head -1)
   if mkdir "$ROOT/busy-$key" 2>/dev/null; then
     echo "start $id" >> "$ROOT/marks"
+    # It says that it is done, and works on.
+    [ "$key" = key=early ] && printf '%s\n' \
+      '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}' \
+      '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"forge_complete_task","arguments":{"task_id":"'"$id"'"}}}' |
+      "$FORGE" mcp >/dev/null 2>&1
     sleep "${WORK:-0.5}"
     rmdir "$ROOT/busy-$key"
     echo "end $id" >> "$ROOT/marks"
@@ -67,7 +73,7 @@ impl World {
             &["config", "codex.auth", "api"],
             &["allow"],
         ] {
-            let output = world.command(args).output().unwrap();
+            let output = world.run(args);
             assert!(output.status.success(), "{args:?}: {}", said(&output));
         }
         world
@@ -102,8 +108,31 @@ impl World {
             .env("HOME", self.root.path().join("home"))
             .env("PATH", self.path())
             .env("ROOT", self.root.path())
-            .env("FORGE_CLAIM_WAIT_SECS", "1");
+            .env("FORGE", common::forge_std().get_program())
+            .env("FORGE_CLAIM_WAIT_SECS", "4");
         cmd
+    }
+
+    /// Runs forge to its end. One that never ends is stopped, and the test fails.
+    fn run(&self, args: &[&str]) -> Output {
+        let mut cmd = self.command(args);
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let child = cmd.spawn().unwrap();
+        let id = child.id().to_string();
+        let (ended, wait) = std::sync::mpsc::channel();
+        let limit = std::thread::spawn(move || {
+            let hangs = wait.recv_timeout(Duration::from_secs(90)).is_err();
+            if hangs {
+                Command::new("kill").args(["-9", &id]).status().unwrap();
+            }
+            hangs
+        });
+        let output = child.wait_with_output().unwrap();
+        ended.send(()).ok();
+        assert!(!limit.join().unwrap(), "{args:?} hangs: {}", said(&output));
+        output
     }
 
     fn path(&self) -> String {
@@ -165,6 +194,12 @@ impl World {
 
     /// Runs the dashboard in a terminal until all three tasks are done.
     fn dashboard(&self, flags: &[&str]) -> String {
+        let done = |id| self.status(id) == TaskStatus::Completed;
+        self.dashboard_until(flags, || ["T-001", "T-002", "T-003"].into_iter().all(done))
+    }
+
+    /// Runs the dashboard in a terminal until `there`, then quits it with its own key.
+    fn dashboard_until(&self, flags: &[&str], there: impl Fn() -> bool) -> String {
         let size = PtySize {
             rows: 50,
             cols: 200,
@@ -197,11 +232,15 @@ impl World {
             String::from_utf8_lossy(&all).into_owned()
         });
         let end = Instant::now() + Duration::from_secs(90);
-        let done = |id| self.status(id) == TaskStatus::Completed;
-        while Instant::now() < end && !["T-001", "T-002", "T-003"].into_iter().all(done) {
+        while Instant::now() < end && !there() {
             std::thread::sleep(Duration::from_millis(100));
         }
         std::thread::sleep(Duration::from_millis(300));
+        let end = Instant::now() + Duration::from_secs(10);
+        keys.write_all(b"q").unwrap();
+        while Instant::now() < end && child.try_wait().unwrap().is_none() {
+            std::thread::sleep(Duration::from_millis(50));
+        }
         child.kill().ok();
         child.wait().ok();
         drop(keys);
@@ -217,22 +256,25 @@ fn said(output: &Output) -> String {
 #[test]
 fn a_run_of_all_tasks_keeps_them_apart_and_ends() {
     let world = World::with_overlap();
-    let output = world.command(&["run", "--parallel", "3"]).output().unwrap();
+    let output = world.run(&["run", "--parallel", "3"]);
     let said = said(&output);
     assert!(output.status.success(), "{said}");
     world.all_ran_apart(&said);
     let waits = "T-002 waits for src/a.rs held by T-001";
     assert_eq!(said.matches(waits).count(), 1, "said once: {said}");
+    let marks = world.marks();
+    let at = |mark| marks.find(mark).unwrap();
+    assert!(
+        at("start T-003") < at("end T-001"),
+        "the next one started: {marks}"
+    );
     assert!(!said.contains("name no files"), "{said}");
 }
 
 #[test]
 fn forge_start_keeps_them_apart_and_ends() {
     let world = World::with_overlap();
-    let output = world
-        .command(&["start", "--i-accept-subscription-risk"])
-        .output()
-        .unwrap();
+    let output = world.run(&["start", "--i-accept-subscription-risk"]);
     let said = said(&output);
     assert!(output.status.success(), "{said}");
     world.all_ran_apart(&said);
@@ -261,18 +303,23 @@ fn a_claim_keeps_every_other_way_out() {
     assert!(second.contains("held by T-001"), "{second}");
     assert_eq!(world.status("T-002"), TaskStatus::Pending);
 
-    let output = world
-        .command(&["run", "--task", "T-002", "--agent", "codex"])
-        .output()
-        .unwrap();
+    let output = world.run(&["run", "--task", "T-002", "--agent", "codex"]);
     assert!(
         said(&output).contains("locked by task T-001"),
         "{}",
         said(&output)
     );
 
+    assert_eq!(output.status.code(), Some(3));
+
+    // Its record cannot be moved away under it.
+    let output = world.run(&["ship"]);
+    assert!(!output.status.success() && said(&output).contains("T-001"));
+
     // A run does what it can, waits for the claim, and ends with a code of its own.
-    let output = world.command(&["run"]).output().unwrap();
+    let begin = Instant::now();
+    let output = world.run(&["run"]);
+    assert!(begin.elapsed() > Duration::from_secs(4), "it waited");
     let text = said(&output);
     assert_eq!(output.status.code(), Some(3), "{text}");
     assert!(text.contains("forge sync --give-back T-001"), "{text}");
@@ -286,16 +333,13 @@ fn a_claim_keeps_every_other_way_out() {
     assert!(!world.marks().contains("T-002"), "{}", world.marks());
 
     // A plain sync does not free it. The user's word does.
-    let output = world.command(&["sync"]).output().unwrap();
+    let output = world.run(&["sync"]);
     assert!(output.status.success(), "{}", said(&output));
     assert_eq!(world.status("T-001"), TaskStatus::Assigned);
     assert!(world.claim("T-002").contains("held by T-001"));
-    let output = world
-        .command(&["sync", "--give-back", "T-001"])
-        .output()
-        .unwrap();
+    let output = world.run(&["sync", "--give-back", "T-001"]);
     assert!(output.status.success(), "{}", said(&output));
-    let output = world.command(&["run"]).output().unwrap();
+    let output = world.run(&["run"]);
     assert!(output.status.success(), "{}", said(&output));
     world.all_ran_apart(&said(&output));
 }
@@ -304,10 +348,7 @@ fn a_claim_keeps_every_other_way_out() {
 fn forge_start_ends_too_when_only_a_claim_is_in_the_way() {
     let world = World::with_overlap();
     world.claim("T-001");
-    let output = world
-        .command(&["start", "--i-accept-subscription-risk"])
-        .output()
-        .unwrap();
+    let output = world.run(&["start", "--i-accept-subscription-risk"]);
     let said = said(&output);
     assert_eq!(output.status.code(), Some(3), "{said}");
     assert!(said.contains("forge sync --give-back T-001"), "{said}");
@@ -365,7 +406,7 @@ fn a_second_forge_leaves_the_work_of_the_first_alone() {
         .spawn();
     let mut first = first.unwrap();
     wait_for(|| world.marks().contains("start T-001"));
-    let output = world.command(&["run"]).output().unwrap();
+    let output = world.run(&["run"]);
     first.wait().unwrap();
     assert!(output.status.success(), "{}", said(&output));
     world.all_ran_apart(&said(&output));
@@ -395,14 +436,58 @@ fn what_a_forge_had_is_free_when_it_is_gone() {
         std::fs::remove_dir(world.root.path().join("busy-key=a")).unwrap();
 
         if with_sync {
-            let output = world.command(&["sync"]).output().unwrap();
+            let output = world.run(&["sync"]);
             assert!(said(&output).contains("T-001 was left behind"));
             assert_eq!(world.status("T-001"), TaskStatus::Pending);
         }
-        let output = world.command(&["run"]).output().unwrap();
+        let output = world.run(&["run"]);
         assert!(output.status.success(), "{}", said(&output));
         world.all_ran_apart(&said(&output));
     }
+}
+
+#[test]
+fn an_agent_that_outlives_its_forge_keeps_its_files() {
+    let world = World::with_overlap();
+    let mut first = world
+        .command(&["run", "--task", "T-001", "--agent", "claude"])
+        .env("WORK", "4")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    wait_for(|| world.marks().contains("start T-001"));
+    first.kill().unwrap(); // only forge
+    first.wait().unwrap();
+    let output = world.run(&["run"]);
+    let text = said(&output);
+    assert!(output.status.success(), "{text}");
+    assert!(text.contains("held by T-001"), "{text}");
+    let marks = world.marks();
+    assert!(!marks.contains("OVERLAP"), "{marks}");
+    assert!(marks.contains("end T-002"), "{marks}");
+}
+
+#[test]
+fn an_agent_that_says_done_and_works_on_keeps_its_files() {
+    let world = World::new();
+    world.task("T-001", "key=early", AgentType::Claude, &["src/a.rs"]);
+    world.task("T-002", "key=early", AgentType::Codex, &["src/a.rs"]);
+    world.task("T-003", "key=early", AgentType::Codex, &["src/a.rs"]);
+    let output = world.run(&["run", "--parallel", "3"]);
+    assert!(output.status.success(), "{}", said(&output));
+    world.all_ran_apart(&said(&output));
+}
+
+#[test]
+fn a_dashboard_that_is_closed_takes_its_agents_with_it() {
+    let world = World::with_overlap();
+    world.dashboard_until(&[], || world.marks().contains("start T-001"));
+    assert_eq!(world.status("T-001"), TaskStatus::Pending);
+    std::thread::sleep(Duration::from_secs(5)); // longer than its work
+    assert!(!world.marks().contains("end"), "{}", world.marks());
+    let state = std::fs::read_to_string(world.project.join(".forge/state.json")).unwrap();
+    assert!(!state.contains("\"holder\""), "{state}");
 }
 
 fn wait_for(there: impl Fn() -> bool) {
@@ -420,12 +505,16 @@ fn tasks_that_name_no_files_are_named_once_at_the_start() {
         world.task(&format!("T-00{n}"), "key=x", AgentType::Claude, &[]);
     }
     world.task("T-008", "key=y", AgentType::Claude, &["src/y.rs"]);
-    let output = world.command(&["run", "--parallel", "2"]).output().unwrap();
+    let output = world.run(&["run", "--parallel", "2"]);
     let text = said(&output);
     let line = "7 of 8 open tasks name no files, so forge cannot see whether they overlap: \
                 T-001, T-002, T-003, T-004, T-005 and 2 more";
     assert_eq!(text.matches(line).count(), 1, "{text}");
-    let output = world.command(&["run", "--parallel", "1"]).output().unwrap();
+    let world = World::new();
+    for id in ["T-001", "T-002"] {
+        world.task(id, "key=x", AgentType::Claude, &[]);
+    }
+    let output = world.run(&["run", "--parallel", "1"]);
     assert!(
         !said(&output).contains("name no files"),
         "{}",
@@ -443,7 +532,7 @@ fn a_spec_can_name_the_files_of_a_task() {
     let spec = |files: &str| {
         let text = format!("# App\n\n## Login\nA form.\nFiles: {files}\n\n## Search\nA list.\n");
         std::fs::write(world.project.join("SPEC.md"), text).unwrap();
-        let output = world.command(&["plan", "--generate"]).output().unwrap();
+        let output = world.run(&["plan", "--generate"]);
         (output.status.success(), said(&output))
     };
     for out in ["../other/a.rs", "/etc/hosts", "src/../../a.rs"] {

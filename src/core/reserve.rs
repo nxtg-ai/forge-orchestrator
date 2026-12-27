@@ -9,8 +9,10 @@ use super::state::{FileLock, ForgeState, StateManager};
 use super::task::{AgentType, Task, TaskManager, TaskStatus};
 use chrono::Utc;
 use std::fs::{File, OpenOptions, TryLockError};
+use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
-use std::sync::OnceLock;
+use std::process::Command;
+use std::sync::{Mutex, OnceLock};
 
 /// What came of an attempt to start a task.
 #[derive(Debug)]
@@ -23,18 +25,26 @@ pub enum Reserved {
     NotPending(TaskStatus),
 }
 
-/// This process as one that runs tasks. What it reserved is free when it is gone.
+/// This process as one that runs tasks. What it reserved is free when it is gone, and with it the
+/// agents it gave the lock to, see [`Running::hand_to`].
 #[derive(Debug)]
 pub struct Running {
     name: String,
-    path: PathBuf,
-    /// Holds the system lock for as long as it is open.
-    _file: File,
+    /// Holds the system lock for as long as it is open. The file stays when this ends: an agent may
+    /// have it open still. The next forge removes it.
+    file: File,
+}
+
+/// The names of this process, which needs no system lock to know that it runs.
+static OURS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+fn ours() -> std::sync::MutexGuard<'static, Vec<String>> {
+    OURS.lock().unwrap_or_else(|broken| broken.into_inner())
 }
 
 impl Drop for Running {
     fn drop(&mut self) {
-        std::fs::remove_file(&self.path).ok();
+        ours().retain(|name| *name != self.name);
     }
 }
 
@@ -43,8 +53,18 @@ pub(super) struct Exclusive {
     _file: Option<File>,
 }
 
+/// Forge's own files here are real ones. A link that came with a project could lead to a file that
+/// forge then removes or locks.
+fn real(path: &Path) -> anyhow::Result<()> {
+    if path.is_symlink() {
+        anyhow::bail!("{} is a link; remove it", path.display());
+    }
+    Ok(())
+}
+
 fn folder(forge_dir: &Path) -> anyhow::Result<PathBuf> {
     let dir = forge_dir.join("running");
+    real(&dir)?;
     if !dir.exists() {
         std::fs::create_dir_all(&dir)?;
         // Forge commits a finished task with `git add -A`; these files are never part of it.
@@ -53,15 +73,17 @@ fn folder(forge_dir: &Path) -> anyhow::Result<PathBuf> {
     Ok(dir)
 }
 
-fn open(path: &Path) -> std::io::Result<File> {
-    OpenOptions::new()
+fn open(path: &Path) -> anyhow::Result<File> {
+    real(path)?;
+    Ok(OpenOptions::new()
         .create(true)
         .truncate(false)
         .write(true)
-        .open(path)
+        .open(path)?)
 }
 
-/// Whether the system lock this process has on a file keeps a second one out. Some network folders say yes to both.
+/// Whether the system lock this process has on a file keeps a second one out. Some network folders
+/// say yes to both.
 fn keeps_out(path: &Path) -> bool {
     open(path).is_ok_and(|second| matches!(second.try_lock(), Err(TryLockError::WouldBlock)))
 }
@@ -94,55 +116,85 @@ pub(super) fn exclusive(forge_dir: &Path) -> anyhow::Result<Exclusive> {
     }
 }
 
+/// Whether this is the name of a forge. It can come from `state.json`, which can be a stranger's.
+fn is_name(name: &str) -> bool {
+    name.strip_prefix("forge-")
+        .is_some_and(|id| uuid::Uuid::try_parse(id).is_ok())
+}
+
 impl Running {
     pub fn start(forge_dir: &Path) -> anyhow::Result<Self> {
         let _exclusive = exclusive(forge_dir)?;
         let dir = folder(forge_dir)?;
-        // Files of processes that ended without cleaning up.
+        // Files of forges that ended.
         for entry in std::fs::read_dir(&dir)?.flatten() {
             let name = entry.file_name().to_string_lossy().into_owned();
-            if name.starts_with("forge-") && !is_running(forge_dir, &name) {
+            if is_name(&name) && !is_running(forge_dir, &name) {
                 std::fs::remove_file(entry.path()).ok();
             }
         }
         let name = format!("forge-{}", uuid::Uuid::new_v4());
-        let path = dir.join(&name);
-        let file = open(&path)?;
+        let file = open(&dir.join(&name))?;
         if let Err(e) = file.try_lock() {
             say_no_system_locks(&e.to_string());
         }
-        Ok(Self {
-            name,
-            path,
-            _file: file,
-        })
+        ours().push(name.clone());
+        Ok(Self { name, file })
+    }
+
+    /// Let an agent hold the lock too. When forge alone dies, its files stay reserved until the agent
+    /// is done. Not on Windows, and not for an agent in a terminal of the dashboard, which ends with it.
+    pub fn hand_to(&self, agent: &mut Command) {
+        #[cfg(unix)]
+        {
+            use std::os::fd::AsRawFd;
+            use std::os::unix::process::CommandExt;
+            let fd = self.file.as_raw_fd();
+            // SAFETY: runs in the new process before the agent starts. `fcntl` may be called there,
+            // and it only clears the flag that would close this file.
+            unsafe {
+                agent.pre_exec(move || match libc::fcntl(fd, libc::F_SETFD, 0) {
+                    -1 => Err(std::io::Error::last_os_error()),
+                    _ => Ok(()),
+                });
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = (agent, &self.file);
     }
 }
 
-/// Whether the forge with this name still runs.
+/// Whether the forge with this name, or an agent it started, still runs.
 fn is_running(forge_dir: &Path, name: &str) -> bool {
-    // The name comes from state.json, which can be a stranger's.
-    let plain = name.starts_with("forge-") && !name.contains(['/', '\\', '.', ':']);
-    plain
-        && File::open(forge_dir.join("running").join(name)).is_ok_and(|file| {
-            match file.try_lock() {
-                Ok(()) => false,
-                Err(TryLockError::WouldBlock) => true,
-                // No system locks here. Better wait for a forge that is gone than disturb one that is not.
-                Err(TryLockError::Error(_)) => true,
-            }
-        })
+    if !is_name(name) {
+        return false;
+    }
+    if ours().iter().any(|own| own == name) {
+        return true;
+    }
+    let path = forge_dir.join("running").join(name);
+    if real(&path).is_err() {
+        return false;
+    }
+    match File::open(&path) {
+        Ok(file) => match file.try_lock() {
+            Ok(()) => false,
+            Err(TryLockError::WouldBlock) => true,
+            // No system locks here. Better wait for a forge that is gone than disturb one that is not.
+            Err(TryLockError::Error(_)) => true,
+        },
+        Err(e) => e.kind() != ErrorKind::NotFound,
+    }
 }
 
-/// Whether a reservation still counts. That of a forge ends with the process; a claim through MCP has
-/// no process behind it and lasts until the task is finished or given back.
-fn is_live(forge_dir: &Path, lock: &FileLock, status: Option<&TaskStatus>) -> bool {
-    match (&lock.holder, status) {
-        (_, None | Some(TaskStatus::Completed | TaskStatus::Failed)) => false,
-        // Pending too: a task that is tried again keeps its files until then.
-        (Some(holder), _) => is_running(forge_dir, holder),
+/// Whether a reservation still counts. That of a forge lasts until this forge ends it, or is gone:
+/// the task may be reported as done, or be moved away, while its agent still works. A claim through
+/// MCP has no process behind it and lasts until the task is finished or given back.
+pub(super) fn is_live(forge_dir: &Path, lock: &FileLock, status: Option<&TaskStatus>) -> bool {
+    match &lock.holder {
+        Some(holder) => is_running(forge_dir, holder),
         // An older forge writes no holder. As before, its task does not outlive the next start.
-        (None, Some(status)) => *status == TaskStatus::Assigned,
+        None => status == Some(&TaskStatus::Assigned),
     }
 }
 
@@ -169,11 +221,19 @@ impl StateManager {
         let _exclusive = exclusive(&self.forge_dir)?;
         let tasks = TaskManager::new(&self.forge_dir);
         let mut task = tasks.get_task(task_id)?;
+        // On a disk that ignores letter case, `t-001` opens the file of T-001.
+        anyhow::ensure!(task.id == task_id, "there is no task {}", shown(task_id));
         let mut state = self.load()?;
         self.drop_dead(&mut state, &tasks);
 
         let own = state.active_locks.get(task_id);
-        if task.status != TaskStatus::Pending && (own.is_some() || !again) {
+        let can_start = match task.status {
+            TaskStatus::Pending => true,
+            // Claimed through MCP; an older forge kept no entry when the task names no files.
+            TaskStatus::Assigned => false,
+            _ => again && own.is_none(),
+        };
+        if !can_start {
             return Ok(Reserved::NotPending(task.status));
         }
         // Pending with a reservation: the forge that has it is about to try it again.
@@ -187,12 +247,11 @@ impl StateManager {
             Some(root) if !root.as_os_str().is_empty() => root,
             _ => Path::new("."),
         };
+        let wanted = named(root, &task.locked_files);
         let mut held: Vec<FileLock> = state
             .active_locks
             .values()
-            .filter(|lock| {
-                lock.task_id != task_id && overlap(root, &lock.files, &task.locked_files)
-            })
+            .filter(|lock| lock.task_id != task_id && overlap(&named(root, &lock.files), &wanted))
             .cloned()
             .collect();
         if !held.is_empty() {
@@ -213,6 +272,7 @@ impl StateManager {
         state.updated_at = Utc::now();
         self.write(&state)?;
 
+        let before = task.clone();
         task.status = match running {
             Some(_) => TaskStatus::InProgress,
             None => TaskStatus::Assigned,
@@ -220,11 +280,110 @@ impl StateManager {
         task.assigned_to = Some(agent.clone());
         task.updated_at = Utc::now();
         if let Err(e) = tasks.update_task(&task) {
+            // One of its two files may be written already.
+            tasks.update_task(&before).ok();
             state.active_locks.remove(task_id);
             self.write(&state)?;
             return Err(e);
         }
         Ok(Reserved::Yes(Box::new(task)))
+    }
+
+    /// End what [`StateManager::reserve`] began: change the task and free its files, in one step.
+    /// `None` when the task is with somebody else by now; then nothing changes.
+    pub fn end(
+        &self,
+        task_id: &str,
+        running: Option<&Running>,
+        change: impl FnOnce(&mut Task),
+    ) -> anyhow::Result<Option<Task>> {
+        let _exclusive = exclusive(&self.forge_dir)?;
+        let mut state = self.load()?;
+        if let Some(lock) = state.active_locks.get(task_id)
+            && lock.holder.as_deref() != running.map(|r| r.name.as_str())
+        {
+            return Ok(None);
+        }
+        let tasks = TaskManager::new(&self.forge_dir);
+        // Its files are free in any case, also when the task itself cannot be read or written.
+        let changed = tasks.get_task(task_id).and_then(|mut task| {
+            change(&mut task);
+            task.updated_at = Utc::now();
+            tasks.update_task(&task)?;
+            Ok(task)
+        });
+        if state.active_locks.remove(task_id).is_some() {
+            state.updated_at = Utc::now();
+            self.write(&state)?;
+        }
+        changed.map(Some)
+    }
+
+    /// Change a task that nobody has reserved, such as who it is for. `change` says whether it did.
+    pub fn change_free(
+        &self,
+        task_id: &str,
+        change: impl FnOnce(&mut Task) -> bool,
+    ) -> anyhow::Result<bool> {
+        let _exclusive = exclusive(&self.forge_dir)?;
+        let tasks = TaskManager::new(&self.forge_dir);
+        let mut task = tasks.get_task(task_id)?;
+        if self.load()?.active_locks.contains_key(task_id) || !change(&mut task) {
+            return Ok(false);
+        }
+        task.updated_at = Utc::now();
+        tasks.update_task(&task)?;
+        Ok(true)
+    }
+
+    /// Free the files of finished tasks, as far as no forge still works on them. Returns the ids.
+    pub fn free_finished(&self) -> anyhow::Result<Vec<String>> {
+        let _exclusive = exclusive(&self.forge_dir)?;
+        let tasks = TaskManager::new(&self.forge_dir);
+        let mut state = self.load()?;
+        let mut freed: Vec<String> = Vec::new();
+        for (id, lock) in &state.active_locks {
+            let finished = tasks
+                .get_task(id)
+                .is_ok_and(|t| matches!(t.status, TaskStatus::Completed | TaskStatus::Failed));
+            if finished && !is_live(&self.forge_dir, lock, None) {
+                freed.push(id.clone());
+            }
+        }
+        freed.sort();
+        if !freed.is_empty() {
+            state.active_locks.retain(|id, _| !freed.contains(id));
+            state.updated_at = Utc::now();
+            self.write(&state)?;
+        }
+        Ok(freed)
+    }
+
+    /// Runs `work` while nobody can start a task, and only when nobody works on one.
+    pub(super) fn while_nobody_works<T>(
+        &self,
+        work: impl FnOnce() -> anyhow::Result<T>,
+    ) -> anyhow::Result<T> {
+        let _exclusive = exclusive(&self.forge_dir)?;
+        self.nobody_works()?;
+        work()
+    }
+
+    /// An error that names the tasks somebody works on.
+    pub fn nobody_works(&self) -> anyhow::Result<()> {
+        if !self.state_path().exists() {
+            return Ok(());
+        }
+        let mut state = self.load()?;
+        self.drop_dead(&mut state, &TaskManager::new(&self.forge_dir));
+        let mut ids: Vec<_> = state.active_locks.keys().map(|id| shown(id)).collect();
+        ids.sort();
+        anyhow::ensure!(
+            ids.is_empty(),
+            "still being worked on: {}. Wait for them, or give a claim back with: forge sync --give-back <TASK>",
+            ids.join(", ")
+        );
+        Ok(())
     }
 
     /// Tasks that a forge left behind when it ended go back to pending, and their files are free.
@@ -299,92 +458,84 @@ impl StateManager {
         {
             anyhow::ensure!(
                 !is_running(&self.forge_dir, holder),
-                "{task_id} is being worked on by a forge that is running; stop that one first"
+                "{task_id} is being worked on by a forge, or by an agent it started; stop that one first"
             );
         }
-        state.active_locks.remove(task_id);
-        state.updated_at = Utc::now();
-        self.write(&state)?;
+        // The task first: a pending task without a forge holds nothing, so half of this is enough.
         task.status = TaskStatus::Pending;
         task.updated_at = Utc::now();
-        tasks.update_task(&task)
+        tasks.update_task(&task)?;
+        state.active_locks.remove(task_id);
+        state.updated_at = Utc::now();
+        self.write(&state)
     }
 }
 
-/// Whether two lists name the same file, in any spelling, or a folder and something in it.
-fn overlap(root: &Path, a: &[String], b: &[String]) -> bool {
-    let named = |list: &[String]| -> Vec<Vec<String>> {
-        list.iter()
-            .filter(|file| !file.trim().is_empty())
-            .map(|file| parts(root, file))
-            .collect()
-    };
-    let b = named(b);
-    named(a)
-        .iter()
+/// Whether two lists name the same file, or a folder and something in it.
+fn overlap(a: &[Vec<String>], b: &[Vec<String>]) -> bool {
+    a.iter()
         .any(|a| b.iter().any(|b| a.iter().zip(b).all(|(a, b)| a == b)))
 }
 
-/// A file name as the folders from the project down to it. The project itself is no folder at all, and
-/// a pattern counts as the folder it is in.
+/// The files of a task, each as its [`parts`].
+fn named(root: &Path, files: &[String]) -> Vec<Vec<String>> {
+    let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    files
+        .iter()
+        .filter(|file| !file.trim().is_empty())
+        .map(|file| parts(&root, file))
+        .collect()
+}
+
+/// A file name as the folders from the project down to it, whatever its spelling. The project itself
+/// is no folder at all, and a pattern counts as the folder it is in. The names are only compared;
+/// forge never opens such a file. In doubt two files count as one, and their tasks wait for each other.
 fn parts(root: &Path, file: &str) -> Vec<String> {
     let file = file.trim().replace('\\', "/");
     let end = file.find(['*', '?', '{']).unwrap_or(file.len());
     let plain = match file[..end].rfind('/') {
+        _ if root.join(&file).exists() => &file,
         Some(slash) if end < file.len() => &file[..slash],
         None if end < file.len() => "",
         _ => &file,
     };
-    let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
-    let path = step_by_step(&root.join(plain));
-    // Through a link it is the file the link leads to, as far as the path is there already.
-    let mut missing = Vec::new();
-    let mut there = path.as_path();
-    let real = loop {
-        if let Ok(real) = there.canonicalize() {
-            break missing
-                .iter()
-                .rev()
-                .fold(real, |path, name| path.join(name));
-        }
-        match (there.file_name(), there.parent()) {
-            (Some(name), Some(parent)) => {
-                missing.push(name.to_os_string());
-                there = parent;
+    let mut path = PathBuf::new();
+    for part in root.join(plain).components() {
+        match part {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                path.pop();
             }
-            _ => break path.clone(),
+            part => path.push(part),
         }
-    };
+        // Through a link it is the file the link leads to, and `..` is the folder above that one.
+        if let Ok(real) = path.canonicalize() {
+            path = real;
+        }
+    }
     // Outside the project the whole path counts, so its folders cannot be mistaken for ours.
-    let (outside, below) = match real.strip_prefix(&root) {
+    let (outside, below) = match path.strip_prefix(root) {
         Ok(below) => (None, below),
-        Err(_) => (Some("outside".to_string()), real.as_path()),
+        Err(_) => (Some("outside/".to_string()), path.as_path()),
     };
-    let same_in_any_case = cfg!(any(windows, target_os = "macos"));
     outside
         .into_iter()
         .chain(below.components().map(|part| {
-            let part = part.as_os_str().to_string_lossy();
-            if same_in_any_case {
-                part.to_lowercase()
-            } else {
-                part.into_owned()
-            }
+            // Many disks take A.rs and a.rs for one file, a Windows drive below Linux among them.
+            part.as_os_str().to_string_lossy().to_lowercase()
         }))
         .collect()
 }
 
-/// `a/./b/../c` as `a/c`, without a look at the disk.
-fn step_by_step(path: &Path) -> PathBuf {
-    let mut out = PathBuf::new();
-    for part in path.components() {
-        match part {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                out.pop();
-            }
-            part => out.push(part),
-        }
+/// Text from the project for the terminal: no control characters, and not too long.
+pub(crate) fn shown(text: &str) -> String {
+    let mut out: String = text
+        .chars()
+        .take(200)
+        .flat_map(char::escape_debug)
+        .collect();
+    if text.chars().nth(200).is_some() {
+        out += "...";
     }
     out
 }
@@ -398,7 +549,7 @@ pub fn without_files(tasks: &[Task]) -> Option<String> {
         .collect();
     let silent: Vec<&str> = open
         .iter()
-        .filter(|t| t.locked_files.is_empty())
+        .filter(|t| t.locked_files.iter().all(|file| file.trim().is_empty()))
         .map(|t| t.id.as_str())
         .collect();
     if silent.is_empty() || open.len() < 2 {
@@ -416,7 +567,7 @@ pub fn without_files(tasks: &[Task]) -> Option<String> {
         silent
             .iter()
             .take(5)
-            .copied()
+            .map(|id| shown(id))
             .collect::<Vec<_>>()
             .join(", "),
     ))
@@ -432,8 +583,8 @@ pub fn waits_for(held: &[FileLock]) -> String {
             };
             format!(
                 "{} held by {} ({}{how})",
-                lock.files.join(", "),
-                lock.task_id,
+                shown(&lock.files.join(", ")),
+                shown(&lock.task_id),
                 lock.agent
             )
         })
@@ -449,21 +600,20 @@ mod tests {
         let dir = tempfile::TempDir::new().unwrap();
         std::fs::create_dir_all(dir.path().join("src/deep")).unwrap();
         #[cfg(unix)]
-        std::os::unix::fs::symlink("src", dir.path().join("link")).unwrap();
+        {
+            std::os::unix::fs::symlink("src", dir.path().join("link")).unwrap();
+            std::os::unix::fs::symlink("src/deep", dir.path().join("deep")).unwrap();
+        }
         let (a, b) = (
             a.replace("ROOT", &dir.path().display().to_string()),
             b.replace("ROOT", &dir.path().display().to_string()),
         );
-        let one = overlap(
-            dir.path(),
-            std::slice::from_ref(&a),
-            std::slice::from_ref(&b),
+        let (a_parts, b_parts) = (
+            named(dir.path(), std::slice::from_ref(&a)),
+            named(dir.path(), std::slice::from_ref(&b)),
         );
-        let other = overlap(
-            dir.path(),
-            std::slice::from_ref(&b),
-            std::slice::from_ref(&a),
-        );
+        let one = overlap(&a_parts, &b_parts);
+        let other = overlap(&b_parts, &a_parts);
         assert_eq!(one, other, "{a} {b}");
         one
     }
@@ -489,11 +639,16 @@ mod tests {
             ("*.md", "README.md"),
             ("src/{a,b}.rs", "src/b.rs"),
             ("app/[id]/page.tsx", "app/[id]/page.tsx"),
+            ("src/A.rs", "src/a.rs"),
         ] {
             assert!(same(a, b), "{a} and {b}");
         }
         #[cfg(unix)]
-        assert!(same("link/a.rs", "src/a.rs"));
+        {
+            assert!(same("link/a.rs", "src/a.rs"));
+            assert!(same("deep/../a.rs", "src/a.rs"), "above the real folder");
+            assert!(!same("deep/../a.rs", "a.rs"));
+        }
         for (a, b) in [
             ("src/a.rs", "src/b.rs"),
             ("src/a", "src/ab"),
@@ -596,6 +751,7 @@ mod tests {
             "forge-../../x",
             "/etc/hosts",
             "forge-/etc/hosts",
+            "forge-notes.md",
             "state.lock",
         ] {
             assert!(!is_running(&state.forge_dir, name), "{name}");
@@ -622,5 +778,78 @@ mod tests {
             assert!(matches!(ask(id, None), Reserved::Held(_)), "{id}");
         }
         assert!(matches!(ask("T-001", Some(&ours)), Reserved::Yes(_)));
+    }
+
+    #[test]
+    fn who_ends_a_task_ends_only_what_is_his() {
+        let (_dir, state) = project(&[&["src/a.rs"], &["src/a.rs"]]);
+        let claude = AgentType::Claude;
+        let first = Running::start(&state.forge_dir).unwrap();
+        let second = Running::start(&state.forge_dir).unwrap();
+        let tasks = TaskManager::new(&state.forge_dir);
+        let done = |task: &mut Task| task.status = TaskStatus::Completed;
+        let ask = |by| state.reserve("T-001", &claude, Some(by), true).unwrap();
+
+        assert!(matches!(ask(&first), Reserved::Yes(_)));
+        // The agent reports the task as done through MCP and still works: the files stay.
+        let mut task = tasks.get_task("T-001").unwrap();
+        done(&mut task);
+        tasks.update_task(&task).unwrap();
+        state.unlock_files("T-001").unwrap();
+        assert!(state.free_finished().unwrap().is_empty());
+        assert!(state.while_nobody_works(|| Ok(())).is_err());
+        assert!(matches!(ask(&second), Reserved::NotPending(_)));
+        assert!(matches!(
+            state.reserve("T-002", &claude, Some(&second), false),
+            Ok(Reserved::Held(_))
+        ));
+
+        assert!(state.end("T-001", Some(&second), done).unwrap().is_none());
+        assert!(state.end("T-001", Some(&first), done).unwrap().is_some());
+        state.nobody_works().unwrap();
+        // It is started again. The first one, late, takes nothing away.
+        assert!(matches!(ask(&second), Reserved::Yes(_)));
+        assert!(state.end("T-001", Some(&first), done).unwrap().is_none());
+        assert_eq!(
+            tasks.get_task("T-001").unwrap().status,
+            TaskStatus::InProgress
+        );
+        assert!(!state.change_free("T-001", |_| true).unwrap());
+    }
+
+    #[test]
+    fn a_claim_of_an_older_forge_without_files_stays() {
+        let (_dir, state) = project(&[&[]]);
+        let tasks = TaskManager::new(&state.forge_dir);
+        let mut task = tasks.get_task("T-001").unwrap();
+        task.status = TaskStatus::Assigned; // v1.8.9 wrote no lock then
+        tasks.update_task(&task).unwrap();
+        let running = Running::start(&state.forge_dir).unwrap();
+        let claude = AgentType::Claude;
+        let got = state
+            .reserve("T-001", &claude, Some(&running), true)
+            .unwrap();
+        assert!(matches!(got, Reserved::NotPending(_)), "{got:?}");
+        assert!(state.free_left_behind().unwrap().is_empty());
+        state.give_back("T-001").unwrap();
+        assert_eq!(tasks.get_task("T-001").unwrap().status, TaskStatus::Pending);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_in_place_of_the_lock_files_is_refused() {
+        for name in ["running", "running/state.lock"] {
+            let (dir, state) = project(&[&["src/a.rs"]]);
+            let path = state.forge_dir.join(name);
+            std::fs::remove_dir_all(&path)
+                .or_else(|_| std::fs::remove_file(&path))
+                .unwrap();
+            let notes = dir.path().join("forge-notes.md");
+            std::fs::write(&notes, "mine").unwrap();
+            std::os::unix::fs::symlink(dir.path(), &path).unwrap();
+            let error = Running::start(&state.forge_dir).unwrap_err().to_string();
+            assert!(error.contains("is a link"), "{name}: {error}");
+            assert!(notes.exists());
+        }
     }
 }

@@ -101,25 +101,12 @@ pub fn execute(project_root: &Path) -> anyhow::Result<()> {
     );
 
     // Step 2: Release orphaned locks (task Completed or Failed)
-    let state = state_mgr.load()?;
-    let terminal_ids: Vec<String> = tasks
-        .iter()
-        .filter(|t| t.status == TaskStatus::Completed || t.status == TaskStatus::Failed)
-        .map(|t| t.id.clone())
-        .collect();
-    let stale: Vec<String> = state
-        .active_locks
-        .keys()
-        .filter(|id| terminal_ids.contains(id))
-        .cloned()
-        .collect();
+    let stale = state_mgr.free_finished()?;
     if stale.is_empty() {
         println!("  {} No stale locks.", "✓".green());
-    } else {
-        for id in &stale {
-            state_mgr.unlock_files(id)?;
-            println!("  {} Released orphaned lock for {}", "✓".green(), id);
-        }
+    }
+    for id in &stale {
+        println!("  {} Released orphaned lock for {}", "✓".green(), id);
     }
 
     // Step 3: Record the detected tools (picks up newly installed CLIs)

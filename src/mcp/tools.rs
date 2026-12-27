@@ -538,7 +538,8 @@ fn handle_complete_task(args: &Value, forge_dir: &Path) -> CallToolResult {
         return CallToolResult::error(format!("Failed to update task: {e}"));
     }
 
-    // Unlock files
+    // Unlock files, unless a forge runs this task: then its agent may have more to do, and that forge
+    // unlocks them when the agent ends.
     if let Err(e) = state_mgr.unlock_files(task_id) {
         eprintln!("[forge-orchestrator] file unlock error for {task_id}: {e}");
     }

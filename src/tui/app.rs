@@ -148,6 +148,9 @@ pub struct App {
     waits: HashMap<String, (String, Instant)>,
     /// The agents without a terminal of their own, to stop one that is tried again.
     piped: HashMap<String, tokio::task::AbortHandle>,
+    /// Tasks to try again, since when. What the old try still reports is not about the new one.
+    retrying: HashMap<String, Instant>,
+    last_recovery: Instant,
     /// Maps agent type to the task ID it's currently running
     pub agent_running_task: HashMap<AgentType, String>,
     pub selected_index: usize,
@@ -250,6 +253,8 @@ impl App {
             running_forge: None,
             waits: HashMap::new(),
             piped: HashMap::new(),
+            retrying: HashMap::new(),
+            last_recovery: Instant::now(),
             agent_running_task: HashMap::new(),
             selected_index: 0,
             focus: FocusArea::TaskBoard,
@@ -353,6 +358,7 @@ impl App {
                     && !t.is_blocked(&self.completed_task_ids)
                     && !self.running_task_ids.contains(&t.id)
                     && t.phase != Some(TaskPhase::Uat) // UAT tasks are human-only
+                    && !self.old_try_goes_on(&t.id)
             })
             .filter(|t| {
                 // Skip tasks whose agent is in backoff
@@ -457,6 +463,7 @@ impl App {
         let waits = match state_mgr.reserve(&task.id, agent, self.running_forge.as_ref(), false) {
             Ok(Reserved::Yes(_)) => {
                 self.waits.remove(&task.id);
+                self.retrying.remove(&task.id);
                 return true;
             }
             Ok(Reserved::Held(held)) => format!("waits for {}", waits_for(&held)),
@@ -472,15 +479,47 @@ impl App {
 
     /// Undo [`Self::reserve`] for a task that did not start.
     fn put_back(&self, task_id: &str) {
-        let task_mgr = TaskManager::new(&self.forge_dir);
-        if let Ok(mut task) = task_mgr.get_task(task_id) {
-            task.status = TaskStatus::Pending;
-            task.updated_at = chrono::Utc::now();
-            task_mgr.update_task(&task).ok();
-        }
+        self.end(task_id, |task| task.status = TaskStatus::Pending);
+    }
+
+    /// End a task of this dashboard: change it and free its files. `None` when somebody else has it now.
+    fn end(&self, task_id: &str, change: impl FnOnce(&mut Task)) -> Option<Task> {
         StateManager::new(&self.forge_dir)
-            .unlock_files(task_id)
-            .ok();
+            .end(task_id, self.running_forge.as_ref(), change)
+            .ok()
+            .flatten()
+    }
+
+    /// Whether the old try of a task may still work, or still has something to report.
+    fn old_try_goes_on(&self, task_id: &str) -> bool {
+        self.retrying.get(task_id).is_some_and(|since| {
+            since.elapsed() < Duration::from_secs(1)
+                || self
+                    .piped
+                    .get(task_id)
+                    .is_some_and(|old| !old.is_finished())
+        })
+    }
+
+    /// The task a report from an agent is about. `None` when it is about nothing that runs.
+    fn reported_task(&mut self, task_id: String, agent: &AgentType) -> Option<String> {
+        if self.retrying.contains_key(&task_id) {
+            return None;
+        }
+        if !self.pty_mode || self.running_task_ids.contains(&task_id) {
+            return Some(task_id);
+        }
+        // An agent program ended. It reports the name it was started with, not the task it has now.
+        let newer = self.pty_sessions.get_mut(agent);
+        if newer.is_some_and(|session| session.try_wait().is_none()) {
+            return None;
+        }
+        Some(
+            self.agent_running_task
+                .get(agent)
+                .cloned()
+                .unwrap_or(task_id),
+        )
     }
 
     pub fn handle_agent_event(
@@ -546,6 +585,10 @@ impl App {
                 success,
                 exit_code,
             } => {
+                let Some(task_id) = self.reported_task(task_id, &agent) else {
+                    return Ok(());
+                };
+                self.piped.remove(&task_id);
                 self.running_task_ids.remove(&task_id);
                 self.agent_running_task.remove(&agent);
 
@@ -598,7 +641,6 @@ impl App {
                 );
 
                 let task_mgr = TaskManager::new(&self.forge_dir);
-                let state_mgr = StateManager::new(&self.forge_dir);
                 let event_logger = EventLogger::new(&self.forge_dir);
 
                 // Compute task duration from dispatch time
@@ -625,16 +667,14 @@ impl App {
                     // Reset backoff on success
                     self.agent_backoff.remove(&agent);
 
-                    if let Ok(task) = task_mgr.get_task(&task_id) {
-                        let mut updated = task;
-                        updated.status = TaskStatus::Completed;
-                        updated.completed_at = Some(chrono::Utc::now());
-                        updated.completed_by = Some(agent.clone());
-                        updated.completed_by_source = Some(CompletedBySource::Engine);
-                        updated.updated_at = chrono::Utc::now();
-                        task_mgr.update_task(&updated).ok();
-                        state_mgr.unlock_files(&task_id).ok();
-
+                    let by = agent.clone();
+                    let ended = self.end(&task_id, |task| {
+                        task.status = TaskStatus::Completed;
+                        task.completed_at = Some(chrono::Utc::now());
+                        task.completed_by = Some(by);
+                        task.completed_by_source = Some(CompletedBySource::Engine);
+                    });
+                    if let Some(updated) = ended {
                         // Cross-agent verification: when V-xxx completes,
                         // stamp verified_by/verified_at on its parent T-xxx.
                         if updated.phase == Some(TaskPhase::Verify)
@@ -704,13 +744,7 @@ impl App {
                             // Max retries exhausted — permanent failure
                             self.agent_backoff.remove(&agent);
 
-                            if let Ok(task) = task_mgr.get_task(&task_id) {
-                                let mut updated = task;
-                                updated.status = TaskStatus::Failed;
-                                updated.updated_at = chrono::Utc::now();
-                                task_mgr.update_task(&updated).ok();
-                                state_mgr.unlock_files(&task_id).ok();
-                            }
+                            self.end(&task_id, |task| task.status = TaskStatus::Failed);
 
                             let event_msg = format!(
                                 "{} failed after {} rate limit retries by {}",
@@ -727,13 +761,7 @@ impl App {
                             event_logger.log(&ev).ok();
                         } else {
                             // Reset task to pending and apply backoff delay
-                            if let Ok(task) = task_mgr.get_task(&task_id) {
-                                let mut updated = task;
-                                updated.status = TaskStatus::Pending;
-                                updated.updated_at = chrono::Utc::now();
-                                task_mgr.update_task(&updated).ok();
-                                state_mgr.unlock_files(&task_id).ok();
-                            }
+                            self.end(&task_id, |task| task.status = TaskStatus::Pending);
 
                             let delay = compute_backoff_delay(attempt);
                             let delay_secs = delay.as_secs();
@@ -757,16 +785,8 @@ impl App {
                         }
                     } else {
                         // Normal failure (not rate limited)
-                        let failed_task = if let Ok(task) = task_mgr.get_task(&task_id) {
-                            let mut updated = task;
-                            updated.status = TaskStatus::Failed;
-                            updated.updated_at = chrono::Utc::now();
-                            task_mgr.update_task(&updated).ok();
-                            state_mgr.unlock_files(&task_id).ok();
-                            Some(updated)
-                        } else {
-                            None
-                        };
+                        let failed_task =
+                            self.end(&task_id, |task| task.status = TaskStatus::Failed);
 
                         let event_msg =
                             format!("{} failed by {} (exit {})", task_id, agent, exit_code);
@@ -809,19 +829,13 @@ impl App {
                 agent,
                 message,
             } => {
+                let Some(task_id) = self.reported_task(task_id, &agent) else {
+                    return Ok(());
+                };
+                self.piped.remove(&task_id);
                 self.running_task_ids.remove(&task_id);
                 self.agent_running_task.remove(&agent);
-
-                let task_mgr = TaskManager::new(&self.forge_dir);
-                let state_mgr = StateManager::new(&self.forge_dir);
-
-                if let Ok(task) = task_mgr.get_task(&task_id) {
-                    let mut updated = task;
-                    updated.status = TaskStatus::Failed;
-                    updated.updated_at = chrono::Utc::now();
-                    task_mgr.update_task(&updated).ok();
-                    state_mgr.unlock_files(&task_id).ok();
-                }
+                self.end(&task_id, |task| task.status = TaskStatus::Failed);
 
                 let event_msg = format!("{} error ({}): {}", task_id, agent, message);
                 self.push_event(&event_msg);
@@ -1263,6 +1277,11 @@ impl App {
             && self.last_fleet_refresh.elapsed() > std::time::Duration::from_secs(10)
         {
             self.refresh_fleet();
+        }
+        // Another forge may end while this dashboard is open.
+        if !self.watch_mode && self.last_recovery.elapsed() > Duration::from_secs(5) {
+            self.last_recovery = Instant::now();
+            self.free_left_behind()?;
         }
         self.check_backoff_timers(agent_tx);
         if self.pty_mode {
@@ -1741,13 +1760,27 @@ impl App {
                 self.schedule_unblocked_tasks(tx);
             }
             TaskStatus::InProgress => {
-                self.running_task_ids.remove(&task_id);
-                self.agent_running_task.retain(|_, v| *v != task_id);
-
-                // The old try ends. In a terminal the agent goes on until the new prompt reaches it, so
-                // the files stay reserved for this task.
-                if let Some(old) = self.piped.remove(&task_id) {
+                if !self.running_task_ids.remove(&task_id) {
+                    self.push_event(&format!("{task_id} is with another forge or agent"));
+                    return;
+                }
+                // The old try ends first. Until the new one starts, the files stay reserved.
+                self.retrying.insert(task_id.clone(), Instant::now());
+                if let Some(old) = self.piped.get(&task_id) {
                     old.abort();
+                }
+                let agents: Vec<AgentType> = self
+                    .agent_running_task
+                    .iter()
+                    .filter(|(_, id)| **id == task_id)
+                    .map(|(agent, _)| agent.clone())
+                    .collect();
+                for agent in agents {
+                    self.agent_running_task.remove(&agent);
+                    self.awaiting_completion.remove(&agent);
+                    if let Some(mut session) = self.pty_sessions.remove(&agent) {
+                        session.kill();
+                    }
                 }
                 let task_mgr = TaskManager::new(&self.forge_dir);
                 if let Ok(mut t) = task_mgr.get_task(&task_id) {
@@ -2528,6 +2561,9 @@ impl App {
             .stderr(std::process::Stdio::piped())
             // It ends with the dashboard, which frees its files.
             .kill_on_drop(true);
+        if let Some(running) = &self.running_forge {
+            running.hand_to(tokio_cmd.as_std_mut());
+        }
 
         match tokio_cmd.spawn() {
             Ok(mut child) => {
@@ -2633,18 +2669,22 @@ impl App {
         }
         self.attached_pane = None;
         self.awaiting_completion.clear();
+        // The agents without a terminal: their files are free when they have ended.
+        for agent in self.piped.values() {
+            agent.abort();
+        }
+        let end = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < end && self.piped.values().any(|agent| !agent.is_finished()) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
 
-        let task_mgr = TaskManager::new(&self.forge_dir);
-        let state_mgr = StateManager::new(&self.forge_dir);
         let event_logger = EventLogger::new(&self.forge_dir);
 
-        for task_id in self.running_task_ids.drain() {
-            if let Ok(mut task) = task_mgr.get_task(&task_id) {
-                task.status = TaskStatus::Pending;
-                task.updated_at = chrono::Utc::now();
-                task_mgr.update_task(&task).ok();
-                state_mgr.unlock_files(&task_id).ok();
-
+        for task_id in std::mem::take(&mut self.running_task_ids) {
+            if self
+                .end(&task_id, |task| task.status = TaskStatus::Pending)
+                .is_some()
+            {
                 event_logger
                     .log(&ForgeEvent::new(
                         EventType::TaskStarted,
@@ -2659,6 +2699,16 @@ impl App {
     /// Tasks that a forge left behind when it ended are pending again. Then say which tasks name no
     /// files, once.
     pub fn reset_orphaned_tasks(&mut self) -> anyhow::Result<()> {
+        self.free_left_behind()?;
+        if self.parallel_limit > 1
+            && let Some(silent) = without_files(&TaskManager::new(&self.forge_dir).list_tasks()?)
+        {
+            self.push_event(&silent);
+        }
+        Ok(())
+    }
+
+    fn free_left_behind(&mut self) -> anyhow::Result<()> {
         let event_logger = EventLogger::new(&self.forge_dir);
         for task_id in StateManager::new(&self.forge_dir).free_left_behind()? {
             let msg = format!("Reset orphaned task {task_id} to pending");
@@ -2666,11 +2716,6 @@ impl App {
             event_logger
                 .log(&ForgeEvent::new(EventType::TaskStarted, msg))
                 .ok();
-        }
-        if self.parallel_limit > 1
-            && let Some(silent) = without_files(&TaskManager::new(&self.forge_dir).list_tasks()?)
-        {
-            self.push_event(&silent);
         }
         Ok(())
     }

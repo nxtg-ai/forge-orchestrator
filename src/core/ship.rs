@@ -95,7 +95,12 @@ pub fn generate_changelog(forge_dir: &Path) -> anyhow::Result<String> {
 }
 
 /// Archive completed tasks, results, and signals to .forge/archive/{date}/.
+/// Refuses while somebody works on a task: its record would be gone, and its files not.
 pub fn archive_cycle(forge_dir: &Path) -> anyhow::Result<(usize, PathBuf)> {
+    crate::core::state::StateManager::new(forge_dir).while_nobody_works(|| archive(forge_dir))
+}
+
+fn archive(forge_dir: &Path) -> anyhow::Result<(usize, PathBuf)> {
     let timestamp = Utc::now().format("%Y-%m-%d-%H%M");
     let archive_dir = forge_dir.join("archive").join(timestamp.to_string());
     std::fs::create_dir_all(&archive_dir)?;

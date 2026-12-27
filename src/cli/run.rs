@@ -53,7 +53,7 @@ pub async fn execute(project_root: &Path, task_id: &str, agent_name: &str) -> an
 
     // Check for file conflicts, reserve the files and mark the task, in one step
     let running = Running::start(&forge_dir)?;
-    let mut task = match state_mgr.reserve(task_id, &agent_type, Some(&running), true)? {
+    let task = match state_mgr.reserve(task_id, &agent_type, Some(&running), true)? {
         Reserved::Yes(task) => *task,
         Reserved::Held(held) => {
             println!(
@@ -63,12 +63,12 @@ pub async fn execute(project_root: &Path, task_id: &str, agent_name: &str) -> an
             for lock in &held {
                 println!(
                     "  {} locked by task {} ({})",
-                    lock.files.join(", ").yellow(),
-                    lock.task_id.cyan(),
+                    reserve::shown(&lock.files.join(", ")).yellow(),
+                    reserve::shown(&lock.task_id).cyan(),
                     lock.agent.to_string().dimmed()
                 );
             }
-            return Ok(());
+            std::process::exit(EXIT_LEFT_TO_OTHERS);
         }
         Reserved::NotPending(status) => {
             println!(
@@ -76,7 +76,7 @@ pub async fn execute(project_root: &Path, task_id: &str, agent_name: &str) -> an
                 "✗".red(),
                 task_id.cyan()
             );
-            return Ok(());
+            std::process::exit(EXIT_LEFT_TO_OTHERS);
         }
     };
 
@@ -93,20 +93,34 @@ pub async fn execute(project_root: &Path, task_id: &str, agent_name: &str) -> an
     sp.set_message(format!("Running {} on {}...", agent_name, task_id));
     sp.enable_steady_tick(std::time::Duration::from_millis(80));
 
-    let cmd = build_adapter_command(&task, project_root, &agent_type, &auth_mode, &permissions);
-    let result = execute_command_async(cmd).await?;
+    let mut cmd = build_adapter_command(&task, project_root, &agent_type, &auth_mode, &permissions);
+    running.hand_to(&mut cmd);
+    let result = match execute_command_async(cmd).await {
+        Ok(result) => result,
+        Err(e) => {
+            state_mgr.end(task_id, Some(&running), |t| t.status = TaskStatus::Failed)?;
+            return Err(e);
+        }
+    };
 
     // Save result
     let results_dir = forge_dir.join("results");
     std::fs::create_dir_all(&results_dir)?;
     std::fs::write(file_in(&results_dir, task_id, "txt")?, &result.output)?;
 
-    // Update task status based on result
+    // Update task status based on result, and unlock its files
+    let by = agent_type.clone();
+    state_mgr.end(task_id, Some(&running), |task| {
+        if result.success {
+            task.status = TaskStatus::Completed;
+            task.completed_at = Some(chrono::Utc::now());
+            task.completed_by = Some(by);
+            task.completed_by_source = Some(CompletedBySource::Engine);
+        } else {
+            task.status = TaskStatus::Failed;
+        }
+    })?;
     if result.success {
-        task.status = TaskStatus::Completed;
-        task.completed_at = Some(chrono::Utc::now());
-        task.completed_by = Some(agent_type.clone());
-        task.completed_by_source = Some(CompletedBySource::Engine);
         sp.finish_and_clear();
         println!("  {} {} completed", "✓".green(), task_id);
 
@@ -119,7 +133,6 @@ pub async fn execute(project_root: &Path, task_id: &str, agent_name: &str) -> an
             .with_agent(agent_type),
         )?;
     } else {
-        task.status = TaskStatus::Failed;
         sp.finish_and_clear();
         println!(
             "  {} {} failed (exit code: {})",
@@ -137,12 +150,6 @@ pub async fn execute(project_root: &Path, task_id: &str, agent_name: &str) -> an
             .with_agent(agent_type),
         )?;
     }
-
-    task.updated_at = chrono::Utc::now();
-    task_mgr.update_task(&task)?;
-
-    // Unlock files
-    state_mgr.unlock_files(task_id)?;
 
     // Show output preview
     println!();
@@ -431,17 +438,12 @@ pub async fn execute_all(
             println!("  {} {} started on {}", "▶".cyan(), task.id, agent);
 
             let task_clone = task.clone();
-            let project_root = project_root.to_path_buf();
             let agent_clone = agent.clone();
+            let mut cmd =
+                build_adapter_command(task, project_root, &agent, &auth_mode, &permissions);
+            running_forge.hand_to(&mut cmd);
 
             let handle = tokio::spawn(async move {
-                let cmd = build_adapter_command(
-                    &task_clone,
-                    &project_root,
-                    &agent_clone,
-                    &auth_mode,
-                    &permissions,
-                );
                 let result = execute_command_async(cmd).await;
 
                 match result {
@@ -487,19 +489,17 @@ pub async fn execute_all(
                                 updated.status = TaskStatus::Failed;
                                 println!("  {} {} failed (exit {})", "✗".red(), tid, exit_code);
                             }
-                            updated.updated_at = chrono::Utc::now();
-                            task_mgr.update_task(&updated).ok();
-                            state_mgr.unlock_files(&tid).ok();
+                            let end = |t: &mut Task| {
+                                t.status = updated.status;
+                                t.completed_at = updated.completed_at.or(t.completed_at);
+                            };
+                            state_mgr.end(&tid, Some(&running_forge), end)?;
                         }
                     }
                     Err(e) => {
                         println!("  {} {} panicked: {}", "✗".red(), task_id, e);
-                        if let Ok(mut task) = task_mgr.get_task(&task_id) {
-                            task.status = TaskStatus::Failed;
-                            task.updated_at = chrono::Utc::now();
-                            task_mgr.update_task(&task).ok();
-                        }
-                        state_mgr.unlock_files(&task_id).ok();
+                        let fail = |t: &mut Task| t.status = TaskStatus::Failed;
+                        state_mgr.end(&task_id, Some(&running_forge), fail)?;
                     }
                 }
             }

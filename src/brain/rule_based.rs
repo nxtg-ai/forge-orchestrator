@@ -175,7 +175,8 @@ impl ForgeBrain for RuleBasedBrain {
                 && let Some(task) = tasks.last_mut()
             {
                 for name in names {
-                    let name = crate::core::file_name::stays_below(name)
+                    // `\\` separates folders too, wherever this project is opened.
+                    crate::core::file_name::stays_below(&name.replace('\\', "/"))
                         .map_err(|e| anyhow::anyhow!("Files line of \"{}\": {e}", task.title))?;
                     task.locked_files.push(name.to_string());
                 }

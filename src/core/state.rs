@@ -189,7 +189,7 @@ impl StateManager {
         }
     }
 
-    fn state_path(&self) -> PathBuf {
+    pub(super) fn state_path(&self) -> PathBuf {
         self.forge_dir.join("state.json")
     }
 
@@ -328,16 +328,23 @@ impl StateManager {
             .unwrap_or_else(|| "safe".to_string()))
     }
 
-    /// Unlock files for a completed task
+    /// Unlock the files of a finished task. Those that a running forge reserved stay until it ends the
+    /// task, see [`StateManager::end`]: its agent may still work.
     pub fn unlock_files(&self, task_id: &str) -> anyhow::Result<()> {
         self.change(|state| {
-            state.active_locks.remove(task_id);
+            let free = |lock: &FileLock| !super::reserve::is_live(&self.forge_dir, lock, None);
+            if state.active_locks.get(task_id).is_some_and(free) {
+                state.active_locks.remove(task_id);
+            }
         })
     }
 
-    /// Drop every lock: the cycle is over and its tasks are gone.
+    /// Drop the locks at the end of a cycle, when its tasks are gone.
     pub fn clear_locks(&self) -> anyhow::Result<()> {
-        self.change(|state| state.active_locks.clear())
+        self.change(|state| {
+            let live = |lock: &FileLock| super::reserve::is_live(&self.forge_dir, lock, None);
+            state.active_locks.retain(|_, lock| live(lock));
+        })
     }
 }
 

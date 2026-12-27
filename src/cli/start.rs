@@ -661,7 +661,7 @@ async fn run_agent_loop(
                     .count();
 
                 if my_remaining == 0 {
-                    println!("  {tag} {} All tasks complete.", "✓".green());
+                    println!("  {tag} {} Nothing left for this agent.", "✓".green());
                     break;
                 }
 
@@ -722,6 +722,7 @@ async fn run_agent_loop(
         };
         let mut taken = Taken {
             forge_dir,
+            running,
             task: Some(&task),
         };
 
@@ -736,13 +737,17 @@ async fn run_agent_loop(
 
         loop {
             attempt += 1;
-            let result = execute_task(&task, agent, project_root).await;
+            let result = execute_task(&task, agent, project_root, running).await;
             let elapsed = started.elapsed();
 
             match result {
                 Ok(output) if output.success => {
-                    let _guard = lock.lock().await;
-                    complete_task(forge_dir, &task, agent)?;
+                    // Not held while it waits for the provider tracker below: the rate limit branch
+                    // takes the two the other way round.
+                    {
+                        let _guard = lock.lock().await;
+                        complete_task(forge_dir, &task, agent, running)?;
+                    }
                     let done = stats.completed.fetch_add(1, Ordering::Relaxed) + 1;
                     println!(
                         "  {tag} {} {} ({}) [{}/{}]",
@@ -804,7 +809,7 @@ async fn run_agent_loop(
 
                     // Permanent failure
                     let _guard = lock.lock().await;
-                    fail_task(forge_dir, &task)?;
+                    fail_task(forge_dir, &task, running)?;
                     stats.failed.fetch_add(1, Ordering::Relaxed);
                     let snippet = last_output.lines().next().unwrap_or("unknown error");
                     let snippet = truncate_safe(snippet, 60);
@@ -844,7 +849,7 @@ async fn run_agent_loop(
                     }
 
                     let _guard = lock.lock().await;
-                    fail_task(forge_dir, &task)?;
+                    fail_task(forge_dir, &task, running)?;
                     stats.failed.fetch_add(1, Ordering::Relaxed);
                     println!(
                         "  {tag} {} {} error: {} ({})",
@@ -873,12 +878,8 @@ async fn run_agent_loop(
             // Reset task to pending so it can be retried later. Its files are free until then.
             {
                 let _guard = lock.lock().await;
-                let task_mgr = TaskManager::new(forge_dir);
-                let mut updated = task.clone();
-                updated.status = TaskStatus::Pending;
-                updated.updated_at = chrono::Utc::now();
-                task_mgr.update_task(&updated)?;
-                StateManager::new(forge_dir).unlock_files(&task.id)?;
+                let again = |t: &mut Task| t.status = TaskStatus::Pending;
+                StateManager::new(forge_dir).end(&task.id, Some(running), again)?;
             }
             taken.task = None;
 
@@ -1013,10 +1014,16 @@ async fn rotate_tasks(
     let mut reassigned = 0;
     for (i, task) in pending_for_paused.iter().enumerate() {
         let target = available[i % available.len()];
-        let mut updated = (*task).clone();
-        updated.assigned_to = Some(target.clone());
-        updated.updated_at = chrono::Utc::now();
-        if task_mgr.update_task(&updated).is_ok() {
+        // Somebody may have started or claimed it since the list was read.
+        let moved = StateManager::new(forge_dir).change_free(&task.id, |t| {
+            let waits =
+                t.status == TaskStatus::Pending && t.assigned_to.as_ref() == Some(paused_agent);
+            if waits {
+                t.assigned_to = Some(target.clone());
+            }
+            waits
+        });
+        if moved.unwrap_or(false) {
             reassigned += 1;
         }
     }
@@ -1038,13 +1045,14 @@ fn truncate_safe(s: &str, max: usize) -> &str {
 /// task fails and its files are free, so the other agents do not wait for it.
 struct Taken<'a> {
     forge_dir: &'a Path,
+    running: &'a Running,
     task: Option<&'a Task>,
 }
 
 impl Drop for Taken<'_> {
     fn drop(&mut self) {
         if let Some(task) = self.task {
-            fail_task(self.forge_dir, task).ok();
+            fail_task(self.forge_dir, task, self.running).ok();
         }
     }
 }
@@ -1070,14 +1078,17 @@ fn take_next_task(forge_dir: &Path, agent: &AgentType, running: &Running) -> any
     }) {
         match state_mgr.reserve(&task.id, agent, Some(running), false)? {
             Reserved::Yes(task) => {
-                EventLogger::new(forge_dir).log(
-                    &ForgeEvent::new(
-                        EventType::TaskStarted,
-                        format!("Task {} claimed by {agent}", task.id),
+                // Without a log entry it still runs: it is reserved, and must come to its end.
+                EventLogger::new(forge_dir)
+                    .log(
+                        &ForgeEvent::new(
+                            EventType::TaskStarted,
+                            format!("Task {} claimed by {agent}", task.id),
+                        )
+                        .with_task(&task.id)
+                        .with_agent(agent.clone()),
                     )
-                    .with_task(&task.id)
-                    .with_agent(agent.clone()),
-                )?;
+                    .ok();
                 next.task = Some(*task);
                 break;
             }
@@ -1089,20 +1100,21 @@ fn take_next_task(forge_dir: &Path, agent: &AgentType, running: &Running) -> any
 }
 
 /// Mark a task as completed — update status, unlock files.
-fn complete_task(forge_dir: &Path, task: &Task, agent: &AgentType) -> anyhow::Result<()> {
-    let task_mgr = TaskManager::new(forge_dir);
+fn complete_task(
+    forge_dir: &Path,
+    task: &Task,
+    agent: &AgentType,
+    running: &Running,
+) -> anyhow::Result<()> {
     let state_mgr = StateManager::new(forge_dir);
     let event_logger = EventLogger::new(forge_dir);
 
-    let mut updated = task.clone();
-    updated.status = TaskStatus::Completed;
-    updated.completed_at = Some(chrono::Utc::now());
-    updated.completed_by = Some(agent.clone());
-    updated.completed_by_source = Some(CompletedBySource::Engine);
-    updated.updated_at = chrono::Utc::now();
-    task_mgr.update_task(&updated)?;
-
-    state_mgr.unlock_files(&task.id)?;
+    state_mgr.end(&task.id, Some(running), |t| {
+        t.status = TaskStatus::Completed;
+        t.completed_at = Some(chrono::Utc::now());
+        t.completed_by = Some(agent.clone());
+        t.completed_by_source = Some(CompletedBySource::Engine);
+    })?;
 
     event_logger.log(
         &ForgeEvent::new(
@@ -1117,17 +1129,9 @@ fn complete_task(forge_dir: &Path, task: &Task, agent: &AgentType) -> anyhow::Re
 }
 
 /// Mark a task as failed.
-fn fail_task(forge_dir: &Path, task: &Task) -> anyhow::Result<()> {
-    let task_mgr = TaskManager::new(forge_dir);
-    let state_mgr = StateManager::new(forge_dir);
-
-    let mut updated = task.clone();
-    updated.status = TaskStatus::Failed;
-    updated.updated_at = chrono::Utc::now();
-    task_mgr.update_task(&updated)?;
-
-    state_mgr.unlock_files(&task.id)?;
-
+fn fail_task(forge_dir: &Path, task: &Task, running: &Running) -> anyhow::Result<()> {
+    let fail = |t: &mut Task| t.status = TaskStatus::Failed;
+    StateManager::new(forge_dir).end(&task.id, Some(running), fail)?;
     Ok(())
 }
 
@@ -1144,11 +1148,12 @@ async fn execute_task(
     task: &Task,
     agent: &AgentType,
     project_root: &Path,
+    running: &Running,
 ) -> anyhow::Result<crate::adapters::ExecutionResult> {
     let (auth_mode, permissions) =
         crate::consent::agent_settings(project_root, &agent.to_string())?;
 
-    let cmd = match agent {
+    let mut cmd = match agent {
         AgentType::Claude => {
             ClaudeAdapter.build_command(task, project_root, &auth_mode, &permissions)
         }
@@ -1161,6 +1166,7 @@ async fn execute_task(
         AgentType::Any => ClaudeAdapter.build_command(task, project_root, &auth_mode, &permissions),
     };
 
+    running.hand_to(&mut cmd);
     execute_command_async(cmd).await
 }
 
@@ -1218,7 +1224,8 @@ mod tests {
         let task = Task::new("T-001", "Feature", "desc");
         task_mgr.create_task(&task).unwrap();
 
-        complete_task(dir.path(), &task, &AgentType::Codex).unwrap();
+        let running = Running::start(dir.path()).unwrap();
+        complete_task(dir.path(), &task, &AgentType::Codex, &running).unwrap();
 
         let done = task_mgr.get_task("T-001").unwrap();
         assert_eq!(done.status, TaskStatus::Completed);
