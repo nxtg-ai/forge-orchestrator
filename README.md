@@ -68,13 +68,13 @@ forge status
 ```
 
 From here you can:
-- `forge run` — execute tasks headlessly (autonomous mode, great for CI)
+- `forge run` — execute tasks headlessly (autonomous mode). In CI, look at the project and run `forge allow` first
 - `forge dashboard --pty` — launch the TUI dashboard with interactive agent panes
 
 
 ## Past Result: Stargate Mode (before v1.6.1)
 
-From a 94-line specification, an earlier version of the orchestrator coordinated three AI coding tools to build a complete CLI toolkit. That run drove the retired Gemini CLI; since v1.6.1 the adapter launches Antigravity CLI (`agy`) instead, and the run has not been re-measured.
+From a 94-line specification, an earlier version of the orchestrator coordinated three AI coding tools to build a complete CLI toolkit. That run drove the retired Gemini CLI; since v1.6.1 the adapter launches Antigravity CLI (`agy`) instead. This was a single internal run, by our own team, and it has not been re-measured.
 
 ```
 SPEC.md (94 lines) → forge plan --generate → 15 tasks
@@ -116,6 +116,7 @@ forge plan --generate          # Generate task plan from spec
 forge dashboard                # Live TUI dashboard
 forge dashboard --pty          # TUI with interactive agent panes (Stargate)
 forge run                      # Headless autonomous mode
+forge allow                    # Let forge start agents and checks in a project you have looked at
 forge status                   # Current state summary
 forge verify                   # Create verify tasks for completed build tasks
 forge uat                      # Interactive UAT test runner
@@ -250,7 +251,7 @@ Decisions, patterns, learnings and research captured through `forge_capture_know
 To run the pinned release from source (requires Node.js `>=22.12` plus `python3`, `make`, and `g++` for `node-pty`):
 
 ```bash
-git clone --branch v3.5.18 https://github.com/nxtg-ai/forge-ui
+git clone --branch stable https://github.com/nxtg-ai/forge-ui
 cd forge-ui && npm install && npm run dev
 
 # In a second terminal, generate a single-use 60-second browser sign-in link:
