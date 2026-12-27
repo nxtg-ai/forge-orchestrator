@@ -38,7 +38,8 @@ ALL='Public preview|Alpha|Beta|Release candidate|GA|internal|dogfood|rc|ga'
 OTHERS=$(echo "$ALL" | tr '|' '\n' | grep -vxiF "$L" | paste -sd'|')
 OTHER_SLUGS=$(echo "$OTHERS" | tr 'A-Z ' 'a-z_')
 
-has() { if tr -d '\r' < "$1" | grep -qF -- "$2"; then ok "$3"; else bad "$3 (missing: $2)"; fi; }
+# No pipe into `grep -q`: it stops at the first hit, `tr` then dies of SIGPIPE, and pipefail reads that as "missing".
+has() { if grep -qF -- "$2" < <(tr -d '\r' < "$1"); then ok "$3"; else bad "$3 (missing: $2)"; fi; }
 none() { local hits; hits=$(tr -d '\r' < "$1" | grep -niE -- "$2" || true); if [ -z "$hits" ]; then ok "$3"; else bad "$3: $hits"; fi; }
 
 README=README.md
@@ -62,7 +63,7 @@ case "$MAT" in
     if [[ "$line9" == "**Stage: $L.**"* ]]; then ok "README line 9 starts with the label"; else bad "README line 9 does not start with '**Stage: $L.**': $line9"; fi ;;
 esac
 
-if head -n 5 CHANGELOG.md | tr -d '\r' | grep -qxF "Stage: $L (see STAGE)"; then ok "CHANGELOG top line"; else bad "CHANGELOG top line (want 'Stage: $L (see STAGE)' in first 5 lines)"; fi
+if grep -qxF "Stage: $L (see STAGE)" < <(head -n 5 CHANGELOG.md | tr -d '\r'); then ok "CHANGELOG top line"; else bad "CHANGELOG top line (want 'Stage: $L (see STAGE)' in first 5 lines)"; fi
 none CHANGELOG.md "^Stage: ($OTHERS) "                     "CHANGELOG has no other stage line"
 
 # MCP Registry metadata (published from server.json on each release).
