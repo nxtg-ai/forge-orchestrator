@@ -98,7 +98,7 @@ forge dashboard --pty
 
 | Feature | What It Does |
 |---------|-------------|
-| File locking | A task names the files it touches; a claim through MCP or `forge run --task … --agent …` is refused while another task holds one of them |
+| File locking | A task names the files it touches; no two tasks that name the same file run at the same time, however they are started (up to v1.8.9: only MCP claims and `forge run --task` checked) |
 | Knowledge flywheel | Captures decisions, patterns, learnings across tools. Auto-classified and searchable. |
 | Plan generation | `forge plan --generate` decomposes specs into dependency-aware task graphs |
 | Drift detection | Compares completed tasks against SPEC.md. Needs the `openai` brain; the default rule-based brain does not score drift |
@@ -228,9 +228,14 @@ The orchestrator holds Forge's shared state: tasks, file locks, knowledge and th
 
 File locking exists because I've watched teams lose days to conflicting edits.
 
-Each task lists the files it touches. A claim through the `forge_claim_task` MCP tool or single-task `forge run --task <id> --agent <agent>` first checks those files against the locks held in `.forge/state.json`. If any overlap, the claim is refused, and the refusal names the task and agent that hold them; otherwise the files are recorded as locked by that task. `forge start` and the dashboard record locks the same way when they launch a task, but do not check for overlap first. Autonomous `forge run` (no `--task`) neither checks for overlap nor records locks. Finishing the task releases its locks.
+Each task lists the files it touches. Every way to start a task (`forge run`, `forge start`, the dashboard and a claim through the `forge_claim_task` MCP tool) checks those files and reserves them in one step, in `.forge/state.json`. While another task holds one of them, a run or the dashboard starts something else first and says once what the task waits for; `forge run --task` and an MCP claim are refused. Finishing the task frees its files.
 
-The lock governs claims, not edits: it does not stop a tool from writing a file. Locks have no timeout: if the process that took a lock dies, the lock stays in the state file. The state file is read and rewritten without a cross-process lock, so two claims made at the same moment can both succeed.
+- **Naming the files:** put a line `Files: src/a.rs, src/b.rs` under a heading in SPEC.md before `forge plan --generate`. A folder counts for everything in it. Tasks that name no files run without this check; a run that starts several at once says which ones they are.
+- **When a forge ends or crashes:** what it had reserved is free for the next one. A task claimed through MCP stays claimed until it is finished or until you give it back with `forge sync --give-back <TASK>`. A run that has nothing left to do but wait for such a claim stops after 10 minutes with exit code 3 (`FORGE_CLAIM_WAIT_SECS` changes the time).
+- **What it does not do:** the lock governs starts, not edits. It does not stop a tool from writing a file its task did not name.
+- **Several forges in one project:** the step uses the file locks of the operating system. Where a folder has none, as on some network drives, forge says so; then run one forge at a time. Forge up to v1.8.9 does not know this step, so update every forge that works in the same project.
+
+Up to v1.8.9, `forge start` and the dashboard recorded locks without checking them, and `forge run` without `--task` did neither.
 
 ## How the Knowledge Flywheel Works
 

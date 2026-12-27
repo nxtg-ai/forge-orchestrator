@@ -6,6 +6,7 @@ use crate::core::event::{EventLogger, EventType, ForgeEvent};
 use crate::core::governance::GovernanceChecker;
 use crate::core::knowledge::{KnowledgeEntry, KnowledgeManager};
 use crate::core::plan::PlanManager;
+use crate::core::reserve::{Reserved, waits_for};
 use crate::core::state::StateManager;
 use crate::core::task::{AgentType, CompletedBySource, TaskManager, TaskPhase, TaskStatus};
 use serde_json::{Value, json};
@@ -357,8 +358,7 @@ fn handle_create_task(args: &Value, forge_dir: &Path) -> CallToolResult {
     if let Err(e) = EventLogger::new(forge_dir).log(&event) {
         eprintln!("[forge-orchestrator] event log error: {e}");
     }
-    // No state.json write here: its load/modify/save is unlocked, so a refresh could drop a file
-    // lock another server just saved. The summary refreshes on the next claim or completion.
+    // No state.json write here: the summary refreshes on the next claim or completion.
 
     CallToolResult::text(
         serde_json::to_string_pretty(&json!({
@@ -392,7 +392,7 @@ fn handle_claim_task(args: &Value, forge_dir: &Path) -> CallToolResult {
     let event_logger = EventLogger::new(forge_dir);
 
     // Load task
-    let mut task = match task_mgr.get_task(task_id) {
+    let task = match task_mgr.get_task(task_id) {
         Ok(t) => t,
         Err(e) => return CallToolResult::error(format!("Task not found: {e}")),
     };
@@ -420,38 +420,19 @@ fn handle_claim_task(args: &Value, forge_dir: &Path) -> CallToolResult {
         ));
     }
 
-    // Check file conflicts
-    if !task.locked_files.is_empty() {
-        let conflicts = state_mgr
-            .check_file_conflicts(&task.locked_files)
-            .unwrap_or_default();
-        if !conflicts.is_empty() {
-            let conflict_info: Vec<String> = conflicts
-                .iter()
-                .map(|c| format!("{} (locked by {})", c.task_id, c.agent))
-                .collect();
+    // Check for file conflicts, reserve the files and mark the task, in one step
+    let task = match state_mgr.reserve(task_id, &agent, None, false) {
+        Ok(Reserved::Yes(task)) => *task,
+        Ok(Reserved::Held(held)) => {
+            return CallToolResult::error(format!("File conflicts detected: {}", waits_for(&held)));
+        }
+        Ok(Reserved::NotPending(status)) => {
             return CallToolResult::error(format!(
-                "File conflicts detected: {}",
-                conflict_info.join(", ")
+                "Task {task_id} is not pending (current status: {status:?})"
             ));
         }
-    }
-
-    // Claim the task
-    task.status = TaskStatus::Assigned;
-    task.assigned_to = Some(agent.clone());
-    task.updated_at = chrono::Utc::now();
-
-    if let Err(e) = task_mgr.update_task(&task) {
-        return CallToolResult::error(format!("Failed to update task: {e}"));
-    }
-
-    // Lock files
-    if !task.locked_files.is_empty()
-        && let Err(e) = state_mgr.lock_files(task_id, agent.clone(), task.locked_files.clone())
-    {
-        return CallToolResult::error(format!("Failed to lock files: {e}"));
-    }
+        Err(e) => return CallToolResult::error(format!("Failed to claim {task_id}: {e}")),
+    };
 
     // Log event
     if let Err(e) = event_logger.log(
@@ -473,7 +454,8 @@ fn handle_claim_task(args: &Value, forge_dir: &Path) -> CallToolResult {
     CallToolResult::text(format!(
         "Task {task_id} claimed by {agent}. Files locked: {}",
         if task.locked_files.is_empty() {
-            "none".to_string()
+            "none. This task names no files, so forge cannot see whether another one works on the same"
+                .to_string()
         } else {
             task.locked_files.join(", ")
         }

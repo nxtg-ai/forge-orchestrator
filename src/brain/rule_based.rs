@@ -164,15 +164,29 @@ impl ForgeBrain for RuleBasedBrain {
         let inventory_files = extract_inventory_files(spec);
 
         // Simple heuristic: split spec by markdown headers into tasks
-        let mut tasks = Vec::new();
+        let mut tasks: Vec<Task> = Vec::new();
         let mut task_num = start_id;
+        // Whether the lines read now belong to the last task.
+        let mut in_task = false;
 
         for line in spec.lines() {
+            if in_task
+                && let Some(names) = files_line(line)
+                && let Some(task) = tasks.last_mut()
+            {
+                for name in names {
+                    let name = crate::core::file_name::stays_below(name)
+                        .map_err(|e| anyhow::anyhow!("Files line of \"{}\": {e}", task.title))?;
+                    task.locked_files.push(name.to_string());
+                }
+            }
             if let Some(header) = line.strip_prefix("## ") {
                 let title = header.trim();
+                in_task = true;
 
                 // Skip inventory section headers
                 if title == "Source Files" || title == "Test Files" {
+                    in_task = false;
                     continue;
                 }
 
@@ -329,6 +343,18 @@ impl ForgeBrain for RuleBasedBrain {
 
         Ok(KnowledgeCategory::Unknown)
     }
+}
+
+/// The names in a line `Files: src/a.rs, src/b.rs` of a spec, also as a list entry or in bold.
+fn files_line(line: &str) -> Option<Vec<&str>> {
+    let line = line.trim_start_matches([' ', '-', '*']);
+    let (label, names) = line.split_once(':')?;
+    if !label.trim_end_matches('*').eq_ignore_ascii_case("files") {
+        return None;
+    }
+    let names = names.trim_start_matches('*').split(',');
+    let names = names.map(|name| name.trim().trim_matches('`'));
+    Some(names.filter(|name| !name.is_empty()).collect())
 }
 
 /// Extract file paths from codebase inventory section if present.

@@ -7,6 +7,7 @@ use crate::core::event::{EventLogger, EventType, ForgeEvent};
 use crate::core::file_name::{file_in, project_file};
 use crate::core::knowledge::{KnowledgeEntry, KnowledgeManager};
 use crate::core::quality_gate::{self, GateResult};
+use crate::core::reserve::{Reserved, Running, waits_for, without_files};
 use crate::core::state::StateManager;
 use crate::core::task::{AgentType, CompletedBySource, Task, TaskManager, TaskPhase, TaskStatus};
 use crate::tui::pty_session::{PtySession, key_event_to_bytes};
@@ -141,6 +142,12 @@ pub struct App {
     pub agent_outputs: HashMap<AgentType, VecDeque<String>>,
     pub events: VecDeque<String>,
     pub running_task_ids: HashSet<String>,
+    /// This dashboard as the holder of files, from the first task on.
+    running_forge: Option<Running>,
+    /// What each waiting task waits for, as it was said, and when it last asked.
+    waits: HashMap<String, (String, Instant)>,
+    /// The agents without a terminal of their own, to stop one that is tried again.
+    piped: HashMap<String, tokio::task::AbortHandle>,
     /// Maps agent type to the task ID it's currently running
     pub agent_running_task: HashMap<AgentType, String>,
     pub selected_index: usize,
@@ -240,6 +247,9 @@ impl App {
             agent_outputs,
             events: VecDeque::new(),
             running_task_ids: HashSet::new(),
+            running_forge: None,
+            waits: HashMap::new(),
+            piped: HashMap::new(),
             agent_running_task: HashMap::new(),
             selected_index: 0,
             focus: FocusArea::TaskBoard,
@@ -377,35 +387,29 @@ impl App {
                 }
                 true
             })
-            .filter(|t| {
-                // PTY mode: 1 task per agent — skip if agent already busy or claimed
-                if !self.pty_mode {
-                    return true;
-                }
-                let agent = t.assigned_to.clone().unwrap_or(AgentType::Claude);
-                let agent = if agent == AgentType::Any {
-                    AgentType::Claude
-                } else {
-                    agent
-                };
-                if agents_busy.contains(&agent) {
-                    return false;
-                }
-                // Claim this agent for this scheduling round
-                agents_busy.insert(agent);
-                true
-            })
-            .take(slots)
             .cloned()
             .collect();
 
+        let mut started = 0;
         for task in candidates {
+            if started == slots {
+                break;
+            }
             let agent = task.assigned_to.clone().unwrap_or(AgentType::Claude);
             let agent = if agent == AgentType::Any {
                 AgentType::Claude
             } else {
                 agent
             };
+            // PTY mode: 1 task per agent. A task that waits for files leaves the agent to the next one.
+            if self.pty_mode && agents_busy.contains(&agent) {
+                continue;
+            }
+            if self.allowed_settings(&agent).is_none() || !self.reserve(&task, &agent) {
+                continue;
+            }
+            agents_busy.insert(agent.clone());
+            started += 1;
 
             // DX-033: Set pacing cooldown for subscription-mode agents
             let agent_name = agent.to_string().to_lowercase();
@@ -426,7 +430,57 @@ impl App {
             }
 
             self.spawn_task(&task, tx);
+            // It did not start, and nobody will report that.
+            if !self.running_task_ids.contains(&task.id) {
+                self.put_back(&task.id);
+            }
         }
+    }
+
+    /// Reserve a task and its files for this dashboard. When they are held it says so once.
+    fn reserve(&mut self, task: &Task, agent: &AgentType) -> bool {
+        if let Some((_, asked)) = self.waits.get(&task.id)
+            && asked.elapsed() < Duration::from_secs(1)
+        {
+            return false; // the dashboard asks on every tick
+        }
+        if self.running_forge.is_none() {
+            match Running::start(&self.forge_dir) {
+                Ok(running) => self.running_forge = Some(running),
+                Err(e) => {
+                    self.push_event(&format!("{} did not start: {e}", task.id));
+                    return false;
+                }
+            }
+        }
+        let state_mgr = StateManager::new(&self.forge_dir);
+        let waits = match state_mgr.reserve(&task.id, agent, self.running_forge.as_ref(), false) {
+            Ok(Reserved::Yes(_)) => {
+                self.waits.remove(&task.id);
+                return true;
+            }
+            Ok(Reserved::Held(held)) => format!("waits for {}", waits_for(&held)),
+            Ok(Reserved::NotPending(status)) => format!("is with somebody else ({status:?})"),
+            Err(e) => format!("did not start: {e}"),
+        };
+        if self.waits.get(&task.id).map(|(said, _)| said) != Some(&waits) {
+            self.push_event(&format!("{} {waits}", task.id));
+        }
+        self.waits.insert(task.id.clone(), (waits, Instant::now()));
+        false
+    }
+
+    /// Undo [`Self::reserve`] for a task that did not start.
+    fn put_back(&self, task_id: &str) {
+        let task_mgr = TaskManager::new(&self.forge_dir);
+        if let Ok(mut task) = task_mgr.get_task(task_id) {
+            task.status = TaskStatus::Pending;
+            task.updated_at = chrono::Utc::now();
+            task_mgr.update_task(&task).ok();
+        }
+        StateManager::new(&self.forge_dir)
+            .unlock_files(task_id)
+            .ok();
     }
 
     pub fn handle_agent_event(
@@ -1554,6 +1608,12 @@ impl App {
             return;
         }
 
+        // Its files may be with another task
+        self.waits.remove(&task.id);
+        if !self.reserve(task, &agent) {
+            return;
+        }
+
         // Build prompt via adapter's initial_input
         let (initial, pattern) = match agent {
             AgentType::Claude | AgentType::Any => (
@@ -1575,6 +1635,7 @@ impl App {
                 "No prompt for {} — adapter returned None",
                 task.id
             ));
+            self.put_back(&task.id);
             return;
         };
 
@@ -1594,21 +1655,6 @@ impl App {
             session.schedule_input_when_ready(text, pat, 10000, &self.agents_worked);
         } else {
             session.schedule_input(text, 300, &self.agents_worked);
-        }
-
-        // Mark task InProgress
-        let task_mgr = TaskManager::new(&self.forge_dir);
-        let state_mgr = StateManager::new(&self.forge_dir);
-        if let Ok(mut t) = task_mgr.get_task(&task.id) {
-            t.status = TaskStatus::InProgress;
-            t.assigned_to = Some(agent.clone());
-            t.updated_at = chrono::Utc::now();
-            task_mgr.update_task(&t).ok();
-            if !t.locked_files.is_empty() {
-                state_mgr
-                    .lock_files(&t.id, agent.clone(), t.locked_files.clone())
-                    .ok();
-            }
         }
 
         let task_id = task.id.clone();
@@ -1698,13 +1744,16 @@ impl App {
                 self.running_task_ids.remove(&task_id);
                 self.agent_running_task.retain(|_, v| *v != task_id);
 
+                // The old try ends. In a terminal the agent goes on until the new prompt reaches it, so
+                // the files stay reserved for this task.
+                if let Some(old) = self.piped.remove(&task_id) {
+                    old.abort();
+                }
                 let task_mgr = TaskManager::new(&self.forge_dir);
-                let state_mgr = StateManager::new(&self.forge_dir);
                 if let Ok(mut t) = task_mgr.get_task(&task_id) {
                     t.status = TaskStatus::Pending;
                     t.updated_at = chrono::Utc::now();
                     task_mgr.update_task(&t).ok();
-                    state_mgr.unlock_files(&task_id).ok();
                 }
                 self.push_event(&format!("Retrying {} (was in-progress)", task_id));
                 self.reload_tasks().ok();
@@ -2476,7 +2525,9 @@ impl App {
         let mut tokio_cmd = TokioCommand::from(std_cmd);
         tokio_cmd
             .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped());
+            .stderr(std::process::Stdio::piped())
+            // It ends with the dashboard, which frees its files.
+            .kill_on_drop(true);
 
         match tokio_cmd.spawn() {
             Ok(mut child) => {
@@ -2507,7 +2558,7 @@ impl App {
                     tokio::spawn(stream_lines(stderr, task_id2, agent2, tx2));
                 }
 
-                tokio::spawn(async move {
+                let waiting = tokio::spawn(async move {
                     match child.wait().await {
                         Ok(status) => {
                             let code = status.code().unwrap_or(-1);
@@ -2528,11 +2579,15 @@ impl App {
                     }
                 });
 
+                self.piped.insert(task.id.clone(), waiting.abort_handle());
+
                 // The prompt is on its command line.
                 self.agents_worked.store(true, Ordering::Release);
                 self.finalize_task_spawn(task, agent, tx);
             }
             Err(e) => {
+                // Until the error below is handled, so that nothing starts it again before.
+                self.running_task_ids.insert(task.id.clone());
                 self.push_event(&format!("Failed to spawn {}: {}", task.id, e));
                 let _ = tx.send(AgentEvent::Error {
                     task_id: task.id.clone(),
@@ -2550,20 +2605,6 @@ impl App {
         agent: &AgentType,
         _tx: &mpsc::UnboundedSender<AgentEvent>,
     ) {
-        let task_mgr = TaskManager::new(&self.forge_dir);
-        let state_mgr = StateManager::new(&self.forge_dir);
-        let mut updated = task.clone();
-        updated.status = TaskStatus::InProgress;
-        updated.assigned_to = Some(agent.clone());
-        updated.updated_at = chrono::Utc::now();
-        task_mgr.update_task(&updated).ok();
-
-        if !task.locked_files.is_empty() {
-            state_mgr
-                .lock_files(&task.id, agent.clone(), task.locked_files.clone())
-                .ok();
-        }
-
         self.running_task_ids.insert(task.id.clone());
         self.agent_running_task
             .insert(agent.clone(), task.id.clone());
@@ -2615,26 +2656,21 @@ impl App {
         self.agent_running_task.clear();
     }
 
+    /// Tasks that a forge left behind when it ended are pending again. Then say which tasks name no
+    /// files, once.
     pub fn reset_orphaned_tasks(&mut self) -> anyhow::Result<()> {
-        let task_mgr = TaskManager::new(&self.forge_dir);
-        let state_mgr = StateManager::new(&self.forge_dir);
         let event_logger = EventLogger::new(&self.forge_dir);
-
-        let tasks = task_mgr.list_tasks()?;
-        for task in tasks {
-            if task.status == TaskStatus::InProgress {
-                let mut updated = task.clone();
-                updated.status = TaskStatus::Pending;
-                updated.updated_at = chrono::Utc::now();
-                task_mgr.update_task(&updated)?;
-                state_mgr.unlock_files(&task.id).ok();
-
-                let msg = format!("Reset orphaned task {} to pending", task.id);
-                self.push_event(&msg);
-                event_logger
-                    .log(&ForgeEvent::new(EventType::TaskStarted, msg))
-                    .ok();
-            }
+        for task_id in StateManager::new(&self.forge_dir).free_left_behind()? {
+            let msg = format!("Reset orphaned task {task_id} to pending");
+            self.push_event(&msg);
+            event_logger
+                .log(&ForgeEvent::new(EventType::TaskStarted, msg))
+                .ok();
+        }
+        if self.parallel_limit > 1
+            && let Some(silent) = without_files(&TaskManager::new(&self.forge_dir).list_tasks()?)
+        {
+            self.push_event(&silent);
         }
         Ok(())
     }

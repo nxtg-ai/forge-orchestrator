@@ -9,6 +9,17 @@ use crate::core::task::{AgentType, TaskManager, TaskStatus};
 use colored::Colorize;
 use std::path::Path;
 
+/// `forge sync --give-back <task>`: a task claimed through MCP that nobody will finish is pending
+/// again and its files are free. Only on the user's word: forge cannot see whether the agent works.
+pub fn give_back(project_root: &Path, task_id: &str) -> anyhow::Result<()> {
+    StateManager::new(project_root.join(".forge")).give_back(task_id)?;
+    println!(
+        "  {} {task_id} is pending again and its files are free",
+        "✓".green()
+    );
+    Ok(())
+}
+
 pub fn execute(project_root: &Path) -> anyhow::Result<()> {
     let forge_dir = project_root.join(".forge");
 
@@ -40,6 +51,13 @@ pub fn execute(project_root: &Path) -> anyhow::Result<()> {
     let state_mgr = StateManager::new(&forge_dir);
     let event_logger = EventLogger::new(&forge_dir);
 
+    // Step 0: What a forge left behind when it ended. A claim through MCP stays, see `give_back`.
+    for id in state_mgr.free_of_ended()? {
+        println!(
+            "  {} {id} was left behind by a forge that ended, pending again",
+            "✓".green()
+        );
+    }
     let tasks = task_mgr.list_tasks()?;
 
     // Step 1: Reconcile task summary

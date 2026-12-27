@@ -2,8 +2,10 @@ use crate::adapters::claude::ClaudeAdapter;
 use crate::adapters::codex::CodexAdapter;
 use crate::adapters::gemini::GeminiAdapter;
 use crate::adapters::{ToolAdapter, execute_command_async};
+use crate::cli::run::{EXIT_LEFT_TO_OTHERS, claim_wait};
 use crate::core::event::{EventLogger, EventType, ForgeEvent};
 use crate::core::file_name::file_in;
+use crate::core::reserve::{self, Reserved, Running};
 use crate::core::state::StateManager;
 use crate::core::task::{AgentType, CompletedBySource, Task, TaskManager, TaskStatus};
 use crate::detect;
@@ -12,7 +14,7 @@ use rand::Rng;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 use tokio::sync::Mutex;
 
@@ -62,6 +64,8 @@ struct OrcStats {
     failed: AtomicUsize,
     retried: AtomicUsize,
     total: usize,
+    /// It ended while a task was with somebody else.
+    left_to_others: AtomicBool,
 }
 
 /// Per-provider rate limit tracking (in-memory, not persisted).
@@ -93,7 +97,9 @@ pub async fn execute_loop(project_root: &Path, agent_filter: Option<&str>) -> an
             println!();
         }
 
-        execute(project_root, agent_filter).await?;
+        if one_pass(project_root, agent_filter).await? {
+            std::process::exit(EXIT_LEFT_TO_OTHERS);
+        }
 
         // Check remaining work
         let task_mgr = TaskManager::new(&forge_dir);
@@ -154,6 +160,14 @@ pub async fn execute_loop(project_root: &Path, agent_filter: Option<&str>) -> an
 /// Autonomous orchestration — runs all tasks respecting dependencies,
 /// one task per agent type, with retry, progress tracking, and auto-sync.
 pub async fn execute(project_root: &Path, agent_filter: Option<&str>) -> anyhow::Result<()> {
+    if one_pass(project_root, agent_filter).await? {
+        std::process::exit(EXIT_LEFT_TO_OTHERS);
+    }
+    Ok(())
+}
+
+/// Returns whether it ended while a task was with somebody else.
+async fn one_pass(project_root: &Path, agent_filter: Option<&str>) -> anyhow::Result<bool> {
     let forge_dir = project_root.join(".forge");
 
     if !forge_dir.exists() {
@@ -162,7 +176,7 @@ pub async fn execute(project_root: &Path, agent_filter: Option<&str>) -> anyhow:
             "!".yellow(),
             "forge init".cyan()
         );
-        return Ok(());
+        return Ok(false);
     }
 
     let start_time = Instant::now();
@@ -198,7 +212,7 @@ pub async fn execute(project_root: &Path, agent_filter: Option<&str>) -> anyhow:
             "  {} No AI tools detected. Install claude, codex, or agy (Antigravity CLI).",
             "✗".red()
         );
-        return Ok(());
+        return Ok(false);
     }
 
     let target_agents: Vec<AgentType> = if let Some(filter) = agent_filter {
@@ -209,7 +223,7 @@ pub async fn execute(project_root: &Path, agent_filter: Option<&str>) -> anyhow:
                 "✗".red(),
                 filter
             );
-            return Ok(());
+            return Ok(false);
         }
         vec![agent]
     } else {
@@ -255,6 +269,9 @@ pub async fn execute(project_root: &Path, agent_filter: Option<&str>) -> anyhow:
     println!();
 
     // ── Task inventory ──────────────────────────────────────────
+    let running = Arc::new(Running::start(&forge_dir)?);
+    // Tasks that a forge left behind when it ended.
+    state_mgr.free_left_behind()?;
     let task_mgr = TaskManager::new(&forge_dir);
     let tasks = task_mgr.list_tasks()?;
     let total = tasks.len();
@@ -284,10 +301,15 @@ pub async fn execute(project_root: &Path, agent_filter: Option<&str>) -> anyhow:
     println!();
 
     print_progress(already_done, total);
+    if target_agents.len() > 1
+        && let Some(silent) = reserve::without_files(&tasks)
+    {
+        println!("  {} {silent}", "!".yellow());
+    }
 
     if total == already_done {
         println!("\n  {} All tasks already complete!", "✓".green().bold());
-        return Ok(());
+        return Ok(false);
     }
 
     // ── Shared stats ────────────────────────────────────────────
@@ -296,6 +318,7 @@ pub async fn execute(project_root: &Path, agent_filter: Option<&str>) -> anyhow:
         failed: AtomicUsize::new(0),
         retried: AtomicUsize::new(0),
         total,
+        left_to_others: AtomicBool::new(false),
     });
 
     // ── Provider tracker (rate limit state) ──────────────────────
@@ -314,6 +337,7 @@ pub async fn execute(project_root: &Path, agent_filter: Option<&str>) -> anyhow:
             &stats,
             &provider_tracker,
             &scheduler,
+            &running,
         )
         .await?;
     } else {
@@ -324,6 +348,7 @@ pub async fn execute(project_root: &Path, agent_filter: Option<&str>) -> anyhow:
             &stats,
             &provider_tracker,
             &scheduler,
+            &running,
         )
         .await?;
     }
@@ -453,7 +478,11 @@ pub async fn execute(project_root: &Path, agent_filter: Option<&str>) -> anyhow:
 
     println!();
 
-    Ok(())
+    // Also when this run had nothing to wait for: not everything is done.
+    let with_others = tasks
+        .iter()
+        .any(|t| matches!(t.status, TaskStatus::Assigned | TaskStatus::InProgress));
+    Ok(with_others || stats.left_to_others.load(Ordering::Relaxed))
 }
 
 /// Print a progress bar.
@@ -510,6 +539,7 @@ async fn run_parallel(
     stats: &Arc<OrcStats>,
     provider_tracker: &ProviderTracker,
     scheduler: &Arc<crate::core::state::SchedulerConfig>,
+    running: &Arc<Running>,
 ) -> anyhow::Result<()> {
     let project_root = project_root.to_path_buf();
     let forge_dir = forge_dir.to_path_buf();
@@ -525,9 +555,10 @@ async fn run_parallel(
             let stats = Arc::clone(stats);
             let tracker = Arc::clone(provider_tracker);
             let sched = Arc::clone(scheduler);
+            let running = Arc::clone(running);
 
             tokio::spawn(async move {
-                run_agent_loop(&pr, &fd, &agent, &lock, &stats, &tracker, &sched).await
+                run_agent_loop(&pr, &fd, &agent, &lock, &stats, &tracker, &sched, &running).await
             })
         })
         .collect();
@@ -552,6 +583,7 @@ async fn run_parallel(
 }
 
 /// Agent loop with pacing, rate limit detection, backoff, and rotation.
+#[allow(clippy::too_many_arguments)]
 async fn run_agent_loop(
     project_root: &Path,
     forge_dir: &Path,
@@ -560,9 +592,13 @@ async fn run_agent_loop(
     stats: &Arc<OrcStats>,
     provider_tracker: &ProviderTracker,
     scheduler: &Arc<crate::core::state::SchedulerConfig>,
+    running: &Running,
 ) -> anyhow::Result<()> {
     let tag = format!("[{}]", agent).cyan();
-    let mut consecutive_waits = 0u32;
+    // Since when this agent has nothing to start, and nobody works on a task.
+    let mut idle_since: Option<Instant> = None;
+    let mut said_waiting: Option<Instant> = None;
+    let mut said: HashMap<String, String> = HashMap::new();
 
     // DX-033: Get auth mode for this agent (determines pacing)
     let auth_mode = {
@@ -593,59 +629,67 @@ async fn run_agent_loop(
             }
         }
 
-        // Under lock: find next available task for this agent
-        let next_task = {
+        // Take the next task of this agent whose files are free: checked and reserved in one step
+        let next = {
             let _guard = lock.lock().await;
-            find_next_task(forge_dir, agent)?
+            take_next_task(forge_dir, agent, running)?
         };
+        for (task_id, waits) in next.waiting {
+            if said.get(&task_id) != Some(&waits) {
+                println!("  {tag} {} {task_id} waits for {waits}", "⏳".yellow());
+                said.insert(task_id, waits);
+            }
+        }
 
-        let task = match next_task {
+        let task = match next.task {
             Some(t) => {
-                consecutive_waits = 0;
+                idle_since = None;
+                said_waiting = None;
                 t
             }
             None => {
+                // A forge that ended a moment ago leaves its tasks and files to us.
+                StateManager::new(forge_dir).free_left_behind()?;
                 let task_mgr = TaskManager::new(forge_dir);
                 let tasks = task_mgr.list_tasks()?;
-                let my_remaining: Vec<_> = tasks
+                let my_remaining = tasks
                     .iter()
                     .filter(|t| {
                         t.assigned_to.as_ref() == Some(agent)
                             && (t.status == TaskStatus::Pending || t.status == TaskStatus::Blocked)
                     })
-                    .collect();
+                    .count();
 
-                if my_remaining.is_empty() {
+                if my_remaining == 0 {
                     println!("  {tag} {} All tasks complete.", "✓".green());
                     break;
                 }
 
-                consecutive_waits += 1;
-
-                // Only print every 6th wait (~60s) to reduce noise
-                if consecutive_waits % 6 == 1 {
+                // Once a minute, to reduce noise
+                if said_waiting.is_none_or(|at| at.elapsed() >= Duration::from_secs(60)) {
+                    said_waiting = Some(Instant::now());
                     println!(
-                        "  {tag} {} {} tasks waiting on dependencies...",
+                        "  {tag} {} {my_remaining} tasks waiting for other tasks...",
                         "⏳".dimmed(),
-                        my_remaining.len()
                     );
                 }
 
                 // Smart timeout: only give up if NO progress is being made globally.
-                let current_done = stats.completed.load(Ordering::Relaxed);
-                let current_failed = stats.failed.load(Ordering::Relaxed);
-                let total_finished = current_done + current_failed;
-
-                let any_in_progress = {
-                    let tasks = task_mgr.list_tasks()?;
-                    tasks.iter().any(|t| t.status == TaskStatus::InProgress)
+                let total_finished =
+                    stats.completed.load(Ordering::Relaxed) + stats.failed.load(Ordering::Relaxed);
+                let claimed: Vec<&Task> = tasks
+                    .iter()
+                    .filter(|t| t.status == TaskStatus::Assigned)
+                    .collect();
+                let limit = if claimed.is_empty() {
+                    Duration::from_secs(300)
+                } else {
+                    claim_wait()
                 };
 
-                if any_in_progress {
-                    // Reset wait counter — someone is actively working
-                    if consecutive_waits > 6 {
-                        consecutive_waits = 1;
-                    }
+                if tasks.iter().any(|t| t.status == TaskStatus::InProgress) {
+                    // Someone is actively working
+                    idle_since = None;
                 } else if total_finished >= stats.total {
                     // Everything is either done or failed — nothing left to unblock us
                     println!(
@@ -653,25 +697,33 @@ async fn run_agent_loop(
                         "!".yellow()
                     );
                     break;
-                } else if consecutive_waits > 30 {
-                    // No progress for 5 minutes and nothing in_progress
-                    println!(
-                        "  {tag} {} No progress detected for 5 minutes. Stopping.",
-                        "!".yellow()
-                    );
+                } else if idle_since.get_or_insert_with(Instant::now).elapsed() >= limit {
+                    if claimed.is_empty() {
+                        println!(
+                            "  {tag} {} No progress detected for 5 minutes. Stopping.",
+                            "!".yellow()
+                        );
+                    }
+                    for t in &claimed {
+                        stats.left_to_others.store(true, Ordering::Relaxed);
+                        println!(
+                            "  {tag} {} {} is claimed through MCP and not finished. Stopping. Give it back with: forge sync --give-back {}",
+                            "!".yellow(),
+                            t.id,
+                            t.id
+                        );
+                    }
                     break;
                 }
 
-                tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+                tokio::time::sleep(Duration::from_secs(1)).await;
                 continue;
             }
         };
-
-        // Claim the task (under lock)
-        {
-            let _guard = lock.lock().await;
-            claim_task(forge_dir, &task, agent)?;
-        }
+        let mut taken = Taken {
+            forge_dir,
+            task: Some(&task),
+        };
 
         println!("  {tag} {} {} {}", "→".cyan(), task.id.bold(), task.title);
 
@@ -818,7 +870,7 @@ async fn run_agent_loop(
                 600,
             );
 
-            // Reset task to pending so it can be retried later
+            // Reset task to pending so it can be retried later. Its files are free until then.
             {
                 let _guard = lock.lock().await;
                 let task_mgr = TaskManager::new(forge_dir);
@@ -826,7 +878,9 @@ async fn run_agent_loop(
                 updated.status = TaskStatus::Pending;
                 updated.updated_at = chrono::Utc::now();
                 task_mgr.update_task(&updated)?;
+                StateManager::new(forge_dir).unlock_files(&task.id)?;
             }
+            taken.task = None;
 
             if pstate.consecutive_rate_limits >= MAX_CONSECUTIVE_RATE_LIMITS {
                 // Long pause — 30 minutes
@@ -878,6 +932,7 @@ async fn run_agent_loop(
             continue;
         }
 
+        taken.task = None;
         if !success {
             // Log the failure event
             let event_logger = EventLogger::new(forge_dir);
@@ -979,45 +1034,58 @@ fn truncate_safe(s: &str, max: usize) -> &str {
     }
 }
 
-/// Find the next available task for a specific agent.
-fn find_next_task(forge_dir: &Path, agent: &AgentType) -> anyhow::Result<Option<Task>> {
-    let task_mgr = TaskManager::new(forge_dir);
-    let completed = task_mgr.get_completed_task_ids()?;
-    let tasks = task_mgr.list_tasks()?;
+/// A task this agent works on. When the work ends in an error or a panic that nobody handles, the
+/// task fails and its files are free, so the other agents do not wait for it.
+struct Taken<'a> {
+    forge_dir: &'a Path,
+    task: Option<&'a Task>,
+}
 
-    Ok(tasks.into_iter().find(|t| {
+impl Drop for Taken<'_> {
+    fn drop(&mut self) {
+        if let Some(task) = self.task {
+            fail_task(self.forge_dir, task).ok();
+        }
+    }
+}
+
+/// The next task of an agent, or the ones that wait for files and what each waits for.
+#[derive(Default)]
+struct Next {
+    task: Option<Task>,
+    waiting: Vec<(String, String)>,
+}
+
+/// Take the next available task for a specific agent. One whose files are held is passed over.
+fn take_next_task(forge_dir: &Path, agent: &AgentType, running: &Running) -> anyhow::Result<Next> {
+    let task_mgr = TaskManager::new(forge_dir);
+    let state_mgr = StateManager::new(forge_dir);
+    let completed = task_mgr.get_completed_task_ids()?;
+    let mut next = Next::default();
+
+    for task in task_mgr.list_tasks()?.into_iter().filter(|t| {
         t.status == TaskStatus::Pending
             && t.assigned_to.as_ref() == Some(agent)
             && !t.is_blocked(&completed)
-    }))
-}
-
-/// Claim a task — update status, lock files.
-fn claim_task(forge_dir: &Path, task: &Task, agent: &AgentType) -> anyhow::Result<()> {
-    let task_mgr = TaskManager::new(forge_dir);
-    let state_mgr = StateManager::new(forge_dir);
-    let event_logger = EventLogger::new(forge_dir);
-
-    let mut updated = task.clone();
-    updated.status = TaskStatus::InProgress;
-    updated.assigned_to = Some(agent.clone());
-    updated.updated_at = chrono::Utc::now();
-    task_mgr.update_task(&updated)?;
-
-    if !task.locked_files.is_empty() {
-        state_mgr.lock_files(&task.id, agent.clone(), task.locked_files.clone())?;
+    }) {
+        match state_mgr.reserve(&task.id, agent, Some(running), false)? {
+            Reserved::Yes(task) => {
+                EventLogger::new(forge_dir).log(
+                    &ForgeEvent::new(
+                        EventType::TaskStarted,
+                        format!("Task {} claimed by {agent}", task.id),
+                    )
+                    .with_task(&task.id)
+                    .with_agent(agent.clone()),
+                )?;
+                next.task = Some(*task);
+                break;
+            }
+            Reserved::Held(held) => next.waiting.push((task.id, reserve::waits_for(&held))),
+            Reserved::NotPending(_) => {}
+        }
     }
-
-    event_logger.log(
-        &ForgeEvent::new(
-            EventType::TaskStarted,
-            format!("Task {} claimed by {agent}", task.id),
-        )
-        .with_task(&task.id)
-        .with_agent(agent.clone()),
-    )?;
-
-    Ok(())
+    Ok(next)
 }
 
 /// Mark a task as completed — update status, unlock files.

@@ -195,9 +195,9 @@ pub fn clean_state(forge_dir: &Path) -> anyhow::Result<()> {
     if let Ok(mut state) = state_mgr.load() {
         state.task_summary = Default::default();
         state.current_phase = None;
-        state.active_locks.clear();
         state.updated_at = Utc::now();
         state_mgr.save(&state)?;
+        state_mgr.clear_locks()?;
     }
 
     // Clear remaining task files (should already be archived)

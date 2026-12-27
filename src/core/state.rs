@@ -101,8 +101,11 @@ pub struct FileLock {
     pub agent: AgentType,
     /// When the lock was acquired.
     pub locked_at: DateTime<Utc>,
-    /// File paths under exclusive access.
+    /// File paths under exclusive access. Empty when the task names none.
     pub files: Vec<String>,
+    /// The forge that runs the task, see [`super::reserve::Running`]; none for a claim through MCP.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub holder: Option<String>,
 }
 
 /// Git integration settings controlling auto-commit behavior after task completion.
@@ -175,7 +178,7 @@ impl Default for ForgeState {
 /// serialization and automatic `updated_at` timestamp maintenance.
 pub struct StateManager {
     /// Path to the `.forge/` directory.
-    forge_dir: PathBuf,
+    pub(super) forge_dir: PathBuf,
 }
 
 impl StateManager {
@@ -200,8 +203,29 @@ impl StateManager {
         Ok(serde_json::from_str(&content)?)
     }
 
-    /// Persist the given state to disk as pretty-printed JSON.
+    /// Persist the given state. The file locks on disk stay as they are: the caller may have read the
+    /// state before another process reserved files. They change through [`StateManager::reserve`],
+    /// [`StateManager::unlock_files`] and [`StateManager::clear_locks`].
     pub fn save(&self, state: &ForgeState) -> anyhow::Result<()> {
+        let _exclusive = super::reserve::exclusive(&self.forge_dir)?;
+        let mut state = state.clone();
+        if self.state_path().exists() {
+            state.active_locks = self.load()?.active_locks;
+        }
+        self.write(&state)
+    }
+
+    /// Load, change and write as one step no other process can come between.
+    fn change(&self, change: impl FnOnce(&mut ForgeState)) -> anyhow::Result<()> {
+        let _exclusive = super::reserve::exclusive(&self.forge_dir)?;
+        let mut state = self.load()?;
+        change(&mut state);
+        state.updated_at = Utc::now();
+        self.write(&state)
+    }
+
+    /// Only for a caller that holds the system lock.
+    pub(super) fn write(&self, state: &ForgeState) -> anyhow::Result<()> {
         std::fs::create_dir_all(&self.forge_dir)?;
         let content = serde_json::to_string_pretty(state)?;
         super::task::write_atomic(&self.state_path(), content.as_bytes())
@@ -209,10 +233,7 @@ impl StateManager {
 
     /// Replace the cached task summary and bump `updated_at`.
     pub fn update_task_summary(&self, summary: TaskSummary) -> anyhow::Result<()> {
-        let mut state = self.load()?;
-        state.task_summary = summary;
-        state.updated_at = Utc::now();
-        self.save(&state)
+        self.change(|state| state.task_summary = summary)
     }
 
     /// Recompute task_summary from actual task files on disk
@@ -250,10 +271,7 @@ impl StateManager {
 
     /// Refresh detected tools in state (picks up newly installed CLIs)
     pub fn update_tools(&self, tools: &[DetectedTool]) -> anyhow::Result<()> {
-        let mut state = self.load()?;
-        state.tools = tools.to_vec();
-        state.updated_at = Utc::now();
-        self.save(&state)
+        self.change(|state| state.tools = tools.to_vec())
     }
 
     /// Check if any locked files conflict with a set of files
@@ -268,25 +286,26 @@ impl StateManager {
         Ok(conflicts)
     }
 
-    /// Lock files for a task
+    /// Lock files for a task without a look at the other locks. To start a task use
+    /// [`StateManager::reserve`].
     pub fn lock_files(
         &self,
         task_id: &str,
         agent: AgentType,
         files: Vec<String>,
     ) -> anyhow::Result<()> {
-        let mut state = self.load()?;
-        state.active_locks.insert(
-            task_id.to_string(),
-            FileLock {
-                task_id: task_id.to_string(),
-                agent,
-                locked_at: Utc::now(),
-                files,
-            },
-        );
-        state.updated_at = Utc::now();
-        self.save(&state)
+        self.change(|state| {
+            state.active_locks.insert(
+                task_id.to_string(),
+                FileLock {
+                    task_id: task_id.to_string(),
+                    agent,
+                    locked_at: Utc::now(),
+                    files,
+                    holder: None,
+                },
+            );
+        })
     }
 
     /// Get the auth mode for an agent ("subscription" or "api"). Defaults to "subscription".
@@ -311,10 +330,14 @@ impl StateManager {
 
     /// Unlock files for a completed task
     pub fn unlock_files(&self, task_id: &str) -> anyhow::Result<()> {
-        let mut state = self.load()?;
-        state.active_locks.remove(task_id);
-        state.updated_at = Utc::now();
-        self.save(&state)
+        self.change(|state| {
+            state.active_locks.remove(task_id);
+        })
+    }
+
+    /// Drop every lock: the cycle is over and its tasks are gone.
+    pub fn clear_locks(&self) -> anyhow::Result<()> {
+        self.change(|state| state.active_locks.clear())
     }
 }
 

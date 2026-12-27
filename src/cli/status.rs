@@ -234,9 +234,15 @@ pub fn execute(project_root: &Path, event_count: usize) -> anyhow::Result<()> {
     println!();
 
     // File locks
-    if !state.active_locks.is_empty() {
+    // A running task that names no files is there too, with none.
+    let locks: Vec<_> = state
+        .active_locks
+        .iter()
+        .filter(|(_, lock)| !lock.files.is_empty())
+        .collect();
+    if !locks.is_empty() {
         println!("  {}", "Active Locks:".bold());
-        for (task_id, lock) in &state.active_locks {
+        for (task_id, lock) in locks {
             println!(
                 "    {} → {} files locked by {}",
                 task_id.dimmed(),
