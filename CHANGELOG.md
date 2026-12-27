@@ -13,6 +13,7 @@ Generated from the conventional-commit subjects merged since the last release ta
 
 <!-- changelog:generated unreleased -->
 ### Added
+- **drift:** the free brain measures drift against SPEC.md and names the tasks (#186)
 - **pod:** FORGE_POD_FLEET_DIR sets the folder with pods and heartbeat scripts (#185)
 
 ### Fixed
