@@ -12,6 +12,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 Generated from the conventional-commit subjects merged since the last release tag (`.github/scripts/changelog.py`); CI fails if this block drifts from them.
 
 <!-- changelog:generated unreleased -->
+### Added
+- **pod:** FORGE_POD_FLEET_DIR sets the folder with pods and heartbeat scripts (#185)
+
 ### Fixed
 - **install:** check the forge just installed, and name another one that starts first (#177)
 - **install:** install v1.8.9 by default (#181)
