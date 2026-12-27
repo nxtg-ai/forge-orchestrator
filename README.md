@@ -248,7 +248,7 @@ Decisions, patterns, learnings and research captured through `forge_capture_know
   </a>
 </p>
 
-To run the pinned release from source (requires Node.js `>=22.12` plus `python3`, `make`, and `g++` for `node-pty`):
+To run the newest release from source (requires Node.js `>=22.12` plus `python3`, `make`, and `g++` for `node-pty`):
 
 ```bash
 git clone --branch stable https://github.com/nxtg-ai/forge-ui
