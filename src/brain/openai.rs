@@ -77,7 +77,17 @@ impl OpenAIBrain {
             || self.model.starts_with("o4")
     }
 
+    /// The blocking client must not be made on a thread that runs async code, and `main` is one.
     fn chat(&self, system: &str, user: &str, temperature: f32) -> anyhow::Result<String> {
+        std::thread::scope(|scope| {
+            scope
+                .spawn(|| self.chat_blocking(system, user, temperature))
+                .join()
+                .unwrap_or_else(|_| Err(anyhow::anyhow!("the request to OpenAI stopped")))
+        })
+    }
+
+    fn chat_blocking(&self, system: &str, user: &str, temperature: f32) -> anyhow::Result<String> {
         let api_key = self.get_api_key()?;
         let is_reasoning = self.is_reasoning_model();
 
@@ -120,7 +130,10 @@ impl OpenAIBrain {
         if !response.status().is_success() {
             let status = response.status();
             let body = response.text().unwrap_or_default();
-            return Err(anyhow::anyhow!("OpenAI API error ({}): {}", status, body));
+            return Err(anyhow::anyhow!(
+                "OpenAI API error ({status}{})",
+                error_code(&body)
+            ));
         }
 
         let chat_response: ChatResponse = response.json()?;
@@ -308,50 +321,33 @@ impl ForgeBrain for OpenAIBrain {
         })
     }
 
-    fn evaluate_drift(&self, work_summary: &str, vision: &str) -> anyhow::Result<DriftScore> {
+    fn evaluate_drift(&self, tasks: &[Task], vision: &str) -> anyhow::Result<DriftScore> {
         if !self.has_api_key() {
-            return Ok(DriftScore {
-                score: 0.0,
-                explanation: "No API key — cannot evaluate drift. Set OPENAI_API_KEY.".into(),
-            });
+            let fallback = super::rule_based::RuleBasedBrain;
+            return fallback.evaluate_drift(tasks, vision);
         }
+        let (vision, done) = match super::drift::basis(tasks, vision) {
+            Ok(basis) => basis,
+            Err(not_measured) => return Ok(not_measured),
+        };
+        let completed: Vec<String> = done
+            .iter()
+            .map(|t| format!("- {}: {}", t.id, t.title))
+            .collect();
 
         let system = "You are a project governance brain. Evaluate whether completed work aligns \
             with the project vision. Output JSON with two fields:\n\
-            - \"score\": float 0.0 to 1.0 (0 = perfectly aligned, 1 = completely off track)\n\
+            - \"score\": float 0.0 to 1.0 (0 = perfectly aligned, 1 = completely off track), \
+            or null when the vision or the work says too little to judge\n\
             - \"explanation\": brief explanation of the alignment status\n\n\
             Output raw JSON only, no markdown fences.";
 
-        let user = format!("PROJECT VISION:\n{vision}\n\nCOMPLETED WORK:\n{work_summary}");
+        let user = format!(
+            "PROJECT VISION:\n{vision}\n\nCOMPLETED WORK:\n{}",
+            completed.join("\n")
+        );
 
-        let response = self.chat(system, &user, 0.2)?;
-
-        // Parse response
-        let parsed: serde_json::Value = serde_json::from_str(response.trim())
-            .or_else(|_| {
-                let stripped = response
-                    .trim()
-                    .strip_prefix("```json")
-                    .or_else(|| response.trim().strip_prefix("```"))
-                    .unwrap_or(response.trim())
-                    .strip_suffix("```")
-                    .unwrap_or(response.trim());
-                serde_json::from_str(stripped)
-            })
-            .unwrap_or_else(|_| {
-                serde_json::json!({
-                    "score": 0.0,
-                    "explanation": format!("Could not parse drift response: {}", &response[..response.len().min(200)])
-                })
-            });
-
-        Ok(DriftScore {
-            score: parsed["score"].as_f64().unwrap_or(0.0) as f32,
-            explanation: parsed["explanation"]
-                .as_str()
-                .unwrap_or("Unknown")
-                .to_string(),
-        })
+        Ok(read_drift_answer(&self.chat(system, &user, 0.2)?))
     }
 
     fn route_knowledge(&self, content: &str) -> anyhow::Result<KnowledgeCategory> {
@@ -383,6 +379,52 @@ impl ForgeBrain for OpenAIBrain {
     }
 }
 
+/// The code of an API error, like ", insufficient_quota". Its message can show part of the key, so
+/// it stays out.
+fn error_code(body: &str) -> String {
+    let body: serde_json::Value = serde_json::from_str(body).unwrap_or_default();
+    ["code", "type"]
+        .iter()
+        .filter_map(|name| body["error"][name].as_str())
+        .find(|code| {
+            (1..=60).contains(&code.len())
+                && code.chars().all(|c| c.is_ascii_lowercase() || c == '_')
+        })
+        .map(|code| format!(", {code}"))
+        .unwrap_or_default()
+}
+
+/// The model's answer as a score. An answer that cannot be read is not a score of 0.
+fn read_drift_answer(response: &str) -> DriftScore {
+    let answer = response.trim();
+    let bare = answer
+        .strip_prefix("```json")
+        .or_else(|| answer.strip_prefix("```"))
+        .unwrap_or(answer);
+    let bare = bare.strip_suffix("```").unwrap_or(bare);
+    let parsed: serde_json::Value = serde_json::from_str(bare).unwrap_or_default();
+    match parsed["score"].as_f64() {
+        Some(score) if (0.0..=1.0).contains(&score) => DriftScore {
+            score: Some(score as f32),
+            explanation: parsed["explanation"]
+                .as_str()
+                .unwrap_or("The model gave no explanation")
+                .to_string(),
+            off_spec: Vec::new(),
+        },
+        None if parsed["score"].is_null() && parsed["explanation"].is_string() => {
+            DriftScore::not_measured(format!(
+                "the model could not judge it: {}",
+                parsed["explanation"].as_str().unwrap_or_default()
+            ))
+        }
+        _ => DriftScore::not_measured(format!(
+            "the model's answer has no score from 0 to 1: {:?}",
+            answer.chars().take(200).collect::<String>()
+        )),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -406,14 +448,59 @@ mod tests {
     }
 
     #[test]
-    fn test_drift_without_key() {
+    fn drift_without_a_key_is_measured_by_words() {
         let brain = OpenAIBrain {
             model: "gpt-4o".into(),
             api_key: None,
         };
-        let drift = brain.evaluate_drift("some work", "some vision").unwrap();
-        assert_eq!(drift.score, 0.0);
-        assert!(drift.explanation.contains("API key"));
+        let mut task = Task::new("T-001", "Bitcoin wallet", "");
+        task.status = crate::core::task::TaskStatus::Completed;
+        let spec = "Keep a todo list with entries, a title, a due date, search and CSV export.";
+        let drift = brain.evaluate_drift(&[task], spec).unwrap();
+        assert_eq!(drift.score, Some(1.0), "{}", drift.explanation);
+        assert_eq!(drift.off_spec[0].id, "T-001");
+    }
+
+    #[test]
+    fn an_api_error_says_its_code_and_nothing_of_the_key() {
+        let body = |code: &str| {
+            format!(
+                r#"{{"error": {{"message": "Incorrect API key: sk-ab***yz", "type": "bad", "code": {code}}}}}"#
+            )
+        };
+        assert_eq!(
+            error_code(&body(r#""invalid_api_key""#)),
+            ", invalid_api_key"
+        );
+        assert_eq!(error_code(&body("null")), ", bad");
+        assert_eq!(error_code(&body(r#""sk-ab***yz""#)), ", bad");
+        assert_eq!(error_code("<html>"), "");
+    }
+
+    #[test]
+    fn an_answer_that_cannot_be_read_is_not_a_score() {
+        let read = |answer: &str| read_drift_answer(answer);
+        let good = read("```json\n{\"score\": 0.4, \"explanation\": \"half\"}\n```");
+        assert_eq!((good.score, good.explanation.as_str()), (Some(0.4), "half"));
+        assert_eq!(read(r#"{"score": 0}"#).score, Some(0.0));
+        let unsure = read(r#"{"score": null, "explanation": "no vision"}"#);
+        assert_eq!(unsure.score, None);
+        assert!(unsure.explanation.contains("no vision"));
+
+        // The long one has a character of three bytes on the old cut at byte 200.
+        let long = format!("{}{}", "x".repeat(199), "€".repeat(9));
+        for bad in [
+            "",
+            "I cannot say.",
+            r#"{"score": "low"}"#,
+            r#"{"score": 7}"#,
+            r#"{"explanation": "fine"}"#,
+            long.as_str(),
+        ] {
+            let drift = read(bad);
+            assert_eq!(drift.score, None, "{bad}");
+            assert!(drift.explanation.starts_with("Not measured"), "{bad}");
+        }
     }
 
     #[test]

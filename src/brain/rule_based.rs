@@ -283,13 +283,8 @@ impl ForgeBrain for RuleBasedBrain {
         Ok(available_tools[idx].clone())
     }
 
-    fn evaluate_drift(&self, _work_summary: &str, _vision: &str) -> anyhow::Result<DriftScore> {
-        // Rule-based brain can't evaluate drift without LLM
-        // Return a neutral score
-        Ok(DriftScore {
-            score: 0.0,
-            explanation: "Drift evaluation requires the openai brain (forge config brain openai, plus OPENAI_API_KEY). The rule-based brain does not score drift.".into(),
-        })
+    fn evaluate_drift(&self, tasks: &[Task], vision: &str) -> anyhow::Result<DriftScore> {
+        Ok(super::drift::by_words(tasks, vision))
     }
 
     fn route_knowledge(&self, content: &str) -> anyhow::Result<KnowledgeCategory> {

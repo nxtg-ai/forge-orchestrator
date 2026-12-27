@@ -1,3 +1,4 @@
+pub mod drift;
 pub mod openai;
 pub mod project_env;
 pub mod rule_based;
@@ -31,8 +32,8 @@ pub trait ForgeBrain {
     /// Decide which agent should handle a task
     fn assign_task(&self, task: &Task, available_tools: &[AgentType]) -> anyhow::Result<AgentType>;
 
-    /// Evaluate if work is drifting from the vision
-    fn evaluate_drift(&self, work_summary: &str, vision: &str) -> anyhow::Result<DriftScore>;
+    /// Compare the completed ones of `tasks` with the vision. What was not measured has no score.
+    fn evaluate_drift(&self, tasks: &[Task], vision: &str) -> anyhow::Result<DriftScore>;
 
     /// Classify content for knowledge routing
     fn route_knowledge(&self, content: &str) -> anyhow::Result<KnowledgeCategory>;
@@ -40,8 +41,30 @@ pub trait ForgeBrain {
 
 #[derive(Debug, Clone)]
 pub struct DriftScore {
-    pub score: f32, // 0.0 = perfect alignment, 1.0 = total drift
+    /// 0.0 = perfect alignment, 1.0 = total drift, `None` = not measured, never "no drift".
+    pub score: Option<f32>,
     pub explanation: String,
+    /// The tasks that do not match, where the brain can name them.
+    pub off_spec: Vec<OffSpecTask>,
+}
+
+impl DriftScore {
+    pub fn not_measured(why: impl std::fmt::Display) -> Self {
+        DriftScore {
+            score: None,
+            explanation: format!("Not measured: {why}."),
+            off_spec: Vec::new(),
+        }
+    }
+}
+
+/// A completed task that SPEC.md does not speak of.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct OffSpecTask {
+    pub id: String,
+    pub title: String,
+    /// The words of the task that are not in the spec.
+    pub missing: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]

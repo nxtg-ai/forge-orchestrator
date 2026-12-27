@@ -1,4 +1,4 @@
-use crate::brain::{DriftScore, ForgeBrain};
+use crate::brain::{DriftScore, ForgeBrain, OffSpecTask};
 use crate::core::file_name::project_file;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -21,6 +21,9 @@ pub struct Finding {
     pub suggestion: Option<String>,
 }
 
+/// How many points of the health score full drift takes off.
+pub const DRIFT_WEIGHT: f32 = 30.0;
+
 /// Overall governance report
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GovernanceReport {
@@ -33,8 +36,12 @@ pub struct GovernanceReport {
 /// Drift-specific sub-report
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DriftReport {
-    pub vision_alignment: f32, // 0.0-1.0 (0 = aligned, 1 = drifted)
+    /// 0.0-1.0 (0 = aligned, 1 = drifted); `None` = not measured, `explanation` says why.
+    pub vision_alignment: Option<f32>,
     pub explanation: String,
+    /// The completed tasks that SPEC.md does not speak of.
+    #[serde(default)]
+    pub off_spec: Vec<OffSpecTask>,
     pub completed_tasks: usize,
     pub total_tasks: usize,
 }
@@ -433,61 +440,52 @@ impl GovernanceChecker {
         findings
     }
 
-    /// Run drift detection against the project vision
+    /// The text of SPEC.md, or why it was not read; `None` when there is none.
+    fn read_spec(&self) -> Option<anyhow::Result<String>> {
+        use std::io::Read;
+        const MOST: u64 = 1024 * 1024;
+        let read = || -> anyhow::Result<Option<String>> {
+            let path = project_file(&self.project_root, "SPEC.md")?;
+            let meta = match std::fs::metadata(&path) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                meta => meta?,
+            };
+            anyhow::ensure!(meta.is_file(), "it is not a file");
+            let mut text = String::new();
+            let file = std::fs::File::open(&path)?;
+            file.take(MOST + 1).read_to_string(&mut text)?;
+            anyhow::ensure!(text.len() as u64 <= MOST, "it is larger than 1 MiB");
+            Ok(Some(text))
+        };
+        read()
+            .map_err(|e| anyhow::anyhow!("SPEC.md was not read: {e}"))
+            .transpose()
+    }
+
+    /// Compare the completed tasks with SPEC.md; `None` without a SPEC.md to read.
+    ///
+    /// plan.md is no stand-in for it: forge writes that file from the tasks themselves.
     fn check_drift(&self, brain: &dyn ForgeBrain) -> Option<DriftReport> {
-        // Read the spec/vision
-        let spec_path = project_file(&self.project_root, "SPEC.md").ok();
-        let vision = if let Some(spec_path) = spec_path.filter(|path| path.exists()) {
-            std::fs::read_to_string(&spec_path).ok()
-        } else {
-            // Try plan.md as fallback
-            let plan_path = self.forge_dir.join("plan.md");
-            if plan_path.exists() {
-                std::fs::read_to_string(&plan_path).ok()
-            } else {
-                None
-            }
-        };
-
-        let vision = vision?;
-
-        // Build work summary from completed tasks + events
+        let vision = self.read_spec()?;
         let task_mgr = crate::core::task::TaskManager::new(&self.forge_dir);
-        let tasks = task_mgr.list_tasks().unwrap_or_default();
-        let total = tasks.len();
-        let completed: Vec<_> = tasks
-            .iter()
-            .filter(|t| t.status == crate::core::task::TaskStatus::Completed)
-            .collect();
-
-        let work_summary = if completed.is_empty() {
-            "No tasks completed yet.".to_string()
-        } else {
-            let task_summaries: Vec<String> = completed
-                .iter()
-                .map(|t| format!("- {}: {}", t.id, t.title))
-                .collect();
-            format!(
-                "Completed tasks ({}/{}):\n{}",
-                completed.len(),
-                total,
-                task_summaries.join("\n")
-            )
+        let (tasks, drift) = match task_mgr.list_tasks() {
+            Ok(tasks) => {
+                let drift = vision.and_then(|vision| brain.evaluate_drift(&tasks, &vision));
+                (tasks, drift)
+            }
+            Err(error) => (Vec::new(), Err(error.context("the tasks were not read"))),
         };
-
-        // Use the brain for drift evaluation
-        let drift_score = brain
-            .evaluate_drift(&work_summary, &vision)
-            .unwrap_or(DriftScore {
-                score: 0.0,
-                explanation: "Unable to evaluate drift".into(),
-            });
+        let drift = drift.unwrap_or_else(DriftScore::not_measured);
 
         Some(DriftReport {
-            vision_alignment: drift_score.score,
-            explanation: drift_score.explanation,
-            completed_tasks: completed.len(),
-            total_tasks: total,
+            vision_alignment: drift.score,
+            explanation: drift.explanation,
+            off_spec: drift.off_spec,
+            completed_tasks: tasks
+                .iter()
+                .filter(|t| t.status == crate::core::task::TaskStatus::Completed)
+                .count(),
+            total_tasks: tasks.len(),
         })
     }
 
@@ -504,10 +502,9 @@ impl GovernanceChecker {
             }
         }
 
-        // Deduct for drift
-        if let Some(drift) = drift {
-            // drift.vision_alignment is 0.0-1.0 where higher = more drift
-            score -= drift.vision_alignment * 30.0;
+        // Deduct for measured drift: 0.0-1.0 where higher = more drift
+        if let Some(measured) = drift.as_ref().and_then(|d| d.vision_alignment) {
+            score -= measured * DRIFT_WEIGHT;
         }
 
         score.clamp(0.0, 100.0)
@@ -557,8 +554,9 @@ mod tests {
     /// Build a DriftReport with the given vision_alignment score.
     fn drift_report(vision_alignment: f32) -> DriftReport {
         DriftReport {
-            vision_alignment,
+            vision_alignment: Some(vision_alignment),
             explanation: "test drift".into(),
+            off_spec: Vec::new(),
             completed_tasks: 0,
             total_tasks: 0,
         }
@@ -1375,20 +1373,15 @@ mod tests {
     // ---------------------------------------------------------------
 
     #[test]
-    fn test_drift_without_vision() {
+    fn plan_md_is_not_a_vision() {
+        // forge writes plan.md from the tasks: comparing the two would always find them equal.
         let dir = TempDir::new().unwrap();
         setup_initialized_project(&dir);
+        assert!(dir.path().join(".forge/plan.md").exists());
 
         let checker = GovernanceChecker::new(dir.path());
         let brain = crate::brain::rule_based::RuleBasedBrain;
-        let drift = checker.check_drift(&brain);
-
-        // plan.md exists → drift is Some, RuleBasedBrain returns score 0.0
-        assert!(drift.is_some());
-        let drift = drift.unwrap();
-        assert_eq!(drift.vision_alignment, 0.0);
-        assert_eq!(drift.completed_tasks, 0);
-        assert_eq!(drift.total_tasks, 0);
+        assert!(checker.check_drift(&brain).is_none());
     }
 
     #[test]
@@ -1406,26 +1399,107 @@ mod tests {
         assert!(drift.is_none());
     }
 
-    #[test]
-    fn test_drift_with_spec_and_completed_tasks() {
+    const TODO_SPEC: &str = "# Todo list\nA command line tool to keep a todo list.\n\
+        ## Add and complete entries\nEntries have a title and a due date.\n\
+        ## Search\nFind entries by title.\n\
+        ## Export\nWrite the list as CSV or JSON.\n";
+
+    fn drift_of(titles: &[&str]) -> DriftReport {
         let dir = TempDir::new().unwrap();
         setup_initialized_project(&dir);
-        std::fs::write(dir.path().join("SPEC.md"), "# Vision\nBuild a tool").unwrap();
-
-        // Add one completed task
-        let mut task = crate::core::task::Task::new("T-001", "Build core", "Build the core");
-        task.status = crate::core::task::TaskStatus::Completed;
-        write_task_json(&dir, &task);
-
-        let checker = GovernanceChecker::new(dir.path());
+        std::fs::write(dir.path().join("SPEC.md"), TODO_SPEC).unwrap();
+        for (i, title) in titles.iter().enumerate() {
+            let mut task = crate::core::task::Task::new(format!("T-{:03}", i + 1), *title, "");
+            task.status = crate::core::task::TaskStatus::Completed;
+            write_task_json(&dir, &task);
+        }
         let brain = crate::brain::rule_based::RuleBasedBrain;
-        let drift = checker.check_drift(&brain);
+        GovernanceChecker::new(dir.path())
+            .check_drift(&brain)
+            .unwrap()
+    }
 
-        let drift = drift.unwrap();
-        assert_eq!(drift.completed_tasks, 1);
-        assert_eq!(drift.total_tasks, 1);
-        // RuleBasedBrain always returns 0.0 drift
-        assert_eq!(drift.vision_alignment, 0.0);
+    #[test]
+    fn work_that_is_not_in_the_spec_is_measured_and_named() {
+        let on = drift_of(&["Export the list as CSV", "Search entries"]);
+        assert_eq!(on.vision_alignment, Some(0.0), "{}", on.explanation);
+        assert!(on.off_spec.is_empty());
+        assert_eq!((on.completed_tasks, on.total_tasks), (2, 2));
+
+        let off = drift_of(&["Export the list as CSV", "Bitcoin wallet for payments"]);
+        assert_eq!(off.vision_alignment, Some(0.5), "{}", off.explanation);
+        assert_eq!(off.off_spec.len(), 1);
+        assert_eq!(off.off_spec[0].id, "T-002");
+        assert_eq!(off.off_spec[0].missing, ["bitcoin", "wallet", "payments"]);
+        assert!(off.explanation.contains("Bitcoin wallet for payments"));
+    }
+
+    #[test]
+    fn a_spec_that_is_there_but_cannot_be_read_is_not_a_missing_one() {
+        let dir = TempDir::new().unwrap();
+        setup_initialized_project(&dir);
+        let brain = crate::brain::rule_based::RuleBasedBrain;
+        let checker = GovernanceChecker::new(dir.path());
+        let spec = dir.path().join("SPEC.md");
+        assert!(checker.check_drift(&brain).is_none());
+
+        for (text, why) in [
+            (b"\xff\xfe not text".to_vec(), "UTF-8"),
+            (vec![b'a'; 1024 * 1024 + 1], "larger than 1 MiB"),
+        ] {
+            std::fs::write(&spec, text).unwrap();
+            let drift = checker.check_drift(&brain).unwrap();
+            assert_eq!(drift.vision_alignment, None);
+            assert!(drift.explanation.contains(why), "{}", drift.explanation);
+        }
+        std::fs::remove_file(&spec).unwrap();
+        std::fs::create_dir(&spec).unwrap();
+        let drift = checker.check_drift(&brain).unwrap();
+        assert!(
+            drift.explanation.contains("not a file"),
+            "{}",
+            drift.explanation
+        );
+    }
+
+    #[test]
+    fn a_brain_that_fails_is_not_no_drift() {
+        struct Broken;
+        impl ForgeBrain for Broken {
+            fn decompose_plan(
+                &self,
+                _: &str,
+                _: &[crate::core::task::AgentType],
+                _: u32,
+            ) -> anyhow::Result<Vec<crate::core::task::Task>> {
+                unreachable!()
+            }
+            fn assign_task(
+                &self,
+                _: &crate::core::task::Task,
+                _: &[crate::core::task::AgentType],
+            ) -> anyhow::Result<crate::core::task::AgentType> {
+                unreachable!()
+            }
+            fn evaluate_drift(
+                &self,
+                _: &[crate::core::task::Task],
+                _: &str,
+            ) -> anyhow::Result<DriftScore> {
+                anyhow::bail!("no network")
+            }
+            fn route_knowledge(&self, _: &str) -> anyhow::Result<crate::brain::KnowledgeCategory> {
+                unreachable!()
+            }
+        }
+        let dir = TempDir::new().unwrap();
+        setup_initialized_project(&dir);
+        std::fs::write(dir.path().join("SPEC.md"), TODO_SPEC).unwrap();
+        let drift = GovernanceChecker::new(dir.path())
+            .check_drift(&Broken)
+            .unwrap();
+        assert_eq!(drift.vision_alignment, None);
+        assert_eq!(drift.explanation, "Not measured: no network.");
     }
 
     /// A brain that answers with the vision it was given.
@@ -1446,10 +1520,15 @@ mod tests {
         ) -> anyhow::Result<crate::core::task::AgentType> {
             unreachable!()
         }
-        fn evaluate_drift(&self, _: &str, vision: &str) -> anyhow::Result<DriftScore> {
+        fn evaluate_drift(
+            &self,
+            _: &[crate::core::task::Task],
+            vision: &str,
+        ) -> anyhow::Result<DriftScore> {
             Ok(DriftScore {
-                score: 0.0,
+                score: Some(0.0),
                 explanation: vision.into(),
+                off_spec: Vec::new(),
             })
         }
         fn route_knowledge(&self, _: &str) -> anyhow::Result<crate::brain::KnowledgeCategory> {
@@ -1463,17 +1542,22 @@ mod tests {
         let dir = TempDir::new().unwrap();
         setup_initialized_project(&dir);
         let checker = GovernanceChecker::new(dir.path());
-        let vision = || checker.check_drift(&Echo).unwrap().explanation;
+        let vision = || checker.check_drift(&Echo).map(|drift| drift.explanation);
         let spec = dir.path().join("SPEC.md");
 
         std::fs::write(&spec, "# Own spec\n").unwrap();
-        assert_eq!(vision(), "# Own spec\n");
+        assert_eq!(vision().as_deref(), Some("# Own spec\n"));
         std::fs::remove_file(&spec).unwrap();
 
         let outside = TempDir::new().unwrap();
         std::fs::write(outside.path().join("other.md"), "# Outside\n").unwrap();
         std::os::unix::fs::symlink(outside.path().join("other.md"), &spec).unwrap();
-        assert_eq!(vision(), "# Test Plan\n", "the plan is what is left");
+        let said = vision().unwrap();
+        assert!(
+            said.starts_with("Not measured: SPEC.md was not read"),
+            "{said}"
+        );
+        assert!(!said.contains("# Outside"), "{said}");
     }
 
     #[test]
@@ -1522,7 +1606,7 @@ mod tests {
         );
         // Missing SPEC.md (Warning -5) + missing README (Warning -5) + empty tasks Info +
         // empty knowledge Info = 100 - 10 = 90
-        // (plan.md exists so no "no plan" info, drift returns 0.0 via RuleBasedBrain)
+        // (plan.md exists so no "no plan" info, drift takes nothing off without a SPEC.md)
         assert_eq!(report.health_score, 90.0);
     }
 
@@ -1547,9 +1631,8 @@ mod tests {
                 .any(|f| f.category == "documentation" && f.severity == Severity::Warning)
         );
 
-        // Drift is Some (SPEC.md exists) with score 0.0 (RuleBasedBrain)
-        assert!(report.drift.is_some());
-        assert_eq!(report.drift.as_ref().unwrap().vision_alignment, 0.0);
+        // Nothing is completed: drift is there, but not measured, and takes nothing off
+        assert_eq!(report.drift.as_ref().unwrap().vision_alignment, None);
 
         // Only Info findings remain (empty tasks, empty knowledge) → score = 100
         assert_eq!(report.health_score, 100.0);

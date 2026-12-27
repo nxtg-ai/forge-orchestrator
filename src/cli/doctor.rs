@@ -52,9 +52,6 @@ pub fn execute(project_root: &Path, strict: bool, json: bool) -> anyhow::Result<
         release_debt,
         governance,
         skip_reason,
-        // The rule-based brain cannot measure drift; it returns a neutral score. Claiming that as
-        // a drift verdict would be a fabricated green, so the aggregation reports SKIP instead.
-        drift_evaluable: false,
     });
 
     if json {
