@@ -1,8 +1,9 @@
 name: Install script sync
 
-# install.sh in this repo is the single source of truth. https://forge.nxtg.ai/install.sh
-# must serve the same bytes; this fails (and opens an issue) when the two drift. Right after a release
-# the site may be behind for up to 12 hours: see .github/scripts/check-install-sync.sh.
+# install.sh in this repo is the single source of truth. https://forge.nxtg.ai/install.sh must serve
+# the bytes of the latest release's install.sh, or of main while the site keeps its own copy; this fails
+# (and opens an issue) when they drift. A copy may be behind for up to 12 hours after a release: see
+# .github/scripts/check-install-sync.sh.
 # On a pull request that touches install.sh, the two installer jobs run against the release that
 # the PR's TAG pins. The compare job is skipped there, since the site serves main, not the PR.
 on:
@@ -31,7 +32,9 @@ jobs:
       - name: Compare served and repo bytes
         run: |
           curl -fsSL https://forge.nxtg.ai/install.sh -o served.sh
-          bash .github/scripts/check-install-sync.sh served.sh
+          # Releases before this file was attached have none: then only main counts.
+          curl -fsSL https://github.com/nxtg-ai/forge-orchestrator/releases/latest/download/install.sh -o released.sh || rm -f released.sh
+          bash .github/scripts/check-install-sync.sh served.sh released.sh
           sh -n served.sh
 
       - name: Create issue on drift
