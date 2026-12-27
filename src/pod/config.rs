@@ -162,19 +162,34 @@ fn home_dir() -> Option<PathBuf> {
     std::env::var_os("HOME").map(PathBuf::from)
 }
 
-/// Legacy pod search order, preserved verbatim from cosmux `config.rs:114`.
-///
-/// `~/ASIF/infra/tmux/` comes first, as in cosmux: the single-store protocol requires forge to
-/// find pods exactly where cosmux does.
+/// Names the fleet folder: pods are in its `infra/tmux/`, heartbeat scripts in its `scripts/`.
+/// Like every variable it comes from the user's shell or `~/.forge/.env`, never from a project's `.env`.
+pub const FLEET_DIR_ENV: &str = "FORGE_POD_FLEET_DIR";
+
+/// The fleet folder: `FORGE_POD_FLEET_DIR`, else `~/ASIF` as in cosmux.
+pub fn fleet_dir() -> Option<PathBuf> {
+    match std::env::var_os(FLEET_DIR_ENV).filter(|dir| !dir.is_empty()) {
+        Some(dir) => Some(
+            dir.to_str()
+                .map_or_else(|| PathBuf::from(&dir), expand_path),
+        ),
+        None => home_dir().map(|home| home.join("ASIF")),
+    }
+}
+
+/// Pod search order, as in cosmux `config.rs:114`: the fleet folder first, because the single-store
+/// protocol requires forge to find pods exactly where cosmux does.
 pub fn config_search_paths(name: &str) -> Vec<PathBuf> {
     let mut paths = Vec::new();
-    if let Some(home) = home_dir() {
+    if let Some(fleet) = fleet_dir() {
         paths.push(
-            home.join("ASIF")
+            fleet
                 .join("infra")
                 .join("tmux")
                 .join(format!("{name}.yaml")),
         );
+    }
+    if let Some(home) = home_dir() {
         paths.push(
             home.join(".config")
                 .join("cosmux")
@@ -224,13 +239,14 @@ pub fn resolve_pod_path(name_or_path: &str) -> Result<PathBuf> {
     if direct.exists() {
         return Ok(direct);
     }
-    for candidate in config_search_paths(name_or_path) {
-        if candidate.exists() {
-            return Ok(candidate);
-        }
+    let candidates = config_search_paths(name_or_path);
+    if let Some(found) = candidates.iter().find(|candidate| candidate.exists()) {
+        return Ok(found.clone());
     }
+    let searched: Vec<String> = candidates.iter().map(|c| c.display().to_string()).collect();
     Err(PodError::ConfigNotFound(format!(
-        "no pod config found for '{name_or_path}' (searched ~/ASIF/infra/tmux/, ~/.config/cosmux/pods/, ./)"
+        "no pod config found for '{name_or_path}' (searched {}; {FLEET_DIR_ENV} sets the first folder)",
+        searched.join(", ")
     )))
 }
 
