@@ -1,5 +1,4 @@
-use super::ToolAdapter;
-use crate::core::file_name::project_file;
+use super::{ToolAdapter, context_file};
 use crate::core::state::ForgeState;
 use crate::core::task::Task;
 use regex::Regex;
@@ -35,41 +34,9 @@ static SIBLING_GAUGE: LazyLock<Regex> =
 /// (3) The `ctx:NN%` gauge itself. Verbatim from the ruling.
 static CTX_GAUGE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(^|\s)ctx:[0-9]{1,3}%").unwrap());
 
-impl ToolAdapter for ClaudeAdapter {
-    fn name(&self) -> &str {
-        "claude"
-    }
-
-    /// Extract Claude's `ctx:NN%` (context USED) only when a line matches ALL THREE round-7 exact
-    /// patterns: [`CTX_GAUGE`] AND [`SIBLING_GAUGE`] AND a whole bracket matching [`VERSIONED_MODEL`].
-    /// The `5h:`/`7d:` and versioned-token requirements are the co-occurring redundancy only a real
-    /// statusline satisfies, so `[worker5] ctx:42% 5h:3` (no `%` on the sibling gauge, digit glued to
-    /// the bracket word), `[INFO] [priority:high] ctx:42%` and `[INFO] [12:30] ctx:42%` are all n/a
-    /// BY CONSTRUCTION. Value read via `pct_after` after `ctx:` (the gauge regex guarantees it).
-    fn parse_ctx_pct(&self, statusline: &str) -> Option<u8> {
-        for line in statusline.lines() {
-            let lower = line.to_lowercase();
-            // (3) ctx gauge AND (2) sibling gauge, on the lowercased line.
-            if !CTX_GAUGE.is_match(&lower) || !SIBLING_GAUGE.is_match(&lower) {
-                continue;
-            }
-            // (1) at least one WHOLE bracket is a versioned model token (original case, for [A-Za-z]).
-            let has_versioned_model = super::bracket_contents(line)
-                .iter()
-                .any(|c| VERSIONED_MODEL.is_match(&format!("[{c}]")));
-            if has_versioned_model {
-                return super::pct_after(&lower, "ctx:");
-            }
-        }
-        None
-    }
-
-    fn render_config(
-        &self,
-        state: &ForgeState,
-        tasks: &[Task],
-        project_root: &Path,
-    ) -> anyhow::Result<()> {
+impl ClaudeAdapter {
+    /// What forge tells the tool in `CLAUDE.md`.
+    pub fn context(&self, state: &ForgeState, tasks: &[Task]) -> String {
         let assigned_tasks: Vec<&Task> = tasks
             .iter()
             .filter(|t| {
@@ -121,8 +88,46 @@ impl ToolAdapter for ClaudeAdapter {
         content.push_str("- Do NOT modify files outside your locked file list\n");
         content.push_str("- Run tests before marking task complete\n");
         content.push_str("- Check `.forge/state.json` for current orchestration state\n\n");
+        content
+    }
+}
 
-        std::fs::write(project_file(project_root, "CLAUDE.md")?, content)?;
+impl ToolAdapter for ClaudeAdapter {
+    fn name(&self) -> &str {
+        "claude"
+    }
+
+    /// Extract Claude's `ctx:NN%` (context USED) only when a line matches ALL THREE round-7 exact
+    /// patterns: [`CTX_GAUGE`] AND [`SIBLING_GAUGE`] AND a whole bracket matching [`VERSIONED_MODEL`].
+    /// The `5h:`/`7d:` and versioned-token requirements are the co-occurring redundancy only a real
+    /// statusline satisfies, so `[worker5] ctx:42% 5h:3` (no `%` on the sibling gauge, digit glued to
+    /// the bracket word), `[INFO] [priority:high] ctx:42%` and `[INFO] [12:30] ctx:42%` are all n/a
+    /// BY CONSTRUCTION. Value read via `pct_after` after `ctx:` (the gauge regex guarantees it).
+    fn parse_ctx_pct(&self, statusline: &str) -> Option<u8> {
+        for line in statusline.lines() {
+            let lower = line.to_lowercase();
+            // (3) ctx gauge AND (2) sibling gauge, on the lowercased line.
+            if !CTX_GAUGE.is_match(&lower) || !SIBLING_GAUGE.is_match(&lower) {
+                continue;
+            }
+            // (1) at least one WHOLE bracket is a versioned model token (original case, for [A-Za-z]).
+            let has_versioned_model = super::bracket_contents(line)
+                .iter()
+                .any(|c| VERSIONED_MODEL.is_match(&format!("[{c}]")));
+            if has_versioned_model {
+                return super::pct_after(&lower, "ctx:");
+            }
+        }
+        None
+    }
+
+    fn render_config(
+        &self,
+        state: &ForgeState,
+        tasks: &[Task],
+        project_root: &Path,
+    ) -> anyhow::Result<()> {
+        context_file::write(project_root, "CLAUDE.md", &self.context(state, tasks))?;
         Ok(())
     }
 

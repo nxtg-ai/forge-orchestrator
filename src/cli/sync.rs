@@ -1,7 +1,7 @@
-use crate::adapters::ToolAdapter;
 use crate::adapters::claude::ClaudeAdapter;
 use crate::adapters::codex::CodexAdapter;
-use crate::adapters::gemini::GeminiAdapter;
+use crate::adapters::context_file::{self, Written};
+use crate::adapters::gemini::{self, GeminiAdapter};
 use crate::core::event::{EventLogger, EventType, ForgeEvent};
 use crate::core::file_name::project_file;
 use crate::core::state::{StateManager, TaskSummary};
@@ -116,29 +116,44 @@ pub fn execute(project_root: &Path) -> anyhow::Result<()> {
     println!("  {} Rendering adapter configs...", "→".cyan());
     let updated_state = state_mgr.load()?;
 
+    let mut apart: Vec<(&str, bool)> = Vec::new();
     for tool in &fresh_tools {
         if !tool.available {
             continue;
         }
-        match tool.agent_type {
-            AgentType::Claude => {
-                let adapter = ClaudeAdapter;
-                adapter.render_config(&updated_state, &tasks, project_root)?;
-                println!("    {} CLAUDE.md updated", "✓".green());
+        let (name, text) = match tool.agent_type {
+            AgentType::Claude => ("CLAUDE.md", ClaudeAdapter.context(&updated_state, &tasks)),
+            AgentType::Codex => ("AGENTS.md", CodexAdapter.context(&updated_state, &tasks)),
+            AgentType::Gemini => (
+                "ANTIGRAVITY.md",
+                GeminiAdapter.context(&updated_state, &tasks),
+            ),
+            AgentType::Any => continue,
+        };
+        match context_file::write(project_root, name, &text)? {
+            Written::InPlace { copy } => {
+                println!("    {} {name} updated", "✓".green());
+                if let Some(copy) = copy {
+                    println!(
+                        "    {} {name} could hold words of yours in forge's part. As it was before: {copy}",
+                        "!".yellow()
+                    );
+                }
             }
-            AgentType::Codex => {
-                let adapter = CodexAdapter;
-                adapter.render_config(&updated_state, &tasks, project_root)?;
-                println!("    {} AGENTS.md updated", "✓".green());
+            Written::Apart { included } => {
+                println!("    {} {name} is yours and stays as it is", "✓".green());
+                apart.push((name, included));
             }
-            AgentType::Gemini => {
-                let adapter = GeminiAdapter;
-                adapter.render_config(&updated_state, &tasks, project_root)?;
-                println!("    {} ANTIGRAVITY.md updated", "✓".green());
-            }
-            AgentType::Any => {}
+        }
+        // Only a project the user has allowed: agy starts what a trusted folder asks for.
+        if tool.agent_type == AgentType::Gemini
+            && crate::consent::is_allowed(project_root)
+            && let Err(e) = gemini::trust(project_root)
+        {
+            println!("    {} {e}", "!".yellow());
         }
     }
+    say_how_to_include(&apart);
 
     // Step 5: Log reconciliation event
     event_logger.log(&ForgeEvent::new(
@@ -153,4 +168,30 @@ pub fn execute(project_root: &Path) -> anyhow::Result<()> {
     println!("{} Sync complete.", "✓".green().bold());
 
     Ok(())
+}
+
+/// Where the tasks for the tools are when a file is the user's own. Once, also when `forge start` syncs
+/// after each round.
+fn say_how_to_include(apart: &[(&str, bool)]) {
+    static SAID: std::sync::Once = std::sync::Once::new();
+    // agy loads no such file by itself, so there is nothing to include.
+    let lines: Vec<String> = apart
+        .iter()
+        .filter(|(name, included)| !included && *name != "ANTIGRAVITY.md")
+        .map(|(name, _)| match *name {
+            "CLAUDE.md" => "      in CLAUDE.md: @.forge/context/CLAUDE.md".to_string(),
+            _ => format!("      in {name}: Read .forge/context/{name} before you start."),
+        })
+        .collect();
+    if lines.is_empty() {
+        return;
+    }
+    SAID.call_once(|| {
+        println!(
+            "  {} Your own files stay as they are. Forge's list of tasks is in .forge/context/ instead. \
+             To have your tools read it, add:\n{}",
+            "→".cyan(),
+            lines.join("\n")
+        );
+    });
 }

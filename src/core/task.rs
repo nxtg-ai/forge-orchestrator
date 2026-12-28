@@ -322,7 +322,8 @@ impl Task {
 }
 
 /// Write `content` to `path` through a temp file in the same directory and a rename, so a reader
-/// never sees a partly written file, and a symlink at `path` is replaced instead of followed.
+/// never sees a partly written file, and a symlink at `path` is replaced instead of followed. The
+/// permissions of a file that is there stay.
 pub(crate) fn write_atomic(path: &Path, content: &[u8]) -> anyhow::Result<()> {
     use std::io::Write;
     let dir = path.parent().unwrap_or_else(|| Path::new("."));
@@ -331,6 +332,11 @@ pub(crate) fn write_atomic(path: &Path, content: &[u8]) -> anyhow::Result<()> {
     let result = (|| {
         let mut file = std::fs::File::create(&tmp)?;
         file.write_all(content)?;
+        if let Ok(there) = std::fs::symlink_metadata(path)
+            && there.is_file()
+        {
+            file.set_permissions(there.permissions())?;
+        }
         file.sync_all()?;
         std::fs::rename(&tmp, path)
     })();

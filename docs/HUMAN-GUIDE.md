@@ -238,7 +238,13 @@ After tasks complete, sync renders updated config files for each AI tool:
 forge sync
 ```
 
-This regenerates `CLAUDE.md`, `AGENTS.md`, and `ANTIGRAVITY.md` with current state. Claude Code and Codex read theirs; `agy` does not load `ANTIGRAVITY.md`, which is there for reference.
+This brings the list of tasks in `CLAUDE.md`, `AGENTS.md`, and `ANTIGRAVITY.md` up to date; `forge start` does the same when it ends. Claude Code and Codex read theirs; `agy` does not load `ANTIGRAVITY.md`, which is there for reference.
+
+What you wrote in these files stays (from v1.9.1 on; older versions replace the files):
+
+- **Your own file:** forge does not touch it. Its list of tasks is then in `.forge/context/`. To have your tools read it, add the line `@.forge/context/CLAUDE.md` to your `CLAUDE.md`, and `Read .forge/context/AGENTS.md before you start.` to your `AGENTS.md`.
+- **A file that forge made:** its part stands between the lines `<!-- forge:begin ... -->` and `<!-- forge:end -->`. Write your own rules above or below them.
+- **Changes between those lines, or a file from an older version:** forge first keeps the file as it was, for example as `CLAUDE.md.before-forge`, and says so.
 
 ---
 

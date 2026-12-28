@@ -994,7 +994,12 @@ mod tests {
         };
         assert!(!orphaned());
         drop(running);
-        assert!(orphaned());
+        // A program that another test starts at this moment holds a copy of the lock until it runs.
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !orphaned() {
+            assert!(std::time::Instant::now() < end, "the lock stays");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
     }
 
     #[test]
