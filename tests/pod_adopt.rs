@@ -244,6 +244,8 @@ impl World {
             }
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
+        let now = self.tmux(&["list-panes", "-a"]);
+        panic!("no dead pane in session '{name}': {now:?}");
     }
 }
 
@@ -393,6 +395,89 @@ fn forge_unadopt_is_equivalent_to_the_script() {
     assert!(!w.shim.exists());
 }
 
+/// cosmux itself, a script or a link of the user's stands where the shim goes. It waits beside it and
+/// comes back byte for byte, whichever way the adoption is rolled back.
+#[test]
+fn a_cosmux_that_was_there_comes_back() {
+    if !tmux_available() {
+        eprintln!("SKIP: tmux unavailable");
+        return;
+    }
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let own = "#!/bin/sh\necho my own cosmux\n";
+    for (tag, link, mode, by_script) in [
+        ("own-run", false, 0o755, false),
+        ("own-plain", false, 0o644, true),
+        ("own-link", true, 0o755, true),
+        ("own-link2", true, 0o644, false),
+    ] {
+        let w = World::new(tag);
+        w.make_session_with_cosmux_hooks("solo", false);
+        std::fs::create_dir_all(w.shim.parent().unwrap()).unwrap();
+        let file = match link {
+            true => w.root.join("real-cosmux"),
+            false => w.shim.clone(),
+        };
+        std::fs::write(&file, own).unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(mode)).unwrap();
+        if link {
+            symlink(&file, &w.shim).unwrap();
+        }
+        let kept = w.shim.with_file_name("cosmux.before-forge");
+
+        let (code, out, err) = w.forge(&["adopt"]);
+        assert_eq!(code, 0, "{tag}: {out}{err}");
+        assert!(out.contains("cosmux.before-forge"), "{tag}: {out}");
+        assert_eq!(std::fs::read_to_string(&kept).unwrap(), own, "{tag}");
+        let shim = std::fs::read_to_string(&w.shim).unwrap();
+        assert!(shim.contains("forge pod adoption shim"), "{tag}: {shim}");
+        assert!(w.shim_present_and_exec() && !w.shim.is_symlink(), "{tag}");
+
+        match by_script {
+            true => assert!(w.run_script(&w.socket).success(), "{tag}"),
+            false => assert_eq!(w.forge(&["unadopt"]).0, 0, "{tag}"),
+        }
+        assert_eq!(std::fs::read_to_string(&w.shim).unwrap(), own, "{tag}");
+        assert_eq!(w.shim.is_symlink(), link, "{tag}");
+        let now = std::fs::metadata(&w.shim).unwrap().permissions().mode();
+        assert_eq!(now & 0o777, mode, "{tag}");
+        assert!(!kept.exists(), "{tag}");
+    }
+}
+
+/// Somebody installs cosmux again while forge has the store: the rollback takes nothing of it away.
+#[test]
+fn a_cosmux_that_came_later_stays() {
+    if !tmux_available() {
+        eprintln!("SKIP: tmux unavailable");
+        return;
+    }
+    for (tag, by_script) in [("later-forge", false), ("later-script", true)] {
+        let w = World::new(tag);
+        w.make_session_with_cosmux_hooks("solo", false);
+        std::fs::create_dir_all(w.shim.parent().unwrap()).unwrap();
+        std::fs::write(&w.shim, "the old one").unwrap();
+        assert_eq!(w.forge(&["adopt"]).0, 0, "{tag}");
+        std::fs::write(&w.shim, "the new one").unwrap();
+        match by_script {
+            true => assert!(w.run_script(&w.socket).success(), "{tag}"),
+            false => assert_eq!(w.forge(&["unadopt"]).0, 0, "{tag}"),
+        }
+        let kept = w.shim.with_file_name("cosmux.before-forge");
+        assert_eq!(std::fs::read_to_string(&w.shim).unwrap(), "the new one");
+        assert_eq!(std::fs::read_to_string(&kept).unwrap(), "the old one");
+
+        // Both places are taken now, so the next adoption stops and touches neither.
+        let (code, out, err) = w.forge(&["adopt"]);
+        assert_ne!(code, 0, "{tag}: {out}");
+        assert!(err.contains("Move one of them away"), "{tag}: {err}");
+        assert_eq!(std::fs::read_to_string(&w.shim).unwrap(), "the new one");
+        assert_eq!(std::fs::read_to_string(&kept).unwrap(), "the old one");
+        assert_eq!(w.forge(&["adopt", "--abort"]).0, 0, "{tag}");
+        assert_eq!(std::fs::read_to_string(&w.shim).unwrap(), "the new one");
+    }
+}
+
 #[test]
 fn a_crash_at_every_sub_point_resumes_to_a_single_writer() {
     if !tmux_available() {
@@ -477,6 +562,8 @@ fn a_pane_death_during_adopting_defers_then_drains_on_resume() {
     w.seed_pod_record("node", "main", &proj, "sleep 300", "T-1");
     // Recreate `node` with a `main` window carrying a dead pane (the earlier session had a different
     // window name); the store record's window/pane must match for enumeration to map it.
+    // A tmux server ends with its last session, and a new session could still meet the one that ends.
+    w.tmux(&["new-session", "-d", "-s", "keeps-the-server"]);
     w.tmux(&["kill-session", "-t", "node"]);
     w.make_session_with_dead_pane("node", "main");
 

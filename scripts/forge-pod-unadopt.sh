@@ -275,7 +275,19 @@ if [[ "$FAILED" -ne 0 ]]; then
 fi
 
 # Every recorded hook is verified non-forge. Remove the shim, then backup, then journal LAST.
-rm -f "$SHIM"
+# Only our own shim is removed: a program that somebody has put there stays. What stood there before the
+# adoption comes back.
+if [[ -f "$SHIM" && ! -L "$SHIM" ]] && head -n 2 "$SHIM" | grep -qa '^# forge pod adoption shim'; then
+  rm -f "$SHIM"
+fi
+KEPT="$SHIM.before-forge"
+if [[ -e "$KEPT" || -L "$KEPT" ]]; then
+  if [[ -e "$SHIM" || -L "$SHIM" ]]; then
+    echo "forge-pod-unadopt: $SHIM is not forge's, so it stays, and $KEPT stays beside it"
+  else
+    mv "$KEPT" "$SHIM"
+  fi
+fi
 rm -f "$HOOKS"
 rm -f "$JOURNAL"
 
