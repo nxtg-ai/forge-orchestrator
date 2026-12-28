@@ -338,14 +338,6 @@ impl StateManager {
             }
         })
     }
-
-    /// Drop the locks at the end of a cycle, when its tasks are gone.
-    pub fn clear_locks(&self) -> anyhow::Result<()> {
-        self.change(|state| {
-            let live = |lock: &FileLock| super::reserve::is_live(&self.forge_dir, lock, None);
-            state.active_locks.retain(|_, lock| live(lock));
-        })
-    }
 }
 
 #[cfg(test)]

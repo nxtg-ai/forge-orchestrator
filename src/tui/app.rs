@@ -134,6 +134,23 @@ pub fn pane_label(index: usize) -> &'static str {
     }
 }
 
+/// One start of an agent without a terminal.
+struct Piped {
+    /// Its name in the reports, empty once it no longer counts.
+    start: String,
+    /// Ends the agent when it is dropped.
+    stop: Option<tokio::sync::oneshot::Sender<()>>,
+    /// Finished when the agent has ended.
+    agent: tokio::task::AbortHandle,
+}
+
+impl Piped {
+    fn stop(&mut self) {
+        self.start.clear();
+        self.stop = None;
+    }
+}
+
 pub struct App {
     pub forge_dir: PathBuf,
     pub project_root: PathBuf,
@@ -146,9 +163,8 @@ pub struct App {
     running_forge: Option<Running>,
     /// What each waiting task waits for, as it was said, and when it last asked.
     waits: HashMap<String, (String, Instant)>,
-    /// The agents without a terminal of their own, to stop one that is tried again.
-    /// Each has the name of its start, empty once that start no longer counts.
-    piped: HashMap<String, (String, tokio::task::AbortHandle)>,
+    /// The agents without a terminal of their own.
+    piped: HashMap<String, Piped>,
     /// The name each agent program was started with, and the task it was started for.
     pty_started: HashMap<AgentType, (String, Option<String>)>,
     /// Agent programs of an old try, until they have ended.
@@ -497,7 +513,7 @@ impl App {
     /// Whether the agent of an old try may still work.
     fn old_try_goes_on(&self, task_id: &str) -> bool {
         let piped = self.piped.get(task_id);
-        piped.is_some_and(|(start, old)| start.is_empty() && !old.is_finished())
+        piped.is_some_and(|old| old.start.is_empty() && !old.agent.is_finished())
             || self
                 .ending
                 .iter()
@@ -509,7 +525,7 @@ impl App {
     fn reported_task(&mut self, id: String, agent: &AgentType, ok: bool) -> Option<(String, bool)> {
         if id.starts_with("piped-") {
             let mut starts = self.piped.iter();
-            let (task_id, _) = starts.find(|(_, (start, _))| *start == id)?;
+            let (task_id, _) = starts.find(|(_, piped)| piped.start == id)?;
             return Some((task_id.clone(), ok));
         }
         if !id.starts_with("pty-") {
@@ -1243,13 +1259,17 @@ impl App {
                     "{} completed by {} ({}s, builder mode)",
                     awaiting.task_id, agent, secs
                 ));
-                // Send synthetic Completed event
-                let _ = tx.send(AgentEvent::Completed {
+                // At once, not through the queue: a retry in between would make it a word about the
+                // new try.
+                let done = AgentEvent::Completed {
                     task_id: awaiting.task_id,
                     agent,
                     success: true,
                     exit_code: 0,
-                });
+                };
+                if let Err(e) = self.handle_agent_event(done, tx) {
+                    self.push_event(&format!("Error: {e}"));
+                }
             }
         }
     }
@@ -1776,9 +1796,8 @@ impl App {
                     return;
                 }
                 // The old try ends first. Until the new one starts, the files stay reserved.
-                if let Some((start, old)) = self.piped.get_mut(&task_id) {
-                    start.clear();
-                    old.abort();
+                if let Some(old) = self.piped.get_mut(&task_id) {
+                    old.stop();
                 }
                 let agents: Vec<AgentType> = self
                     .agent_running_task
@@ -2617,8 +2636,16 @@ impl App {
                     tokio::spawn(stream_lines(stderr, task_id2, agent2, tx2));
                 }
 
+                let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
                 let waiting = tokio::spawn(async move {
-                    match child.wait().await {
+                    let status = tokio::select! {
+                        status = child.wait() => status,
+                        _ = stopped => {
+                            child.kill().await.ok(); // and waits until it is gone
+                            return;
+                        }
+                    };
+                    match status {
                         Ok(status) => {
                             let code = status.code().unwrap_or(-1);
                             let _ = tx3.send(AgentEvent::Completed {
@@ -2638,8 +2665,12 @@ impl App {
                     }
                 });
 
-                self.piped
-                    .insert(task.id.clone(), (start, waiting.abort_handle()));
+                let piped = Piped {
+                    start,
+                    stop: Some(stop),
+                    agent: waiting.abort_handle(),
+                };
+                self.piped.insert(task.id.clone(), piped);
 
                 // The prompt is on its command line.
                 self.agents_worked.store(true, Ordering::Release);
@@ -2695,9 +2726,8 @@ impl App {
         }
         self.attached_pane = None;
         self.awaiting_completion.clear();
-        for (start, agent) in self.piped.values_mut() {
-            start.clear();
-            agent.abort();
+        for agent in self.piped.values_mut() {
+            agent.stop();
         }
         // The files of a task are free when its agent has ended. One that does not end keeps them.
         let running = std::mem::take(&mut self.running_task_ids);
@@ -2740,6 +2770,12 @@ impl App {
     }
 
     fn free_left_behind(&mut self) -> anyhow::Result<()> {
+        // A task can be reported as done through MCP while this dashboard is about to try it again.
+        if let Some(running) = &self.running_forge {
+            StateManager::new(&self.forge_dir).free_done(running, |id| {
+                self.running_task_ids.contains(id) || self.old_try_goes_on(id)
+            })?;
+        }
         let event_logger = EventLogger::new(&self.forge_dir);
         for task_id in StateManager::new(&self.forge_dir).free_left_behind()? {
             let msg = format!("Reset orphaned task {task_id} to pending");
@@ -4577,13 +4613,21 @@ mod tests {
     #[tokio::test]
     async fn a_late_report_of_an_old_try_does_not_end_the_new_one() {
         let (_tmp, mut app, tx, _rx) = with_a_running_task();
-        let old = tokio::spawn(std::future::pending::<()>());
-        app.piped
-            .insert("T-001".into(), ("piped-1".into(), old.abort_handle()));
+        let start = |start: &str, stop, agent| Piped {
+            start: start.into(),
+            stop,
+            agent,
+        };
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let old = tokio::spawn(async move { stopped.await.is_err() });
+        app.piped.insert(
+            "T-001".into(),
+            start("piped-1", Some(stop), old.abort_handle()),
+        );
         app.retry_selected_task(&tx);
         assert_eq!(status_of(&app), TaskStatus::Pending);
         assert!(app.old_try_goes_on("T-001"), "asked to stop, not stopped");
-        assert!(old.await.unwrap_err().is_cancelled());
+        assert!(old.await.unwrap());
         assert!(!app.old_try_goes_on("T-001"));
 
         app.waits.clear();
@@ -4592,11 +4636,32 @@ mod tests {
         app.running_task_ids.insert("T-001".into());
         let new = tokio::spawn(async {});
         app.piped
-            .insert("T-001".into(), ("piped-2".into(), new.abort_handle()));
+            .insert("T-001".into(), start("piped-2", None, new.abort_handle()));
         app.handle_agent_event(ended("piped-1"), &tx).unwrap();
         assert_eq!(status_of(&app), TaskStatus::InProgress);
         app.handle_agent_event(ended("piped-2"), &tx).unwrap();
         assert_eq!(status_of(&app), TaskStatus::Completed);
+    }
+
+    #[test]
+    fn a_task_reported_done_before_it_is_tried_again_holds_nothing() {
+        let (_tmp, mut app, tx, _rx) = with_a_running_task();
+        let state = StateManager::new(&app.forge_dir);
+        let tasks = TaskManager::new(&app.forge_dir);
+        let report = || {
+            let mut task = tasks.get_task("T-001").unwrap();
+            task.status = TaskStatus::Completed;
+            tasks.update_task(&task).unwrap();
+        };
+        report();
+        app.free_left_behind().unwrap();
+        assert!(state.nobody_works().is_err(), "its agent still works");
+        app.reload_tasks().unwrap();
+        app.tasks[0].status = TaskStatus::InProgress;
+        app.retry_selected_task(&tx);
+        report();
+        app.free_left_behind().unwrap();
+        state.nobody_works().unwrap();
     }
 
     #[test]

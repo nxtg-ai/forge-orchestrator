@@ -376,6 +376,26 @@ impl StateManager {
         Ok(freed)
     }
 
+    /// Free the files of tasks of this forge that are finished and that it is not `busy` with.
+    pub fn free_done(&self, running: &Running, busy: impl Fn(&str) -> bool) -> anyhow::Result<()> {
+        let _exclusive = exclusive(&self.forge_dir)?;
+        let tasks = TaskManager::new(&self.forge_dir);
+        let mut state = self.load()?;
+        let before = state.active_locks.len();
+        state.active_locks.retain(|id, lock| {
+            lock.holder.as_ref() != Some(&running.name)
+                || busy(id)
+                || !tasks
+                    .get_task(id)
+                    .is_ok_and(|t| matches!(t.status, TaskStatus::Completed | TaskStatus::Failed))
+        });
+        if state.active_locks.len() != before {
+            state.updated_at = Utc::now();
+            self.write(&state)?;
+        }
+        Ok(())
+    }
+
     /// Runs `work` while nobody can start a task, and only when nobody works on one.
     pub(super) fn while_nobody_works<T>(
         &self,
