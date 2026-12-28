@@ -68,7 +68,7 @@ forge status
 ```
 
 From here you can:
-- `forge run` — execute tasks headlessly (autonomous mode). In CI, look at the project and run `forge allow` first
+- `forge run` — execute tasks headlessly (autonomous mode). In CI, look at the project and run `forge allow` first, and mind its [exit codes](#exit-codes)
 - `forge dashboard --pty` — launch the TUI dashboard with interactive agent panes
 
 
@@ -98,10 +98,10 @@ forge dashboard --pty
 
 | Feature | What It Does |
 |---------|-------------|
-| File locking | A task names the files it touches; a claim through MCP or `forge run --task … --agent …` is refused while another task holds one of them |
+| File locking | A task names the files it touches, and starts only when no other running task holds one of them, however it is started, in one project on one computer (up to v1.8.9: only MCP claims and `forge run --task` checked) |
 | Knowledge flywheel | Captures decisions, patterns, learnings across tools. Auto-classified and searchable. |
 | Plan generation | `forge plan --generate` decomposes specs into dependency-aware task graphs |
-| Drift detection | Compares completed tasks against SPEC.md. Needs the `openai` brain; the default rule-based brain does not score drift |
+| Drift detection | Compares completed tasks against SPEC.md. The default brain compares their words and names the tasks that do not match (up to v1.8.9 only the `openai` brain gives a score) |
 | Task board | Dependency-tracked tasks, tool assignment, progress monitoring |
 | Multi-tool adapters | Claude Code (MCP stdio); Codex CLI and Antigravity CLI (`agy`) as task runners (filesystem). Codex CLI can also register the MCP server (see below) |
 | TUI dashboard | `forge dashboard`: live tool panes, task status, lock state |
@@ -224,13 +224,32 @@ The orchestrator holds Forge's shared state: tasks, file locks, knowledge and th
 
 **Tool adapters**: Claude Code uses MCP stdio. Codex CLI and Antigravity CLI (`agy`) run tasks through filesystem conventions. The `agy` adapter keeps the agent id `gemini` in task files, config keys and MCP arguments, so existing projects keep working. Each tool reads its own config format. No Forge-specific configuration language.
 
+## Exit Codes
+
+`forge run` and `forge start` say with their exit code whether the work is done:
+
+| Code | Meaning |
+|------|---------|
+| 0 | Everything that was asked for is done |
+| 1 | A task failed, or could not start, for example because it needs one that failed |
+| 3 | A task was left to somebody else: an agent that claimed it through MCP, or another forge |
+
+Up to v1.8.9 they ended with 0 in all three cases.
+
 ## How File Locking Works
 
 File locking exists because I've watched teams lose days to conflicting edits.
 
-Each task lists the files it touches. A claim through the `forge_claim_task` MCP tool or single-task `forge run --task <id> --agent <agent>` first checks those files against the locks held in `.forge/state.json`. If any overlap, the claim is refused, and the refusal names the task and agent that hold them; otherwise the files are recorded as locked by that task. `forge start` and the dashboard record locks the same way when they launch a task, but do not check for overlap first. Autonomous `forge run` (no `--task`) neither checks for overlap nor records locks. Finishing the task releases its locks.
+Each task lists the files it touches. Every way to start a task (`forge run`, `forge start`, the dashboard and a claim through the `forge_claim_task` MCP tool) checks those files and reserves them in one step, in `.forge/state.json`. While another task holds one of them, a run or the dashboard starts something else first and says once what the task waits for; `forge run --task` and an MCP claim are refused. 
+The files are free again when the agent has ended, not already when it reports the task as done. There are two exceptions. An agent in a terminal of `forge dashboard --pty` keeps running after its task, so there the files are free as soon as it signals that it is done, a moment before its prompt is back. And for a task claimed through MCP the report is all forge gets, so it frees them.
 
-The lock governs claims, not edits: it does not stop a tool from writing a file. Locks have no timeout: if the process that took a lock dies, the lock stays in the state file. The state file is read and rewritten without a cross-process lock, so two claims made at the same moment can both succeed.
+- **Naming the files (new in v1.9.0):** put a line `Files: src/a.rs, src/b.rs` under a heading in SPEC.md before `forge plan --generate`. A folder counts for everything in it. Tasks that name no files run without this check; a run that starts several at once says which ones they are.
+- **When a forge ends or crashes:** what it had reserved is free for the next one, once an agent that outlived it has ended too, with the programs it left running (on Windows forge does not wait for them).
+- **A task claimed through MCP** stays claimed until it is finished or until you give it back with `forge sync --give-back <TASK>`. When nothing but such a claim keeps the remaining tasks from starting, a run stops after 10 minutes (`FORGE_CLAIM_WAIT_SECS` changes the time). When you gave a claim back and somebody else has the task, a late report of the first agent is refused. Forge cannot tell the two apart when the late one comes from a restarted client and is the same kind of agent, or names none.
+- **What it does not do:** the lock governs starts, not edits. It does not stop a tool from writing a file its task did not name.
+- **Several forges in one project:** the step uses the file locks of the operating system. Where forge notices that a folder has none, it says so; then run one forge at a time. It cannot check this between two computers on one network drive, so use one computer at a time there. Forge up to v1.8.9 does not know this step, so update every forge that works in the same project.
+
+Up to v1.8.9, `forge start` and the dashboard recorded locks without checking them, and `forge run` without `--task` did neither.
 
 ## How the Knowledge Flywheel Works
 

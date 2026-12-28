@@ -12,6 +12,39 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 Generated from the conventional-commit subjects merged since the last release tag (`.github/scripts/changelog.py`); CI fails if this block drifts from them.
 
 <!-- changelog:generated unreleased -->
+<!-- changelog:end -->
+
+## [1.9.0] - 2026-12-28
+
+**A task now starts only when no other running task holds one of its files**, in one project on one computer. Up to 1.8.9 only a claim through MCP and `forge run --task` looked at the files, so `forge run`, `forge start` and the dashboard could put two agents on the same one.
+
+**Before you upgrade:**
+- **Scripts that use the exit code of `forge run` or `forge start` have to change.** A failed task gives 1 now, and so does one that could not start because it needs a failed one. Up to 1.8.9 that was 0. A task that was left to somebody else, an agent that claimed it through MCP or another forge, gives 3. 0 means that everything you asked for is done.
+- **Update every forge that works in the same project.** An older one does not know the new check.
+- **A plan you already have is not checked yet.** The check works only for tasks that name their files. The line `Files:` in SPEC.md is new in 1.9.0; tasks that the default brain made before name none, so they run without the check, as up to now. No command adds the names to an existing plan. Write them into the open tasks by hand while no forge runs there: in `.forge/tasks/T-001.json`, `"locked_files": ["src/a.rs"]`. Finished tasks stay finished. Do not run `forge plan --generate` again for this: it adds every task a second time.
+
+**What you notice:**
+- A task whose files are taken waits, and the next one may start. Forge says once what it waits for. A run that starts several at once also says how many open tasks name no files, and which: those it cannot check. Name them with a line `Files: src/a.rs` under a heading in SPEC.md.
+- A second forge in the same project no longer sets the tasks of the first back to pending. After a crash, what a forge had is free for the next one as soon as the agents it left have ended.
+- `forge sync --give-back <TASK>` gives a task back that an agent claimed through MCP and will not finish. A run that waits only for such a claim stops after 10 minutes.
+- Closing the dashboard ends its agents. What they reported as done stays done.
+- `forge ship` refuses while somebody still works on a task. The dashboard ships by itself when the last one has ended.
+- The default brain measures drift: it compares the words of the completed tasks with SPEC.md and names those that do not match. Where nothing was measured, `vision_alignment` is `null` now and no longer 0. In `forge doctor`, drift is a warning at most.
+- **The health score can go down although nothing in your project changed.** Drift lowers it by up to 30 points, and up to 1.8.9 the default brain always reported a drift of 0. The number is in `forge doctor`, in the MCP tool `forge_get_health` and in the dashboards that show it.
+- `forge plan --generate` gives tests and documentation to the tool meant for them; it looked at the wrong text before.
+- The installer tries the new forge beside the old one first. If it does not start, the old one stays.
+
+**What it does not do:**
+- It decides who may start. It does not stop a tool from writing a file that its task did not name.
+- When you gave a claim back and somebody else has the task, a late report of the first agent is refused, but not when it comes from a restarted client and is the same kind of agent, or names none.
+- An agent in a terminal of `forge dashboard --pty` keeps running after its task. There the files are free as soon as it signals that it is done, a moment before its prompt is back.
+- Between two computers on one network drive forge cannot check anything. Where forge notices that a folder has no file locks, it says so.
+
+**How to upgrade:** install 1.9.0, check that `forge --version` prints it, then restart your AI tool, so that it starts the new server.
+
+Thanks to Poorab (@poorab2309) for #182, which clears an unused-variable warning on Rust 1.91.
+
+<!-- changelog:generated v1.9.0 -->
 ### Added
 - **core:** a task starts only when no other running task holds one of its files (#186)
 - **pod:** FORGE_POD_FLEET_DIR sets the folder with pods and heartbeat scripts (#185)
@@ -793,7 +826,11 @@ Forge 1.0 is the first release where you can type `forge init && forge plan --ge
 - Animated SVG banner for README
 - 51 tests (30 unit + 9 CLI + 12 MCP integration)
 
-[Unreleased]: https://github.com/nxtg-ai/forge-orchestrator/compare/v1.8.6...HEAD
+[Unreleased]: https://github.com/nxtg-ai/forge-orchestrator/compare/v1.9.0...HEAD
+[1.9.0]: https://github.com/nxtg-ai/forge-orchestrator/compare/v1.8.9...v1.9.0
+[1.8.9]: https://github.com/nxtg-ai/forge-orchestrator/compare/v1.8.8...v1.8.9
+[1.8.8]: https://github.com/nxtg-ai/forge-orchestrator/compare/v1.8.7...v1.8.8
+[1.8.7]: https://github.com/nxtg-ai/forge-orchestrator/compare/v1.8.6...v1.8.7
 [1.8.6]: https://github.com/nxtg-ai/forge-orchestrator/compare/v1.8.5...v1.8.6
 [1.8.5]: https://github.com/nxtg-ai/forge-orchestrator/compare/v1.8.4...v1.8.5
 [1.8.4]: https://github.com/nxtg-ai/forge-orchestrator/compare/v1.8.3...v1.8.4

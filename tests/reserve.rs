@@ -791,7 +791,9 @@ fn tasks_that_name_no_files_are_named_once_at_the_start() {
     let output = world.run(&["run", "--parallel", "2"]);
     let text = said(&output);
     let line = "7 of 8 open tasks name no files, so forge cannot see whether they overlap: \
-                T-001, T-002, T-003, T-004, T-005 and 2 more";
+                T-001, T-002, T-003, T-004, T-005 and 2 more. \
+                For tasks you already have, write \"locked_files\": [\"src/a.rs\"] in .forge/tasks/<TASK>.json. \
+                For a new plan, put a line \"Files: src/a.rs\" under the heading in SPEC.md.";
     assert_eq!(text.matches(line).count(), 1, "{text}");
     let world = World::new();
     for id in ["T-001", "T-002"] {
