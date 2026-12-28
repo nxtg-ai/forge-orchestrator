@@ -23,6 +23,7 @@ work() {
   id=$(printf '%s' "$1" | grep -o 'T-[0-9]*' | head -1)
   key=$(printf '%s' "$1" | grep -o 'key=[a-z]*' | head -1)
   if mkdir "$ROOT/busy-$key" 2>/dev/null; then
+    echo $$ > "$ROOT/pid-$id"
     echo "start $id" >> "$ROOT/marks"
     # It says that it is done, and works on.
     [ "$key" = key=early ] && printf '%s\n' \
@@ -196,11 +197,15 @@ impl World {
     /// Runs the dashboard in a terminal until all three tasks are done.
     fn dashboard(&self, flags: &[&str]) -> String {
         let done = |id| self.status(id) == TaskStatus::Completed;
-        self.dashboard_until(flags, || ["T-001", "T-002", "T-003"].into_iter().all(done))
+        // Long enough for an agent program to be ready while the other task still works.
+        self.dashboard_until(flags, "4", || {
+            ["T-001", "T-002", "T-003"].into_iter().all(done)
+        })
     }
 
     /// Runs the dashboard in a terminal until `there`, then quits it with its own key.
-    fn dashboard_until(&self, flags: &[&str], there: impl Fn() -> bool) -> String {
+    /// An agent works for `work` seconds.
+    fn dashboard_until(&self, flags: &[&str], work: &str, there: impl Fn() -> bool) -> String {
         let size = PtySize {
             rows: 50,
             cols: 200,
@@ -216,8 +221,7 @@ impl World {
         cmd.env("PATH", self.path());
         cmd.env("ROOT", self.root.path());
         cmd.env("TERM", "xterm-256color");
-        // Long enough for an agent program to be ready while the other task still works.
-        cmd.env("WORK", "4");
+        cmd.env("WORK", work);
         cmd.cwd(&self.project);
         cmd.arg("dashboard");
         cmd.args(flags);
@@ -485,9 +489,14 @@ fn an_agent_that_says_done_and_works_on_keeps_its_files() {
 #[test]
 fn a_dashboard_that_is_closed_takes_its_agents_with_it() {
     let world = World::with_overlap();
-    world.dashboard_until(&[], || world.marks().contains("start T-001"));
+    world.dashboard_until(&[], "300", || world.marks().contains("start T-001"));
     assert_eq!(world.status("T-001"), TaskStatus::Pending);
-    std::thread::sleep(Duration::from_secs(5)); // longer than its work
+    let pid = std::fs::read_to_string(world.root.path().join("pid-T-001")).unwrap();
+    wait_for(|| {
+        let mut is_there = Command::new("kill");
+        is_there.args(["-0", pid.trim()]).stderr(Stdio::null());
+        !is_there.status().unwrap().success()
+    });
     assert!(!world.marks().contains("end"), "{}", world.marks());
     let state = std::fs::read_to_string(world.project.join(".forge/state.json")).unwrap();
     assert!(!state.contains("\"holder\""), "{state}");
