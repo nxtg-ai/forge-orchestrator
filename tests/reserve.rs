@@ -26,13 +26,14 @@ work() {
     echo $$ > "$ROOT/pid-$id"
     echo "start $id" >> "$ROOT/marks"
     # It says that it is done, and works on.
-    [ "$key" = key=early ] && printf '%s\n' \
+    case "$key" in key=early | key=stay) printf '%s\n' \
       '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}' \
       '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"forge_complete_task","arguments":{"task_id":"'"$id"'"}}}' |
-      "$FORGE" mcp >/dev/null 2>&1
+      "$FORGE" mcp >/dev/null 2>&1 ;;
+    esac
     # Until the test lets it go on, or for a time.
     case "$key" in
-      key=gate) while [ -d "$ROOT" ] && [ ! -e "$ROOT/go" ]; do sleep 0.1; done ;;
+      key=gate | key=stay) while [ -d "$ROOT" ] && [ ! -e "$ROOT/go" ]; do sleep 0.1; done ;;
       *) sleep "${WORK:-0.5}" ;;
     esac
     rmdir "$ROOT/busy-$key"
@@ -174,7 +175,7 @@ impl World {
         // The dashboard goes on with tasks of its own that check the work (V-001).
         let held = state["active_locks"].as_object().unwrap();
         let ours: Vec<_> = held.keys().filter(|id| id.starts_with("T-")).collect();
-        assert!(ours.is_empty(), "all free again: {ours:?}");
+        assert!(ours.is_empty(), "all free again: {ours:?}\n{marks}\n{said}");
     }
 
     /// One call to a fresh MCP server; the text of the answer.
@@ -228,6 +229,7 @@ impl World {
         cmd.env("HOME", self.root.path().join("home"));
         cmd.env("PATH", self.path());
         cmd.env("ROOT", self.root.path());
+        cmd.env("FORGE", common::forge_std().get_program());
         cmd.env("TERM", "xterm-256color");
         // Long enough for an agent program to be ready while the other task still works.
         cmd.env("WORK", "4");
@@ -250,16 +252,20 @@ impl World {
             std::thread::sleep(Duration::from_millis(100));
         }
         std::thread::sleep(Duration::from_millis(300));
-        let end = Instant::now() + Duration::from_secs(10);
         keys.write_all(b"q").unwrap();
-        while Instant::now() < end && child.try_wait().unwrap().is_none() {
+        let begin = Instant::now();
+        while begin.elapsed() < Duration::from_secs(90) && child.try_wait().unwrap().is_none() {
             std::thread::sleep(Duration::from_millis(50));
         }
+        let quit = child.try_wait().unwrap().is_some();
+        eprintln!("the dashboard took {:?} to quit", begin.elapsed());
         child.kill().ok();
         child.wait().ok();
         drop(keys);
         drop(pty.master);
-        reader.join().unwrap()
+        let said = reader.join().unwrap();
+        assert!(quit, "it did not quit: {said}");
+        said
     }
 }
 
@@ -725,9 +731,10 @@ fn a_loop_keeps_the_tasks_of_its_first_pass() {
 #[test]
 fn what_an_agent_reported_as_done_stays_done_when_the_dashboard_closes() {
     let world = World::new();
-    world.task("T-001", "key=early", AgentType::Claude, &["src/a.rs"]);
+    world.task("T-001", "key=stay", AgentType::Claude, &["src/a.rs"]);
     world.dashboard_until(&[], || world.status("T-001") == TaskStatus::Completed);
     assert_eq!(world.status("T-001"), TaskStatus::Completed);
+    assert!(!world.marks().contains("end"), "it was still at work");
 }
 
 #[test]
