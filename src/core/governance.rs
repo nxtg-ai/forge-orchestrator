@@ -42,6 +42,10 @@ pub struct DriftReport {
     /// The completed tasks that SPEC.md does not speak of.
     #[serde(default)]
     pub off_spec: Vec<OffSpecTask>,
+    /// How many of the completed tasks the score is about. The checks and fixes of a task repeat it, and a
+    /// title can say too little.
+    #[serde(default)]
+    pub judged_tasks: usize,
     pub completed_tasks: usize,
     pub total_tasks: usize,
 }
@@ -483,6 +487,7 @@ impl GovernanceChecker {
             vision_alignment: drift.score,
             explanation: drift.explanation,
             off_spec: drift.off_spec,
+            judged_tasks: drift.judged,
             completed_tasks: tasks
                 .iter()
                 .filter(|t| t.status == crate::core::task::TaskStatus::Completed)
@@ -559,6 +564,7 @@ mod tests {
             vision_alignment: Some(vision_alignment),
             explanation: "test drift".into(),
             off_spec: Vec::new(),
+            judged_tasks: 0,
             completed_tasks: 0,
             total_tasks: 0,
         }
@@ -1563,6 +1569,7 @@ mod tests {
                 score: Some(0.0),
                 explanation: vision.into(),
                 off_spec: Vec::new(),
+                judged: 1,
             })
         }
         fn route_knowledge(&self, _: &str) -> anyhow::Result<crate::brain::KnowledgeCategory> {
