@@ -101,7 +101,7 @@ forge dashboard --pty
 | File locking | A task names the files it touches; a claim through MCP or `forge run --task … --agent …` is refused while another task holds one of them |
 | Knowledge flywheel | Captures decisions, patterns, learnings across tools. Auto-classified and searchable. |
 | Plan generation | `forge plan --generate` decomposes specs into dependency-aware task graphs |
-| Drift detection | Compares completed tasks against SPEC.md. The default brain compares their words and names the tasks that do not match (up to v1.8.9 only the `openai` brain gives a score) |
+| Drift detection | Compares completed tasks against SPEC.md. Needs the `openai` brain; the default rule-based brain does not score drift |
 | Task board | Dependency-tracked tasks, tool assignment, progress monitoring |
 | Multi-tool adapters | Claude Code (MCP stdio); Codex CLI and Antigravity CLI (`agy`) as task runners (filesystem). Codex CLI can also register the MCP server (see below) |
 | TUI dashboard | `forge dashboard`: live tool panes, task status, lock state |

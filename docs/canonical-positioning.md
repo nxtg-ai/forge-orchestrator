@@ -32,8 +32,8 @@ runtime dependencies that coordinates Claude Code on shared codebases, with Code
 as task runners.
 File-level locking refuses a claim when another task already holds one of its files, so an overlap shows up at
 the claim; it does not stop a tool from writing. A knowledge flywheel captures decisions and
-patterns across tool sessions so the next agent starts with context, not from scratch. Drift detection
-compares completed tasks against the spec and names those that do not match (up to v1.8.9 only the openai brain gives a score). A
+patterns across tool sessions so the next agent starts with context, not from scratch. With the openai
+brain, drift detection compares completed tasks against the spec (the default brain does not score drift). A
 12-tool MCP server lets any connected AI client query and update orchestration state via stdio.
 Local-first, no cloud account, no daemon. Runs headless in CI or as a live TUI dashboard.
 
