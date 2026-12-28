@@ -2092,19 +2092,16 @@ impl App {
                     self.push_event(&format!("SHIP: Changelog generated ({lines} lines)"));
                     // Write to project CHANGELOG.md if it exists
                     let changelog_path = project_file(&self.project_root, "CHANGELOG.md");
-                    if let Err(e) = &changelog_path {
-                        self.push_event(&format!("SHIP: CHANGELOG.md not updated: {e}"));
-                    }
-                    if let Ok(changelog_path) = changelog_path
-                        && let Ok(existing) = std::fs::read_to_string(&changelog_path)
-                        && let Some(pos) = existing.find("\n## ")
-                    {
-                        let mut new = existing[..pos].to_string();
-                        new.push('\n');
-                        new.push_str(&cl);
-                        new.push_str(&existing[pos..]);
-                        std::fs::write(&changelog_path, new).ok();
-                        self.push_event("SHIP: Updated CHANGELOG.md");
+                    let written = changelog_path.and_then(|path| match path.exists() {
+                        true => ship::add_to_changelog(&path, &cl).map(|()| true),
+                        false => Ok(false),
+                    });
+                    match written {
+                        Ok(true) => self.push_event("SHIP: Updated CHANGELOG.md"),
+                        Ok(false) => {}
+                        Err(e) => {
+                            self.push_event(&format!("SHIP: CHANGELOG.md not updated: {e}"));
+                        }
                     }
                 }
             }
@@ -4480,6 +4477,21 @@ mod tests {
         std::fs::create_dir_all(&project).unwrap();
         std::fs::write(&changelog, text).unwrap();
         assert!(ship().contains("Shipped thing"));
+        // A new changelog, still without an entry.
+        std::fs::write(&changelog, "# Changelog\n").unwrap();
+        assert!(ship().contains("Shipped thing"));
+
+        // One that cannot be read stays as it is, and the dashboard says so.
+        std::fs::write(&changelog, b"\xff## old").unwrap();
+        let (mut app, _rx, _tx) = App::new(project.join(".forge"), project.clone(), 3, false);
+        let mut task = Task::new("T-001", "Shipped thing", "d");
+        task.status = TaskStatus::Completed;
+        task.write_json(&project.join(".forge")).unwrap();
+        app.run_ship_phase();
+        let said = Vec::from(app.events).join("\n");
+        assert!(said.contains("CHANGELOG.md not updated"), "{said}");
+        assert!(!said.contains("Updated CHANGELOG.md"), "{said}");
+        assert_eq!(std::fs::read(&changelog).unwrap(), b"\xff## old");
 
         std::fs::remove_file(&changelog).unwrap();
         std::fs::write(tmp.path().join("other.md"), text).unwrap();

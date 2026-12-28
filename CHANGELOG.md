@@ -16,6 +16,7 @@ Generated from the conventional-commit subjects merged since the last release ta
 - **task:** forge task files names the files of a task that is there (#196)
 
 ### Fixed
+- **ship:** a stopped write leaves CHANGELOG.md whole (#198)
 - **plan:** a second plan adds only what is new (#195)
 - **install:** install v1.9.1 by default (#194)
 <!-- changelog:end -->
