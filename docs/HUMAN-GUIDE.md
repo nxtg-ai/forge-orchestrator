@@ -96,7 +96,7 @@ forge plan --generate
 This reads your SPEC.md and decomposes it into tasks with:
 - Dependencies (which tasks must finish before others can start)
 - Agent assignments (architecture → claude, implementation → codex, docs → gemini, which runs `agy`)
-- File locks (which files each task will touch)
+- File locks (which files each task will touch; name them with a line `Files: src/a.rs, src/b.rs` under a heading in SPEC.md)
 - Acceptance criteria
 
 **What you'll see:**
@@ -158,7 +158,8 @@ This launches ALL detected agents in parallel:
 - Tasks are auto-claimed based on assignment
 - Dependencies are respected (blocked tasks wait)
 - Completed tasks unlock the next batch
-- Failed tasks are logged and skipped
+- A task waits while another one holds a file it names
+- Failed tasks are logged and skipped; `forge start` then ends with exit code 1
 
 **What you'll see:**
 
