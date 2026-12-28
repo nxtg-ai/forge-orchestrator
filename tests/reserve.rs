@@ -262,11 +262,11 @@ fn a_run_of_all_tasks_keeps_them_apart_and_ends() {
     world.all_ran_apart(&said);
     let waits = "T-002 waits for src/a.rs held by T-001";
     assert_eq!(said.matches(waits).count(), 1, "said once: {said}");
-    let marks = world.marks();
-    let at = |mark| marks.find(mark).unwrap();
+    // In one round, whatever the speed of the machine.
+    let at = |text| said.find(text).unwrap();
     assert!(
-        at("start T-003") < at("end T-001"),
-        "the next one started: {marks}"
+        at("T-003 started") < at("T-001 completed"),
+        "the next one started: {said}"
     );
     assert!(!said.contains("name no files"), "{said}");
 }
