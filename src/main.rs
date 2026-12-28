@@ -210,9 +210,10 @@ async fn main() -> anyhow::Result<()> {
         Commands::Uat { finding } => {
             cli::uat::execute(&project_root, finding)?;
         }
-        Commands::Sync => {
-            cli::sync::execute(&project_root)?;
-        }
+        Commands::Sync { give_back } => match give_back {
+            Some(task_id) => cli::sync::give_back(&project_root, &task_id)?,
+            None => cli::sync::execute(&project_root)?,
+        },
         Commands::Mcp => {
             cli::mcp::execute(&project_root, explicit_binding)?;
         }

@@ -95,7 +95,12 @@ pub fn generate_changelog(forge_dir: &Path) -> anyhow::Result<String> {
 }
 
 /// Archive completed tasks, results, and signals to .forge/archive/{date}/.
+/// Refuses while somebody works on a task: its record would be gone, and its files not.
 pub fn archive_cycle(forge_dir: &Path) -> anyhow::Result<(usize, PathBuf)> {
+    crate::core::state::StateManager::new(forge_dir).while_nobody_works(|| archive(forge_dir))
+}
+
+fn archive(forge_dir: &Path) -> anyhow::Result<(usize, PathBuf)> {
     let timestamp = Utc::now().format("%Y-%m-%d-%H%M");
     let archive_dir = forge_dir.join("archive").join(timestamp.to_string());
     std::fs::create_dir_all(&archive_dir)?;
@@ -192,21 +197,33 @@ pub fn clean_state(forge_dir: &Path) -> anyhow::Result<()> {
     use crate::core::state::StateManager;
 
     let state_mgr = StateManager::new(forge_dir);
-    if let Ok(mut state) = state_mgr.load() {
-        state.task_summary = Default::default();
-        state.current_phase = None;
-        state.active_locks.clear();
-        state.updated_at = Utc::now();
-        state_mgr.save(&state)?;
-    }
-
-    // Clear remaining task files (should already be archived)
-    let tasks_dir = forge_dir.join("tasks");
-    if tasks_dir.exists() {
-        for entry in std::fs::read_dir(&tasks_dir)?.flatten() {
-            std::fs::remove_file(entry.path()).ok();
+    let tasks = TaskManager::new(forge_dir);
+    state_mgr.while_nobody_works(|| {
+        if let Ok(mut state) = state_mgr.load() {
+            state.task_summary = Default::default();
+            state.current_phase = None;
+            state.updated_at = Utc::now();
+            state.active_locks.clear();
+            state_mgr.write(&state)?;
         }
-    }
+
+        // Clear remaining files (should already be archived). A task that is not finished came after
+        // the archive, or its archive failed.
+        let tasks_dir = forge_dir.join("tasks");
+        if tasks_dir.exists() {
+            for entry in std::fs::read_dir(&tasks_dir)?.flatten() {
+                let id = entry.path().with_extension("");
+                let id = id.file_name().unwrap_or_default().to_string_lossy();
+                let is_open = tasks
+                    .get_task(&id)
+                    .is_ok_and(|t| !matches!(t.status, TaskStatus::Completed | TaskStatus::Failed));
+                if !is_open {
+                    std::fs::remove_file(entry.path()).ok();
+                }
+            }
+        }
+        Ok(())
+    })?;
 
     // Log cycle complete
     let event_logger = EventLogger::new(forge_dir);
@@ -345,6 +362,9 @@ mod tests {
     fn test_clean_state() {
         let (_tmp, forge_dir) = setup_forge_dir();
         std::fs::write(forge_dir.join("tasks/T-001.json"), "{}").unwrap();
+        // It came after the archive.
+        let tasks = TaskManager::new(&forge_dir);
+        tasks.create_task(&Task::new("T-002", "New", "")).unwrap();
 
         // Create a minimal state.json
         let state_mgr = crate::core::state::StateManager::new(&forge_dir);
@@ -360,5 +380,6 @@ mod tests {
         let cleaned = state_mgr.load().unwrap();
         assert!(cleaned.current_phase.is_none());
         assert!(!forge_dir.join("tasks/T-001.json").exists());
+        assert_eq!(tasks.get_task("T-002").unwrap().title, "New");
     }
 }

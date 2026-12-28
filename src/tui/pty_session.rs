@@ -288,6 +288,14 @@ impl PtySession {
         }
     }
 
+    /// Whether the child has exited.
+    pub fn ended(&self) -> bool {
+        match self.child.lock() {
+            Ok(mut child) => !matches!(child.try_wait(), Ok(None)),
+            Err(_) => true,
+        }
+    }
+
     /// Kill the child process.
     pub fn kill(&mut self) {
         if let Ok(mut guard) = self.child.lock() {

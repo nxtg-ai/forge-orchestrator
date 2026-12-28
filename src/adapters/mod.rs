@@ -141,7 +141,8 @@ pub trait ToolAdapter {
 /// Execute a pre-built `std::process::Command` asynchronously via tokio.
 pub async fn execute_command_async(cmd: Command) -> anyhow::Result<ExecutionResult> {
     let mut tokio_cmd = tokio::process::Command::from(cmd);
-    let output = tokio_cmd.output().await?;
+    // It does not outlive a forge that gives up.
+    let output = tokio_cmd.kill_on_drop(true).output().await?;
     Ok(process_output(output))
 }
 

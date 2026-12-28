@@ -42,6 +42,10 @@ pub fn execute(project_root: &Path, auto: bool, dry_run: bool) -> anyhow::Result
     }
     println!();
 
+    if !dry_run {
+        crate::core::state::StateManager::new(&forge_dir).nobody_works()?;
+    }
+
     // Step 1: Generate changelog
     println!("{}", "Step 1: Generate Changelog".bold());
     let changelog_path = project_file(project_root, "CHANGELOG.md")?;

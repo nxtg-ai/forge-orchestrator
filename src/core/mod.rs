@@ -30,6 +30,9 @@ pub mod quality_gate;
 /// Release-debt evaluation — version-surface agreement, lockfile sync, tag drift.
 #[doc(hidden)]
 pub mod release_debt;
+/// Check and reserve in one step: no two running tasks on one file.
+#[doc(hidden)]
+pub mod reserve;
 /// Ship phase — changelog, archive, and clean state for the next cycle.
 #[doc(hidden)]
 pub mod ship;
