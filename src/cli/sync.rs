@@ -173,16 +173,10 @@ pub fn execute(project_root: &Path) -> anyhow::Result<()> {
 /// `forge start` syncs after each round.
 fn say_how_to_include(apart: &[(&'static str, bool)]) {
     static SAID: Mutex<Vec<&str>> = Mutex::new(Vec::new());
-    let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
-    let new: Vec<&str> = apart
-        .iter()
-        .filter(|(name, included)| !included && !said.contains(name))
-        .map(|(name, _)| *name)
-        .collect();
+    let new = not_said(apart, &mut SAID.lock().unwrap_or_else(|e| e.into_inner()));
     if new.is_empty() {
         return;
     }
-    said.extend(&new);
     println!(
         "  {} Forge's list of tasks is in .forge/context/ instead of your {}.",
         "→".cyan(),
@@ -195,5 +189,31 @@ fn say_how_to_include(apart: &[(&'static str, bool)]) {
             _ => format!("Read .forge/context/{name} before you start."),
         };
         println!("    To have your tool read it, add to {name}: {line}");
+    }
+}
+
+/// The files whose owner has not taken up forge's text and was not told yet.
+fn not_said(apart: &[(&'static str, bool)], said: &mut Vec<&'static str>) -> Vec<&'static str> {
+    let names = apart.iter().filter(|(_, included)| !included);
+    let new: Vec<_> = names
+        .map(|(name, _)| *name)
+        .filter(|name| !said.contains(name))
+        .collect();
+    said.extend(&new);
+    new
+}
+
+#[cfg(test)]
+mod tests {
+    use super::not_said;
+
+    #[test]
+    fn each_file_is_said_once() {
+        let mut said = Vec::new();
+        let round = [("CLAUDE.md", false), ("AGENTS.md", true)];
+        assert_eq!(not_said(&round, &mut said), ["CLAUDE.md"]);
+        assert!(not_said(&round, &mut said).is_empty());
+        let round = [("CLAUDE.md", false), ("AGENTS.md", false)];
+        assert_eq!(not_said(&round, &mut said), ["AGENTS.md"]);
     }
 }

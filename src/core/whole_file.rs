@@ -162,17 +162,19 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn a_private_file_stays_private() {
+    fn the_permissions_of_the_file_stay() {
         use std::os::unix::fs::PermissionsExt;
-        let dir = tempfile::TempDir::new().unwrap();
-        let file = dir.path().join("a.md");
-        std::fs::write(&file, "x").unwrap();
-        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
-        let copy = keep_copy(&file, b"x").unwrap();
-        write_atomic(&file, b"y").unwrap();
-        for path in [file, copy] {
-            let mode = std::fs::metadata(path).unwrap().permissions().mode();
-            assert_eq!(mode & 0o777, 0o600);
+        for mode in [0o600, 0o664] {
+            let dir = tempfile::TempDir::new().unwrap();
+            let file = dir.path().join("a.md");
+            std::fs::write(&file, "x").unwrap();
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(mode)).unwrap();
+            let copy = keep_copy(&file, b"x").unwrap();
+            write_atomic(&file, b"y").unwrap();
+            for path in [file, copy] {
+                let now = std::fs::metadata(path).unwrap().permissions().mode();
+                assert_eq!(now & 0o777, mode);
+            }
         }
     }
 }
