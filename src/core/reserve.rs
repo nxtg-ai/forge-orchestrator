@@ -775,7 +775,9 @@ pub fn without_files(tasks: &[Task]) -> Option<String> {
     };
     Some(format!(
         "{} of {} open tasks name no files, so forge cannot see whether they overlap: {}{more}. \
-         Name them with a line \"Files: src/a.rs\" under the heading in SPEC.md, or run one task at a time.",
+         For tasks you already have, write \"locked_files\": [\"src/a.rs\"] in .forge/tasks/<TASK>.json. \
+         For a new plan, put a line \"Files: src/a.rs\" under the heading in SPEC.md. \
+         Or run one task at a time.",
         silent.len(),
         open.len(),
         silent
