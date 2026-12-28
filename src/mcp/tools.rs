@@ -38,7 +38,8 @@ pub fn list_tools() -> Vec<ToolDefinition> {
         ToolDefinition {
             name: "forge_claim_task".into(),
             description:
-                "Claim a task for an agent — locks associated files and sets status to assigned"
+                "Claim a task for an agent — locks associated files and sets status to assigned. The answer \
+                 has a claim mark: keep it, and send it as `claim` with forge_complete_task"
                     .into(),
             input_schema: json!({
                 "type": "object",
@@ -58,7 +59,8 @@ pub fn list_tools() -> Vec<ToolDefinition> {
         },
         ToolDefinition {
             name: "forge_complete_task".into(),
-            description: "Mark a task as completed — unlocks files, logs event, updates state"
+            description: "Mark a task as completed — unlocks files, logs event, updates state. If you \
+                          claimed it with forge_claim_task, send the claim mark from that answer as `claim`"
                 .into(),
             input_schema: json!({
                 "type": "object",
@@ -74,6 +76,10 @@ pub fn list_tools() -> Vec<ToolDefinition> {
                     "agent": {
                         "type": "string",
                         "description": "Agent completing the task (claude, codex, gemini; gemini runs Antigravity CLI, agy). Defaults to the agent that claimed it; completed_by_source records which"
+                    },
+                    "claim": {
+                        "type": "string",
+                        "description": "The claim mark from the answer of forge_claim_task. Without it forge can refuse the report of a task that the user gave back before: it could come from the claim that was taken back"
                     }
                 },
                 "required": ["task_id"]
@@ -436,25 +442,22 @@ fn handle_claim_task(args: &Value, forge_dir: &Path) -> CallToolResult {
     }
 
     // Check for file conflicts, reserve the files and mark the task, in one step
-    let task = match state_mgr.reserve(task_id, &agent, None, false) {
-        Ok(Reserved::Yes(task)) => *task,
-        Ok(Reserved::Held(held)) => {
+    let (task, claim) = match state_mgr.claim(task_id, &agent) {
+        Ok((Reserved::Yes(task), claim)) => (*task, claim),
+        Ok((Reserved::Held(held), _)) => {
             return CallToolResult::error(format!("File conflicts detected: {}", waits_for(&held)));
         }
-        Ok(Reserved::NotPending(status)) => {
+        Ok((Reserved::NotPending(status), _)) => {
             return CallToolResult::error(format!(
                 "Task {task_id} is not pending (current status: {status:?})"
             ));
         }
         Err(e) => return CallToolResult::error(format!("Failed to claim {task_id}: {e}")),
     };
-    if let Some(lock) = state_mgr
-        .load()
-        .ok()
-        .and_then(|mut state| state.active_locks.remove(task_id))
-    {
+    let mark = claim.map_or_else(String::new, |(lock, mark)| {
         our_claims().insert(our_claim(forge_dir, task_id), lock.locked_at);
-    }
+        mark
+    });
 
     // Log event
     if let Err(e) = event_logger.log(
@@ -474,7 +477,8 @@ fn handle_claim_task(args: &Value, forge_dir: &Path) -> CallToolResult {
     }
 
     CallToolResult::text(format!(
-        "Task {task_id} claimed by {agent}. Files locked: {}",
+        "Task {task_id} claimed by {agent}. Claim mark: {mark}. Keep it, and send it as `claim` when you \
+         call forge_complete_task. Files locked: {}",
         if task.locked_files.is_empty() {
             "none. This task names no files, so forge cannot see whether another one works on the same"
                 .to_string()
@@ -519,6 +523,16 @@ fn handle_complete_task(args: &Value, forge_dir: &Path) -> CallToolResult {
         }
     };
 
+    let mark = match args.get("claim") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => Some(s.trim()),
+        Some(other) => {
+            return CallToolResult::error(format!(
+                "Invalid claim: expected the mark from forge_claim_task, got {other}"
+            ));
+        }
+    };
+
     let task_mgr = TaskManager::new(forge_dir);
     let state_mgr = StateManager::new(forge_dir);
     let event_logger = EventLogger::new(forge_dir);
@@ -551,13 +565,26 @@ fn handle_complete_task(args: &Value, forge_dir: &Path) -> CallToolResult {
         task.updated_at = now;
     };
     let since = our_claims().get(&our_claim(forge_dir, task_id)).copied();
-    let task = match state_mgr.report_done(task_id, named.as_ref(), since, complete) {
+    let task = match state_mgr.report_done_with(task_id, named.as_ref(), since, mark, complete) {
         Ok(Ok(task)) => task,
         Ok(Err(lock)) => {
+            let now = match lock {
+                Some(lock) => format!(
+                    "{} has it now, by a claim that this report does not name",
+                    lock.agent
+                ),
+                None => "the claim that this report names does not stand any more".to_string(),
+            };
+            let forgotten = match mark {
+                None => {
+                    " If the claim is yours, send its mark, from the answer of forge_claim_task, as `claim`."
+                }
+                Some(_) => "",
+            };
             return CallToolResult::error(format!(
-                "Task {task_id} was given back by the user, and {} has it now. Nothing was changed: the \
-                 task stays with {}. Tell the user what you did for it.",
-                lock.agent, lock.agent
+                "Task {task_id}: {now}. Nothing was changed.{forgotten} \
+                 Otherwise stop here, and tell the user what you did for it. If you are to go on: the user \
+                 runs `forge sync --give-back {task_id}`, and you claim it again."
             ));
         }
         Err(e) => return CallToolResult::error(format!("Failed to complete {task_id}: {e}")),

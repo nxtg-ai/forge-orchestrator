@@ -30,6 +30,9 @@ pub struct ForgeState {
     /// Who had a task before the user gave its claim back, see [`StateManager::report_done`].
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub given_back: HashMap<String, AgentType>,
+    /// The checksum of the mark each task was finished with, for a second report of the same agent.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub done_marks: HashMap<String, String>,
     /// Per-agent auth mode: "subscription" strips API keys, "api" passes them through
     #[serde(default)]
     pub agent_auth: HashMap<String, String>,
@@ -109,6 +112,10 @@ pub struct FileLock {
     /// The forge that runs the task, see [`super::reserve::Running`]; none for a claim through MCP.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub holder: Option<String>,
+    /// The checksum of the mark that the agent got when it claimed the task through MCP. The mark itself
+    /// is nowhere: an agent that reads this file could pass for another one with it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mark: Option<String>,
 }
 
 /// Git integration settings controlling auto-commit behavior after task completion.
@@ -166,6 +173,7 @@ impl Default for ForgeState {
             task_summary: TaskSummary::default(),
             active_locks: HashMap::new(),
             given_back: HashMap::new(),
+            done_marks: HashMap::new(),
             agent_auth: HashMap::new(),
             agent_permissions: HashMap::new(),
             git: GitConfig::default(),
@@ -217,6 +225,7 @@ impl StateManager {
             let now = self.load()?;
             state.active_locks = now.active_locks;
             state.given_back = now.given_back;
+            state.done_marks = now.done_marks;
         }
         self.write(&state)
     }
@@ -309,6 +318,7 @@ impl StateManager {
                     locked_at: Utc::now(),
                     files,
                     holder: None,
+                    mark: None,
                 },
             );
         })

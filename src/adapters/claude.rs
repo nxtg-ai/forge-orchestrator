@@ -84,7 +84,7 @@ impl ClaudeAdapter {
 
         // Governance rules
         content.push_str("## Governance\n\n");
-        content.push_str("- Report task completion via MCP: `forge_complete_task()`\n");
+        content.push_str("- Report task completion via MCP: `forge_complete_task()`, with the claim mark if you claimed the task\n");
         content.push_str("- Do NOT modify files outside your locked file list\n");
         content.push_str("- Run tests before marking task complete\n");
         content.push_str("- Check `.forge/state.json` for current orchestration state\n\n");

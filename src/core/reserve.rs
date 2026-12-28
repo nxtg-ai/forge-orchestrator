@@ -7,6 +7,7 @@
 
 use super::state::{FileLock, ForgeState, StateManager};
 use super::task::{AgentType, Task, TaskManager, TaskStatus};
+use super::whole_file::checksum;
 use chrono::{DateTime, Utc};
 use std::collections::{BTreeSet, HashMap};
 use std::fs::{File, OpenOptions, TryLockError};
@@ -351,6 +352,27 @@ impl StateManager {
         running: Option<&Running>,
         again: bool,
     ) -> anyhow::Result<Reserved> {
+        self.reserve_with(task_id, agent, running, again)
+            .map(|(reserved, _)| reserved)
+    }
+
+    /// [`StateManager::reserve`] for an agent that claims a task through MCP, with the claim and its mark.
+    /// Only this answer has the mark, see [`FileLock::mark`].
+    pub(crate) fn claim(
+        &self,
+        task_id: &str,
+        agent: &AgentType,
+    ) -> anyhow::Result<(Reserved, Option<(FileLock, String)>)> {
+        self.reserve_with(task_id, agent, None, false)
+    }
+
+    fn reserve_with(
+        &self,
+        task_id: &str,
+        agent: &AgentType,
+        running: Option<&Running>,
+        again: bool,
+    ) -> anyhow::Result<(Reserved, Option<(FileLock, String)>)> {
         let _exclusive = exclusive(&self.forge_dir)?;
         let tasks = TaskManager::new(&self.forge_dir);
         let mut task = task_named(&tasks, task_id)?;
@@ -365,13 +387,13 @@ impl StateManager {
             _ => again && own.is_none(),
         };
         if !can_start {
-            return Ok(Reserved::NotPending(task.status));
+            return Ok((Reserved::NotPending(task.status), None));
         }
         // Pending with a reservation: the forge that has it is about to try it again.
         if let Some(lock) = own
             && lock.holder.as_deref() != running.map(|r| r.name.as_str())
         {
-            return Ok(Reserved::Held(vec![lock.clone()]));
+            return Ok((Reserved::Held(vec![lock.clone()]), None));
         }
 
         let root = self.root();
@@ -384,23 +406,20 @@ impl StateManager {
             .collect();
         if !held.is_empty() {
             held.sort_by(|a, b| a.task_id.cmp(&b.task_id));
-            return Ok(Reserved::Held(held));
+            return Ok((Reserved::Held(held), None));
         }
 
-        state.active_locks.insert(
-            task_id.to_string(),
-            FileLock {
-                task_id: task_id.to_string(),
-                agent: agent.clone(),
-                locked_at: Utc::now(),
-                files: task.locked_files.clone(),
-                holder: running.map(|r| r.name.clone()),
-            },
-        );
-        // The one it was taken back from has it again: now its word counts.
-        if state.given_back.get(task_id) == Some(agent) {
-            state.given_back.remove(task_id);
-        }
+        let mark = uuid::Uuid::new_v4().simple().to_string()[..12].to_string();
+        let lock = FileLock {
+            task_id: task_id.to_string(),
+            agent: agent.clone(),
+            locked_at: Utc::now(),
+            files: task.locked_files.clone(),
+            holder: running.map(|r| r.name.clone()),
+            mark: running.is_none().then(|| checksum(&mark)),
+        };
+        state.active_locks.insert(task_id.to_string(), lock.clone());
+        state.done_marks.remove(task_id);
         state.updated_at = Utc::now();
         self.write(&state)?;
 
@@ -418,7 +437,7 @@ impl StateManager {
             self.write(&state)?;
             return Err(e);
         }
-        Ok(Reserved::Yes(Box::new(task)))
+        Ok((Reserved::Yes(Box::new(task)), Some((lock, mark))))
     }
 
     /// End what [`StateManager::reserve`] began: change the task and free its files, in one step.
@@ -444,7 +463,11 @@ impl StateManager {
             tasks.update_task(&task)?;
             Ok(task)
         });
-        if state.active_locks.remove(task_id).is_some() {
+        let had = state.active_locks.remove(task_id).is_some();
+        let done = |task: &Task| task.status == TaskStatus::Completed;
+        let was_given_back =
+            changed.as_ref().is_ok_and(done) && state.given_back.remove(task_id).is_some();
+        if had || was_given_back {
             state.updated_at = Utc::now();
             self.write(&state)?;
         }
@@ -464,18 +487,49 @@ impl StateManager {
         since: Option<DateTime<Utc>>,
         change: impl FnOnce(&mut Task),
     ) -> anyhow::Result<Result<Task, FileLock>> {
+        match self.report_done_with(task_id, agent, since, None, change)? {
+            Ok(task) => Ok(Ok(task)),
+            Err(Some(lock)) => Ok(Err(lock)),
+            Err(None) => anyhow::bail!("this claim of {} does not stand", shown(task_id)),
+        }
+    }
+
+    /// [`StateManager::report_done`] with the mark that came with the claim. The right one counts from
+    /// any connection; another one never does. A task that was given back since it was last done needs
+    /// it, unless the report comes from the server that made the claim: a second session of the same
+    /// agent has the same name. `Err(None)`: nobody has the task, and it is not the claim it was
+    /// finished with.
+    pub(crate) fn report_done_with(
+        &self,
+        task_id: &str,
+        agent: Option<&AgentType>,
+        since: Option<DateTime<Utc>>,
+        mark: Option<&str>,
+        change: impl FnOnce(&mut Task),
+    ) -> anyhow::Result<Result<Task, Option<FileLock>>> {
         let _exclusive = exclusive(&self.forge_dir)?;
         let tasks = TaskManager::new(&self.forge_dir);
         let mut task = task_named(&tasks, task_id)?;
         let mut state = self.load()?;
         self.drop_dead(&mut state, &tasks);
-        if let Some(lock) = state.active_locks.get(task_id) {
-            let was_his = agent.is_some_and(|agent| {
-                *agent != lock.agent && state.given_back.get(task_id) == Some(agent)
-            });
-            if was_his || since.is_some_and(|since| since != lock.locked_at) {
-                return Ok(Err(lock.clone()));
+        let lock = state.active_locks.get(task_id);
+        let mark = mark.map(checksum);
+        let refused = match (mark.as_ref(), lock) {
+            // An older forge that wrote the state since then has dropped the mark.
+            (Some(_), Some(lock)) if lock.mark.is_none() && lock.holder.is_none() => false,
+            (Some(_), Some(lock)) => lock.mark != mark,
+            (Some(mark), None) => state.done_marks.get(task_id) != Some(mark),
+            (None, None) => false,
+            (None, Some(lock)) => {
+                let before = state.given_back.get(task_id);
+                let was_his = agent.is_some_and(|a| *a != lock.agent && before == Some(a));
+                // An agent that forge started has a server of its own, which claimed nothing.
+                let needs_mark = before.is_some() && lock.mark.is_some();
+                was_his || since.map_or(needs_mark, |since| since != lock.locked_at)
             }
+        };
+        if refused {
+            return Ok(Err(lock.cloned()));
         }
         change(&mut task);
         tasks.update_task(&task)?;
@@ -483,8 +537,10 @@ impl StateManager {
             .active_locks
             .get(task_id)
             .is_some_and(|lock| lock.holder.is_none())
+            && let Some(lock) = state.active_locks.remove(task_id)
+            && let Some(mark) = lock.mark
         {
-            state.active_locks.remove(task_id);
+            state.done_marks.insert(task_id.to_string(), mark);
         }
         state.given_back.remove(task_id);
         state.updated_at = Utc::now();
