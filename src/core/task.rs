@@ -1528,7 +1528,7 @@ mod tests {
         let leftovers: Vec<_> = std::fs::read_dir(dir.path().join("tasks"))
             .unwrap()
             .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
-            .filter(|n| n.ends_with(".tmp"))
+            .filter(|n| n.ends_with(".forge-tmp"))
             .collect();
         assert!(leftovers.is_empty(), "{leftovers:?}");
     }
