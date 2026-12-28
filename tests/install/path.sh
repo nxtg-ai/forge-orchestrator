@@ -65,6 +65,20 @@ silent "another file"
 run "a forge that does not start" "" STUB_FORGE=broken
 [ "$rc" != 0 ] && ok "exits non-zero" || bad "exits 0"
 says "does not start: cannot start here"
+[ -e "$home/.local/bin/forge" ] && bad "it was installed" || ok "nothing is installed"
+[ -e "$home/.profile" ] && bad "PATH was changed" || ok "PATH is as before"
+
+# An upgrade that does not start leaves the forge that works in place, and nothing beside it.
+mkdir -p "$WORK/mine"
+printf '#!/bin/sh\necho "forge mine"\n' > "$WORK/mine/forge"
+chmod +x "$WORK/mine/forge"
+run "an upgrade that does not start" "$WORK/mine" STUB_FORGE=broken FORGE_INSTALL_DIR="$WORK/mine"
+[ "$rc" != 0 ] && ok "exits non-zero" || bad "exits 0"
+says "The forge you had is still there: $WORK/mine/forge"
+[ "$("$WORK/mine/forge")" = "forge mine" ] && ok "the old forge still works" || bad "the old forge is gone"
+[ "$(ls -A "$WORK/mine")" = forge ] && ok "nothing is left beside it" || bad "left: $(ls -A "$WORK/mine")"
+run "an upgrade that starts" "$WORK/mine" FORGE_INSTALL_DIR="$WORK/mine"
+[ "$("$WORK/mine/forge")" = "forge new" ] && ok "the new forge is in its place" || bad "still the old one"
 
 [ "$fail" = 0 ] && echo "path: PASS" || echo "path: FAIL"
 exit "$fail"

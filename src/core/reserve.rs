@@ -7,7 +7,7 @@
 
 use super::state::{FileLock, ForgeState, StateManager};
 use super::task::{AgentType, Task, TaskManager, TaskStatus};
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use std::collections::{BTreeSet, HashMap};
 use std::fs::{File, OpenOptions, TryLockError};
 use std::io::ErrorKind;
@@ -391,6 +391,10 @@ impl StateManager {
                 holder: running.map(|r| r.name.clone()),
             },
         );
+        // The one it was taken back from has it again: now its word counts.
+        if state.given_back.get(task_id) == Some(agent) {
+            state.given_back.remove(task_id);
+        }
         state.updated_at = Utc::now();
         self.write(&state)?;
 
@@ -439,6 +443,47 @@ impl StateManager {
             self.write(&state)?;
         }
         changed.map(Some)
+    }
+
+    /// An agent reports its task as done, through MCP. The files are free with it, unless a forge runs
+    /// the task: then its agent may have more to do, and that forge ends it.
+    ///
+    /// `Err` with the claim that stands now when the report comes from a claim before it: the user gave
+    /// that one back, and somebody else has the task. `agent` is who the report says did it, `since`
+    /// when the reporting server claimed the task, as far as either is known.
+    pub fn report_done(
+        &self,
+        task_id: &str,
+        agent: Option<&AgentType>,
+        since: Option<DateTime<Utc>>,
+        change: impl FnOnce(&mut Task),
+    ) -> anyhow::Result<Result<Task, FileLock>> {
+        let _exclusive = exclusive(&self.forge_dir)?;
+        let tasks = TaskManager::new(&self.forge_dir);
+        let mut task = task_named(&tasks, task_id)?;
+        let mut state = self.load()?;
+        self.drop_dead(&mut state, &tasks);
+        if let Some(lock) = state.active_locks.get(task_id) {
+            let was_his = agent.is_some_and(|agent| {
+                *agent != lock.agent && state.given_back.get(task_id) == Some(agent)
+            });
+            if was_his || since.is_some_and(|since| since != lock.locked_at) {
+                return Ok(Err(lock.clone()));
+            }
+        }
+        change(&mut task);
+        tasks.update_task(&task)?;
+        if state
+            .active_locks
+            .get(task_id)
+            .is_some_and(|lock| lock.holder.is_none())
+        {
+            state.active_locks.remove(task_id);
+        }
+        state.given_back.remove(task_id);
+        state.updated_at = Utc::now();
+        self.write(&state)?;
+        Ok(Ok(task))
     }
 
     /// Change a task that nobody has reserved, such as who it is for. `change` says whether it did.
@@ -511,15 +556,22 @@ impl StateManager {
         work()
     }
 
-    /// An error that names the tasks somebody works on.
+    /// An error that names the tasks somebody works on. A claim counts also without a reservation: up to
+    /// v1.8.9 there was none when the task names no files.
     pub fn nobody_works(&self) -> anyhow::Result<()> {
         if !self.state_path().exists() {
             return Ok(());
         }
         let mut state = self.load()?;
-        self.drop_dead(&mut state, &TaskManager::new(&self.forge_dir));
-        let mut ids: Vec<_> = state.active_locks.keys().map(|id| shown(id)).collect();
-        ids.sort();
+        let tasks = TaskManager::new(&self.forge_dir);
+        self.drop_dead(&mut state, &tasks);
+        let mut ids: BTreeSet<String> = state.active_locks.keys().map(|id| shown(id)).collect();
+        for task in tasks.list_tasks()? {
+            if task.status == TaskStatus::Assigned {
+                ids.insert(shown(&task.id));
+            }
+        }
+        let ids: Vec<String> = ids.into_iter().collect();
         anyhow::ensure!(
             ids.is_empty(),
             "still being worked on: {}. Wait for them, or give a claim back with: forge sync --give-back <TASK>",
@@ -616,6 +668,13 @@ impl StateManager {
                 !is_running(&self.forge_dir, holder),
                 "{task_id} is being worked on by a forge, or by an agent it started; stop that one first"
             );
+        }
+        let had = state
+            .active_locks
+            .get(task_id)
+            .map(|lock| lock.agent.clone());
+        if let Some(agent) = had.or_else(|| task.assigned_to.clone()) {
+            state.given_back.insert(task_id.to_string(), agent);
         }
         // The task first: a pending task without a forge holds nothing, so half of this is enough.
         task.status = TaskStatus::Pending;

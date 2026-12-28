@@ -1004,3 +1004,27 @@ fn a_pane_with_a_relative_folder_restarts_where_it_started() {
     let events = std::fs::read_to_string(project.join(".forge/events.jsonl")).unwrap();
     assert!(events.contains("T-1"), "{events}");
 }
+
+#[test]
+fn a_reload_without_the_pod_file_leaves_the_pod_running() {
+    if !tmux_available() {
+        eprintln!("SKIP: tmux unavailable");
+        return;
+    }
+    let world = World::new("reload");
+    world.tmux(&["new-session", "-d", "-s", "mypod"]);
+    let output = common::forge_std()
+        .args(["pod", "reload", "mypod"])
+        .current_dir(&world.root)
+        .env("HOME", world.root.join("home"))
+        .env("FORGE_POD_FLEET_DIR", world.root.join("not-there"))
+        .env("FORGE_POD_TMUX_SOCKET", &world.socket)
+        .env("FORGE_POD_STATE_DIR", &world.store_dir)
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let said = String::from_utf8_lossy(&output.stderr);
+    assert!(said.contains("no pod config found"), "{said}");
+    let there = world.tmux(&["has-session", "-t", "mypod"]);
+    assert!(there.status.success(), "the pod was stopped");
+}

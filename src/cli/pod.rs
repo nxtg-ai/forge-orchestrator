@@ -176,6 +176,9 @@ pub fn reload(name: &str, force: bool) -> Result<i32> {
          those panes is lost",
         "!".yellow()
     );
+    // Before it stops anything: what it would start is there and can be read.
+    require_tmux()?;
+    load_pod(name)?;
     stop(name)?;
     start(name, force, false)
 }
