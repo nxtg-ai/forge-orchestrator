@@ -352,7 +352,8 @@ impl ForgeBrain for OpenAIBrain {
             completed.join("\n")
         );
 
-        Ok(read_drift_answer(&self.chat(system, &user, 0.2)?))
+        let answer = self.chat(system, &user, 0.2)?;
+        Ok(read_drift_answer(&answer, done.len()))
     }
 
     fn route_knowledge(&self, content: &str) -> anyhow::Result<KnowledgeCategory> {
@@ -399,8 +400,8 @@ fn error_code(body: &str) -> String {
         .unwrap_or_default()
 }
 
-/// The model's answer as a score. An answer that cannot be read is not a score of 0.
-fn read_drift_answer(response: &str) -> DriftScore {
+/// The model's answer about `asked` tasks as a score. An answer that cannot be read is not a score of 0.
+fn read_drift_answer(response: &str, asked: usize) -> DriftScore {
     let answer = response.trim();
     let bare = answer
         .strip_prefix("```json")
@@ -416,6 +417,7 @@ fn read_drift_answer(response: &str) -> DriftScore {
                 .unwrap_or("The model gave no explanation")
                 .to_string(),
             off_spec: Vec::new(),
+            judged: asked,
         },
         None if parsed["score"].is_null() && parsed["explanation"].is_string() => {
             DriftScore::not_measured(format!(
@@ -484,9 +486,10 @@ mod tests {
 
     #[test]
     fn an_answer_that_cannot_be_read_is_not_a_score() {
-        let read = |answer: &str| read_drift_answer(answer);
+        let read = |answer: &str| read_drift_answer(answer, 3);
         let good = read("```json\n{\"score\": 0.4, \"explanation\": \"half\"}\n```");
         assert_eq!((good.score, good.explanation.as_str()), (Some(0.4), "half"));
+        assert_eq!(good.judged, 3);
         assert_eq!(read(r#"{"score": 0}"#).score, Some(0.0));
         let unsure = read(r#"{"score": null, "explanation": "no vision"}"#);
         assert_eq!(unsure.score, None);
@@ -503,7 +506,7 @@ mod tests {
             long.as_str(),
         ] {
             let drift = read(bad);
-            assert_eq!(drift.score, None, "{bad}");
+            assert_eq!((drift.score, drift.judged), (None, 0), "{bad}");
             assert!(drift.explanation.starts_with("Not measured"), "{bad}");
         }
     }

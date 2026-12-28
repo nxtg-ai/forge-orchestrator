@@ -52,6 +52,8 @@ pub struct DriftScore {
     pub explanation: String,
     /// The tasks that do not match, where the brain can name them.
     pub off_spec: Vec<OffSpecTask>,
+    /// How many tasks the score is about; 0 when nothing was measured.
+    pub judged: usize,
 }
 
 impl DriftScore {
@@ -60,6 +62,7 @@ impl DriftScore {
             score: None,
             explanation: format!("Not measured: {why}."),
             off_spec: Vec::new(),
+            judged: 0,
         }
     }
 }

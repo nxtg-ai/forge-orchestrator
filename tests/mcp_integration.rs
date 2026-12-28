@@ -1,6 +1,7 @@
 #![allow(deprecated)]
 
 use assert_cmd::Command;
+use forge_orchestrator::core::task::{Task, TaskPhase, TaskStatus};
 use predicates::prelude::*;
 use tempfile::TempDir;
 
@@ -378,6 +379,22 @@ fn drift_is_measured_without_a_model_and_names_the_task() {
     assert_eq!(on_spec["vision_alignment"], 0.0, "{on_spec}");
     assert_eq!(on_spec["off_spec_tasks"], serde_json::json!([]));
     assert_eq!(doctor()["status"], "OK");
+
+    // Its check and its acceptance test are completed tasks too, and are not judged a second time.
+    for (id, phase) in [("V-001", TaskPhase::Verify), ("U-001", TaskPhase::Uat)] {
+        let mut task = Task::new(id, "Check it", "Check it");
+        task.parent_task = Some("T-001".into());
+        task.phase = Some(phase);
+        task.status = TaskStatus::Completed;
+        task.write_json(&dir.path().join(".forge")).unwrap();
+    }
+    let health = call("forge_get_health", serde_json::json!({}));
+    for report in [drift(), health["drift"].clone()] {
+        assert_eq!(report["judged_tasks"], 1, "{report}");
+        assert_eq!(report["completed_tasks"], 3, "{report}");
+    }
+    let line = doctor()["detail"].to_string();
+    assert!(line.contains("judged=1 completed=3 of "), "{line}");
 
     let created = call(
         "forge_create_task",

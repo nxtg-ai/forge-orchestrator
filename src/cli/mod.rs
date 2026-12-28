@@ -25,7 +25,7 @@ pub mod ship;
 pub mod start;
 /// Status display — task board, agent activity, and governance summary.
 pub mod status;
-/// State reconciliation — update summaries, render adapter configs, check governance.
+/// State reconciliation — update summaries, render adapter configs.
 pub mod sync;
 /// One task — which files it works on.
 pub mod task;
@@ -148,7 +148,7 @@ pub enum Commands {
         accept_subscription_risk: bool,
     },
 
-    /// Reconcile state — update summaries, render adapter configs, check governance
+    /// Reconcile state — update summaries, render adapter configs
     Sync {
         /// Give back a task that an agent claimed through MCP and will not finish
         #[arg(long, value_name = "TASK")]

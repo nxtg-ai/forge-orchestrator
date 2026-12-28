@@ -139,7 +139,7 @@ Commands:
   status     Show orchestration status — task board, agent activity, governance
   run        Execute tasks headlessly. Omit --task/--agent for autonomous parallel mode
   start      Start autonomous orchestration — run all tasks with auto-claim/complete
-  sync       Reconcile state — update summaries, render adapter configs, check governance
+  sync       Reconcile state — update summaries, render adapter configs
   mcp        Start the MCP server (stdio transport) — AI tools connect to query/update state
   dashboard  Live TUI dashboard — task board, agent output, event log
   doctor     Aggregate health verdict — quality, release debt, and drift in one fail-closed exit code
