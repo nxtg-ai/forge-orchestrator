@@ -1,5 +1,6 @@
 use crate::core::event::{EventLogger, EventType, ForgeEvent};
 use crate::core::task::{Task, TaskManager, TaskStatus};
+use crate::core::whole_file::write_unless_changed;
 use chrono::Utc;
 use std::path::{Path, PathBuf};
 
@@ -31,6 +32,17 @@ impl std::fmt::Display for VersionBump {
             VersionBump::None => write!(f, "none"),
         }
     }
+}
+
+/// Put `entry` above the newest one of this changelog, or at its end when it has none. The new text is
+/// written beside the old one and then takes its place, so a write that is stopped leaves the old one.
+pub(crate) fn add_to_changelog(changelog: &Path, entry: &str) -> anyhow::Result<()> {
+    // Through a link that stays in the project: the link stays, and the file behind it is written.
+    let file = changelog.canonicalize()?;
+    let before = std::fs::read_to_string(&file)?;
+    let (above, below) = before.split_at(before.find("\n## ").unwrap_or(before.len()));
+    let new = format!("{above}\n{entry}{below}");
+    write_unless_changed(&file, new.as_bytes(), Some(before.as_bytes()))
 }
 
 /// Generate a Keep-a-Changelog formatted entry from completed tasks.
@@ -385,5 +397,35 @@ mod tests {
         assert!(cleaned.given_back.is_empty());
         assert!(!forge_dir.join("tasks/T-001.json").exists());
         assert_eq!(tasks.get_task("T-002").unwrap().title, "New");
+    }
+
+    #[test]
+    fn an_entry_comes_above_the_newest_or_at_the_end() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("CHANGELOG.md");
+        for (before, after) in [
+            (
+                "# C\n\n## [1]\nold\n\n## [0]\n",
+                "# C\n\n## new\n\n## [1]\nold\n\n## [0]\n",
+            ),
+            ("# C\n", "# C\n\n## new\n"),
+            ("", "\n## new\n"),
+        ] {
+            std::fs::write(&file, before).unwrap();
+            add_to_changelog(&file, "## new\n").unwrap();
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), after);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_to_the_changelog_stays_a_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let (link, file) = (dir.path().join("CHANGELOG.md"), dir.path().join("docs.md"));
+        std::fs::write(&file, "# C\n").unwrap();
+        std::os::unix::fs::symlink("docs.md", &link).unwrap();
+        add_to_changelog(&link, "## new\n").unwrap();
+        assert!(link.is_symlink());
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "# C\n\n## new\n");
     }
 }
