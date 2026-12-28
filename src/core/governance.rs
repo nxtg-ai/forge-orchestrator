@@ -243,8 +243,10 @@ impl GovernanceChecker {
             && !state.active_locks.is_empty()
         {
             let task_mgr = crate::core::task::TaskManager::new(&self.forge_dir);
-            for task_id in state.active_locks.keys() {
-                if let Ok(task) = task_mgr.get_task(task_id)
+            for (task_id, lock) in &state.active_locks {
+                // A forge frees it when the agent of the finished task has ended.
+                if !crate::core::reserve::is_live(&self.forge_dir, lock, None)
+                    && let Ok(task) = task_mgr.get_task(task_id)
                     && (task.status == crate::core::task::TaskStatus::Completed
                         || task.status == crate::core::task::TaskStatus::Failed)
                 {

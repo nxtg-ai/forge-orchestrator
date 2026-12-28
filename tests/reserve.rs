@@ -496,6 +496,53 @@ fn an_agent_that_says_done_and_works_on_keeps_its_files() {
 }
 
 #[test]
+fn a_late_report_does_not_end_the_claim_of_another() {
+    let world = World::with_overlap();
+    let call = |tool, arguments| world.mcp(tool, arguments);
+    let done = |agent: Option<&str>| {
+        let mut arguments = serde_json::json!({"task_id": "T-001"});
+        if let Some(agent) = agent {
+            arguments["agent"] = agent.into();
+        }
+        call("forge_complete_task", arguments)
+    };
+    world.claim("T-001");
+    let output = world.run(&["sync", "--give-back", "T-001"]);
+    assert!(output.status.success(), "{}", said(&output));
+    let codex = serde_json::json!({"task_id": "T-001", "agent": "codex"});
+    assert!(call("forge_claim_task", codex).contains("claimed by codex"));
+
+    // Another server, but it says who it is.
+    let late = done(Some("claude"));
+    assert!(late.contains("codex has it now"), "{late}");
+    assert_eq!(world.status("T-001"), TaskStatus::Assigned);
+    let other = serde_json::json!({"task_id": "T-002", "agent": "claude"});
+    assert!(call("forge_claim_task", other).contains("held by T-001"));
+
+    // Claude gets it once more. Now it is claude's to finish.
+    let output = world.run(&["sync", "--give-back", "T-001"]);
+    assert!(output.status.success(), "{}", said(&output));
+    assert!(world.claim("T-001").contains("claimed by claude"));
+    let late = done(Some("codex"));
+    assert!(late.contains("claude has it now"), "{late}");
+    let now = done(Some("claude"));
+    assert_eq!(world.status("T-001"), TaskStatus::Completed, "{now}");
+}
+
+#[test]
+fn ship_waits_for_a_claim_of_v1_8_9_without_files() {
+    let world = World::new();
+    world.task("T-001", "key=a", AgentType::Claude, &[]);
+    let forge_dir = world.project.join(".forge");
+    let mut task = Task::read_from_json(&forge_dir, "T-001").unwrap();
+    task.status = TaskStatus::Assigned; // it wrote no lock for it
+    task.write_json(&forge_dir).unwrap();
+    let output = world.run(&["ship"]);
+    assert!(!output.status.success() && said(&output).contains("T-001"));
+    assert_eq!(world.status("T-001"), TaskStatus::Assigned, "still there");
+}
+
+#[test]
 fn a_dashboard_that_is_closed_takes_its_agents_with_it() {
     let world = World::new();
     world.task("T-001", "key=gate", AgentType::Claude, &["src/a.rs"]);
@@ -673,6 +720,14 @@ fn a_loop_keeps_the_tasks_of_its_first_pass() {
     assert!(claim.contains("claimed by codex"), "{claim}");
     let output = start.wait_with_output().unwrap();
     assert_eq!(output.status.code(), Some(3), "{}", said(&output));
+}
+
+#[test]
+fn what_an_agent_reported_as_done_stays_done_when_the_dashboard_closes() {
+    let world = World::new();
+    world.task("T-001", "key=early", AgentType::Claude, &["src/a.rs"]);
+    world.dashboard_until(&[], || world.status("T-001") == TaskStatus::Completed);
+    assert_eq!(world.status("T-001"), TaskStatus::Completed);
 }
 
 #[test]

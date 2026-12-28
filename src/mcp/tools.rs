@@ -8,9 +8,12 @@ use crate::core::knowledge::{KnowledgeEntry, KnowledgeManager};
 use crate::core::plan::PlanManager;
 use crate::core::reserve::{Reserved, waits_for};
 use crate::core::state::StateManager;
-use crate::core::task::{AgentType, CompletedBySource, TaskManager, TaskPhase, TaskStatus};
+use crate::core::task::{AgentType, CompletedBySource, Task, TaskManager, TaskPhase, TaskStatus};
+use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
+use std::collections::HashMap;
 use std::path::Path;
+use std::sync::{LazyLock, Mutex};
 
 use super::protocol::{CallToolResult, ToolDefinition};
 
@@ -371,6 +374,18 @@ fn handle_create_task(args: &Value, forge_dir: &Path) -> CallToolResult {
     )
 }
 
+/// When this server claimed which task. A claim can be given back and taken by somebody else before
+/// this one reports the task as done.
+fn our_claims() -> std::sync::MutexGuard<'static, HashMap<String, DateTime<Utc>>> {
+    static CLAIMS: LazyLock<Mutex<HashMap<String, DateTime<Utc>>>> =
+        LazyLock::new(Default::default);
+    CLAIMS.lock().unwrap_or_else(|broken| broken.into_inner())
+}
+
+fn our_claim(forge_dir: &Path, task_id: &str) -> String {
+    format!("{} {task_id}", forge_dir.display())
+}
+
 fn handle_claim_task(args: &Value, forge_dir: &Path) -> CallToolResult {
     let task_id = match args.get("task_id").and_then(|v| v.as_str()) {
         Some(id) => id,
@@ -433,6 +448,13 @@ fn handle_claim_task(args: &Value, forge_dir: &Path) -> CallToolResult {
         }
         Err(e) => return CallToolResult::error(format!("Failed to claim {task_id}: {e}")),
     };
+    if let Some(lock) = state_mgr
+        .load()
+        .ok()
+        .and_then(|mut state| state.active_locks.remove(task_id))
+    {
+        our_claims().insert(our_claim(forge_dir, task_id), lock.locked_at);
+    }
 
     // Log event
     if let Err(e) = event_logger.log(
@@ -501,48 +523,48 @@ fn handle_complete_task(args: &Value, forge_dir: &Path) -> CallToolResult {
     let state_mgr = StateManager::new(forge_dir);
     let event_logger = EventLogger::new(forge_dir);
 
-    // Load task
-    let mut task = match task_mgr.get_task(task_id) {
-        Ok(t) => t,
-        Err(e) => return CallToolResult::error(format!("Task not found: {e}")),
-    };
-
+    let named = explicit_agent.clone();
     // Mark completed, keeping the outcome and who completed it on the task itself.
     // A repeat completion overwrites only what it states: a missing summary or agent keeps the
     // stored one, so the outcome never falls back to living only in the event log.
-    let now = chrono::Utc::now();
-    let already_completed = task.status == TaskStatus::Completed;
-    if let Some(agent) = explicit_agent {
-        task.completed_by = Some(agent);
-        task.completed_by_source = Some(CompletedBySource::Explicit);
-    } else if !(already_completed && task.completed_by.is_some()) {
-        // "any" is a scheduling placeholder, not an agent: an unclaimed task completes with no agent.
-        task.completed_by = task.assigned_to.clone().filter(|a| *a != AgentType::Any);
-        task.completed_by_source = task
-            .completed_by
-            .as_ref()
-            .map(|_| CompletedBySource::Claimer);
-    }
-    if let Some(summary) = provided_summary {
-        task.result_summary = Some(summary.to_string());
-    }
-    if !already_completed || task.completed_at.is_none() {
-        task.completed_at = Some(now);
-    }
-    task.status = TaskStatus::Completed;
-    task.updated_at = now;
+    let complete = |task: &mut Task| {
+        let now = chrono::Utc::now();
+        let already_completed = task.status == TaskStatus::Completed;
+        if let Some(agent) = explicit_agent {
+            task.completed_by = Some(agent);
+            task.completed_by_source = Some(CompletedBySource::Explicit);
+        } else if !(already_completed && task.completed_by.is_some()) {
+            // "any" is a scheduling placeholder, not an agent: an unclaimed task completes with no agent.
+            task.completed_by = task.assigned_to.clone().filter(|a| *a != AgentType::Any);
+            task.completed_by_source = task
+                .completed_by
+                .as_ref()
+                .map(|_| CompletedBySource::Claimer);
+        }
+        if let Some(summary) = provided_summary {
+            task.result_summary = Some(summary.to_string());
+        }
+        if !already_completed || task.completed_at.is_none() {
+            task.completed_at = Some(now);
+        }
+        task.status = TaskStatus::Completed;
+        task.updated_at = now;
+    };
+    let since = our_claims().get(&our_claim(forge_dir, task_id)).copied();
+    let task = match state_mgr.report_done(task_id, named.as_ref(), since, complete) {
+        Ok(Ok(task)) => task,
+        Ok(Err(lock)) => {
+            return CallToolResult::error(format!(
+                "Task {task_id} was given back by the user, and {} has it now. Nothing was changed: the \
+                 task stays with {}. Tell the user what you did for it.",
+                lock.agent, lock.agent
+            ));
+        }
+        Err(e) => return CallToolResult::error(format!("Failed to complete {task_id}: {e}")),
+    };
+    our_claims().remove(&our_claim(forge_dir, task_id));
     let completed_by = task.completed_by.clone();
     let result_summary = task.result_summary.as_deref().unwrap_or("Task completed");
-
-    if let Err(e) = task_mgr.update_task(&task) {
-        return CallToolResult::error(format!("Failed to update task: {e}"));
-    }
-
-    // Unlock files, unless a forge runs this task: then its agent may have more to do, and that forge
-    // unlocks them when the agent ends.
-    if let Err(e) = state_mgr.unlock_files(task_id) {
-        eprintln!("[forge-orchestrator] file unlock error for {task_id}: {e}");
-    }
 
     // Log event
     let mut event = ForgeEvent::new(
@@ -961,5 +983,34 @@ mod tests {
             (_, m) => m,
         };
         assert_eq!(output["stage"], expected);
+    }
+
+    #[test]
+    fn a_server_knows_when_its_claim_went_to_somebody_else() {
+        let dir = tempfile::tempdir().unwrap();
+        let forge_dir = dir.path().join(".forge");
+        let state = StateManager::new(&forge_dir);
+        state.save(&Default::default()).unwrap();
+        let tasks = TaskManager::new(&forge_dir);
+        tasks.create_task(&Task::new("T-001", "Work", "")).unwrap();
+        let text = |result: CallToolResult| result.content[0].text.clone();
+        let claim = json!({"task_id": "T-001", "agent": "claude"});
+        // The report names nobody.
+        let done = json!({"task_id": "T-001"});
+
+        assert!(text(handle_claim_task(&claim, &forge_dir)).contains("claimed by claude"));
+        state.give_back("T-001").unwrap();
+        // The same kind of agent, through another server.
+        let again = state.reserve("T-001", &AgentType::Claude, None, false);
+        assert!(matches!(again, Ok(Reserved::Yes(_))));
+        let late = text(handle_complete_task(&done, &forge_dir));
+        assert!(late.contains("claude has it now"), "{late}");
+        let status = || tasks.get_task("T-001").unwrap().status;
+        assert_eq!(status(), TaskStatus::Assigned);
+
+        state.give_back("T-001").unwrap();
+        handle_claim_task(&claim, &forge_dir);
+        handle_complete_task(&done, &forge_dir);
+        assert_eq!(status(), TaskStatus::Completed);
     }
 }

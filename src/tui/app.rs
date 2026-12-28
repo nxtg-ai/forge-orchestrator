@@ -1951,6 +1951,15 @@ impl App {
             DashboardPhase::Complete => {
                 // Complete→Ship: wait for ALL tasks (including UAT) to finish
                 if self.is_all_done() {
+                    // An agent can still work on a task it reported as done. Then again at the next look.
+                    if let Err(e) = StateManager::new(&self.forge_dir).nobody_works() {
+                        let waits = format!("SHIP waits: {e}");
+                        if self.waits.get("ship").map(|(said, _)| said) != Some(&waits) {
+                            self.push_event(&waits);
+                        }
+                        self.waits.insert("ship".into(), (waits, Instant::now()));
+                        return false;
+                    }
                     self.phase = DashboardPhase::Ship;
                     self.persist_phase();
                     self.push_event("All tasks complete — entering SHIP phase");
@@ -2743,7 +2752,13 @@ impl App {
                 continue;
             }
             if self
-                .end(&task_id, |task| task.status = TaskStatus::Pending)
+                .end(&task_id, |task| {
+                    // What its agent reported as done stays done.
+                    if task.status == TaskStatus::InProgress {
+                        task.status = TaskStatus::Pending;
+                    }
+                })
+                .filter(|task| task.status == TaskStatus::Pending)
                 .is_some()
             {
                 event_logger

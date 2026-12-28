@@ -42,7 +42,8 @@ echo "Installing Forge v${VERSION} (${PLATFORM}/${ARCH})..."
 # Download
 URL="https://github.com/$REPO/releases/download/$TAG/$ARCHIVE"
 TMPDIR=$(mktemp -d)
-trap 'rm -rf "$TMPDIR"' EXIT
+CANDIDATE=""
+trap 'rm -rf "$TMPDIR"; [ -z "$CANDIDATE" ] || rm -f "$CANDIDATE"' EXIT
 
 echo "Downloading $URL..."
 curl -fsSL "$URL" -o "$TMPDIR/$ARCHIVE"
@@ -75,8 +76,23 @@ tar xzf "$TMPDIR/$ARCHIVE" -C "$TMPDIR"
 
 # Install
 mkdir -p "$INSTALL_DIR"
-mv "$TMPDIR/$BINARY_NAME" "$INSTALL_DIR/$BINARY_NAME"
-chmod +x "$INSTALL_DIR/$BINARY_NAME"
+NEW="$INSTALL_DIR/$BINARY_NAME"
+# Try the new file beside the old one first: a forge that works is not replaced by one that does not
+# start. Not in the temp folder, where programs may not be allowed to run.
+CANDIDATE="$INSTALL_DIR/.$BINARY_NAME.new.$$"
+mv "$TMPDIR/$BINARY_NAME" "$CANDIDATE"
+chmod +x "$CANDIDATE"
+if ! INSTALLED_VERSION=$("$CANDIDATE" --version 2>&1 </dev/null); then
+  echo "Error: the downloaded forge does not start: $INSTALLED_VERSION" >&2
+  if [ -e "$NEW" ]; then
+    echo "Nothing was changed. The forge you had is still there: $NEW" >&2
+  else
+    echo "Forge was not installed." >&2
+  fi
+  exit 1
+fi
+mv -f "$CANDIDATE" "$NEW"
+CANDIDATE=""
 
 echo ""
 echo "Forge v${VERSION} installed to: $INSTALL_DIR/$BINARY_NAME"
@@ -127,13 +143,8 @@ case ":$PATH:" in
     ;;
 esac
 
-# Verify the file this script has just written, not whichever forge the shell finds.
-NEW="$INSTALL_DIR/$BINARY_NAME"
+# This is the file the script has just written, not whichever forge the shell finds.
 echo ""
-if ! INSTALLED_VERSION=$("$NEW" --version 2>&1 </dev/null); then
-  echo "Error: $NEW was installed but does not start: $INSTALLED_VERSION" >&2
-  exit 1
-fi
 echo "Verified: $INSTALLED_VERSION ($NEW)"
 
 # Another program called forge that the shell would start instead. It is only named, never changed.

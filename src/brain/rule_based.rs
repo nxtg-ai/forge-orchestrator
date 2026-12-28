@@ -194,8 +194,18 @@ const CHECKING_WORDS: &[&str] = &["report", "summary", "validate", "verify", "qu
 /// Whether the text has one of the words, in any form ("test", "tests", "testing"), but not inside
 /// another word ("add" in "address").
 fn has_word(text: &str, any_of: &[&str]) -> bool {
-    let stems: Vec<String> = any_of.iter().map(|w| stem(w)).collect();
-    words(text).iter().any(|w| stems.contains(&stem(w)))
+    // An "e" at the end makes another word: "plane" is no plan, and "cod" no code.
+    let other = |word: &str, key: &str| {
+        word.strip_suffix("es")
+            .or(word.strip_suffix('e'))
+            .is_some_and(|rest| rest == key && !key.ends_with(['x', 's', 'h', 'z']))
+            || key.strip_suffix('e') == Some(word)
+    };
+    words(text).iter().any(|word| {
+        any_of
+            .iter()
+            .any(|key| stem(word) == stem(key) && !other(word, key))
+    })
 }
 
 impl ForgeBrain for RuleBasedBrain {
@@ -480,6 +490,10 @@ mod tests {
             ("Latest news", Codex),
             ("Doctor appointments", Codex),
             ("Planet list", Codex),
+            ("Plane tickets", Codex),
+            ("Old planes", Codex),
+            ("Plans for the week", Claude),
+            ("Planning", Claude),
             // Features, not checking work.
             ("Sales report", Codex),
             ("Validate input", Codex),

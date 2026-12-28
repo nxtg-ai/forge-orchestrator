@@ -27,6 +27,9 @@ pub struct ForgeState {
     pub task_summary: TaskSummary,
     /// Currently locked files keyed by task ID, preventing concurrent edits.
     pub active_locks: HashMap<String, FileLock>,
+    /// Who had a task before the user gave its claim back, see [`StateManager::report_done`].
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub given_back: HashMap<String, AgentType>,
     /// Per-agent auth mode: "subscription" strips API keys, "api" passes them through
     #[serde(default)]
     pub agent_auth: HashMap<String, String>,
@@ -162,6 +165,7 @@ impl Default for ForgeState {
             },
             task_summary: TaskSummary::default(),
             active_locks: HashMap::new(),
+            given_back: HashMap::new(),
             agent_auth: HashMap::new(),
             agent_permissions: HashMap::new(),
             git: GitConfig::default(),
@@ -210,7 +214,9 @@ impl StateManager {
         let _exclusive = super::reserve::exclusive(&self.forge_dir)?;
         let mut state = state.clone();
         if self.state_path().exists() {
-            state.active_locks = self.load()?.active_locks;
+            let now = self.load()?;
+            state.active_locks = now.active_locks;
+            state.given_back = now.given_back;
         }
         self.write(&state)
     }
