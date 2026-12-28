@@ -842,6 +842,7 @@ fn a_command_names_the_files_of_a_task_that_is_there() {
     let forge_dir = world.project.join(".forge");
     let mut done = Task::read_from_json(&forge_dir, "T-003").unwrap();
     done.status = TaskStatus::Completed;
+    done.locked_files = vec!["src/\u{1b}[2Ja.rs".into()];
     done.write_json(&forge_dir).unwrap();
     std::fs::write(forge_dir.join("tasks/T-004.json"), "{ half a task").unwrap();
     let files = |args: &[&str]| {
@@ -851,8 +852,16 @@ fn a_command_names_the_files_of_a_task_that_is_there() {
     let named = |id| Task::read_from_json(&forge_dir, id).unwrap().locked_files;
 
     assert!(files(&["T-001"]).1.contains("T-001 names no files"));
-    for id in ["T-001", "T-002"] {
-        let (works, said) = files(&[id, "src/a.rs", "docs/"]);
+    // What stands in a task file can come with a stranger's project.
+    let (works, said) = files(&["T-003"]);
+    assert!(works && !said.contains('\u{1b}'), "{said:?}");
+    // Commas separate, as in the line `Files:` of a spec.
+    for args in [
+        &["T-001", "src/a.rs,", "docs/", ","][..],
+        &["T-002", "`src/a.rs`,docs/"],
+    ] {
+        let (works, said) = files(args);
+        let id = args[0];
         assert!(works && said.contains("works on src/a.rs, docs/"), "{said}");
         assert_eq!(named(id), ["src/a.rs", "docs/"]);
     }
@@ -871,6 +880,9 @@ fn a_command_names_the_files_of_a_task_that_is_there() {
         ),
         (&["T-001", "/etc/hosts"], "no file of this project"),
         (&["T-001", "..\\out.rs"], "no file of this project"),
+        (&["T-001", "src/b.rs,../out.rs"], "no file of this project"),
+        (&["T-001", ","], "no file is named"),
+        (&["T-001", ""], "no file is named"),
         (&["T-004", "src/a.rs"], "T-004.json cannot be read"),
     ] {
         let (works, said) = files(args);

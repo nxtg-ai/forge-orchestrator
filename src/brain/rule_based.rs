@@ -382,9 +382,13 @@ fn files_line(line: &str) -> Option<Vec<&str>> {
     if !label.trim_end_matches('*').eq_ignore_ascii_case("files") {
         return None;
     }
-    let names = names.trim_start_matches('*').split(',');
-    let names = names.map(|name| name.trim().trim_matches('`'));
-    Some(names.filter(|name| !name.is_empty()).collect())
+    Some(file_names(names.trim_start_matches('*')))
+}
+
+/// The names in `src/a.rs, src/b.rs`, as a person writes them in a spec or behind `forge task files`.
+pub(crate) fn file_names(names: &str) -> Vec<&str> {
+    let names = names.split(',').map(|name| name.trim().trim_matches('`'));
+    names.filter(|name| !name.is_empty()).collect()
 }
 
 /// Extract file paths from codebase inventory section if present.
