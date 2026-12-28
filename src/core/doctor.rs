@@ -158,8 +158,8 @@ fn drift_check(report: &GovernanceReport) -> DoctorCheck {
             "OK"
         },
         format!(
-            "vision_alignment={score:.2} tasks={}/{} — {}",
-            drift.completed_tasks, drift.total_tasks, drift.explanation
+            "vision_alignment={score:.2} judged={} completed={} of {} tasks — {}",
+            drift.judged_tasks, drift.completed_tasks, drift.total_tasks, drift.explanation
         ),
     )
 }
@@ -234,6 +234,7 @@ mod tests {
                 vision_alignment: Some(alignment),
                 explanation: "test".into(),
                 off_spec: Vec::new(),
+                judged_tasks: 1,
                 completed_tasks: 1,
                 total_tasks: 2,
             }),

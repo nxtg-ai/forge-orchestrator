@@ -157,6 +157,7 @@ pub fn by_words(tasks: &[Task], spec: &str) -> DriftScore {
         score: Some(off_spec.len() as f32 / judged as f32),
         explanation,
         off_spec,
+        judged,
     }
 }
 
@@ -474,6 +475,7 @@ Download the shopping list as PDF.
             SPEC,
         );
         assert_eq!(drift.score, Some(1.0));
+        assert_eq!(drift.judged, 1);
         assert!(
             drift
                 .explanation
