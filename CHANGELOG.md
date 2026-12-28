@@ -21,6 +21,7 @@ Generated from the conventional-commit subjects merged since the last release ta
 **Before you upgrade:**
 - **Scripts that use the exit code of `forge run` or `forge start` have to change.** A failed task gives 1 now, and so does one that could not start because it needs a failed one. Up to 1.8.9 that was 0. A task that was left to somebody else, an agent that claimed it through MCP or another forge, gives 3. 0 means that everything you asked for is done.
 - **Update every forge that works in the same project.** An older one does not know the new check.
+- **A plan you already have is not checked yet.** The check works only for tasks that name their files. The line `Files:` in SPEC.md is new in 1.9.0; tasks that the default brain made before name none, so they run without the check, as up to now. No command adds the names to an existing plan. Write them into the open tasks by hand while no forge runs there: in `.forge/tasks/T-001.json`, `"locked_files": ["src/a.rs"]`. Finished tasks stay finished. Do not run `forge plan --generate` again for this: it adds every task a second time.
 
 **What you notice:**
 - A task whose files are taken waits, and the next one may start. Forge says once what it waits for. A run that starts several at once also says how many open tasks name no files, and which: those it cannot check. Name them with a line `Files: src/a.rs` under a heading in SPEC.md.
