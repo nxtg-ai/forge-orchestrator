@@ -3,7 +3,7 @@
 //! leaves a file without them alone.
 
 use crate::core::file_name::project_file;
-use crate::core::whole_file::{keep_copy, write_unless_changed};
+use crate::core::whole_file::{checksum, keep_copy, write_unless_changed};
 use anyhow::Context;
 use std::path::{Path, PathBuf};
 
@@ -223,16 +223,6 @@ fn block(name: &str, text: &str, line_end: &str) -> String {
          above and below. -->\n{text}{END}\n"
     )
     .replace('\n', line_end)
-}
-
-/// Shows whether somebody changed forge's part. Git can change the line ends, and that is no change.
-fn checksum(text: &str) -> String {
-    // FNV-1a: against a mistake, not against somebody who wants to deceive.
-    let text = text.replace("\r\n", "\n");
-    let sum = text.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |sum, b| {
-        (sum ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
-    });
-    format!("{sum:016x}")
 }
 
 #[cfg(test)]

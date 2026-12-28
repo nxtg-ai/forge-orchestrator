@@ -218,6 +218,7 @@ pub fn clean_state(forge_dir: &Path) -> anyhow::Result<()> {
             state.active_locks.clear();
             // The next cycle begins again at T-001, which is another task then.
             state.given_back.clear();
+            state.done_marks.clear();
             state_mgr.write(&state)?;
         }
 
