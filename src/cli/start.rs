@@ -99,6 +99,9 @@ pub async fn execute_loop(project_root: &Path, agent_filter: Option<&str>) -> an
         }
 
         let code = one_pass(project_root, agent_filter, &mut asked).await?;
+        let Some(asked) = &asked else {
+            return Ok(code); // it could not even begin
+        };
         if code == EXIT_LEFT_TO_OTHERS {
             return Ok(code);
         }
@@ -106,9 +109,7 @@ pub async fn execute_loop(project_root: &Path, agent_filter: Option<&str>) -> an
         // Check remaining work
         let task_mgr = TaskManager::new(&forge_dir);
         let mut tasks = task_mgr.list_tasks()?;
-        if agent_filter.is_some()
-            && let Some(asked) = &asked
-        {
+        if agent_filter.is_some() {
             tasks.retain(|t| asked.contains(&t.id));
         }
         let pending = tasks
@@ -121,9 +122,6 @@ pub async fn execute_loop(project_root: &Path, agent_filter: Option<&str>) -> an
             .count();
         let total_remaining = pending + failed;
 
-        if total_remaining == 0 && code != 0 {
-            return Ok(code); // it could not even begin
-        }
         if total_remaining == 0 {
             println!(
                 "\n  {} CEO Mode: All tasks complete. Ship it.",

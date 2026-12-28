@@ -574,6 +574,14 @@ fn a_loop_keeps_to_what_it_was_asked_for() {
     assert_eq!(output.status.code(), Some(0), "{}", said(&output));
     assert_eq!(world.status("T-001"), TaskStatus::Failed, "not its task");
 
+    // A tool that is not there: it cannot begin, so it does not go round either.
+    let output = world.run(&[&start[..], &["--agent", "gemini"]].concat());
+    let text = said(&output);
+    assert_eq!(output.status.code(), Some(1), "{text}");
+    assert!(text.contains("is not installed"), "{text}");
+    assert!(!text.contains("Waiting 30s"), "{text}");
+    assert_eq!(world.status("T-001"), TaskStatus::Failed, "not its task");
+
     std::fs::remove_dir_all(&forge_dir).unwrap();
     let output = world.run(&start);
     assert_eq!(output.status.code(), Some(1), "{}", said(&output));
