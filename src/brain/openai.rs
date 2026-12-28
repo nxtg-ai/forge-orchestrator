@@ -287,6 +287,11 @@ impl ForgeBrain for OpenAIBrain {
         Ok(tasks)
     }
 
+    /// Without a key the default brain makes the plan.
+    fn repeats_itself(&self) -> bool {
+        self.api_key.is_none()
+    }
+
     fn assign_task(&self, task: &Task, available_tools: &[AgentType]) -> anyhow::Result<AgentType> {
         if !self.has_api_key() {
             let fallback = super::rule_based::RuleBasedBrain;

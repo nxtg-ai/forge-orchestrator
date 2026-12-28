@@ -29,6 +29,12 @@ pub trait ForgeBrain {
         start_id: u32,
     ) -> anyhow::Result<Vec<Task>>;
 
+    /// Whether the same spec always gives tasks with the same titles, so that a new plan can be
+    /// compared with the tasks that are there.
+    fn repeats_itself(&self) -> bool {
+        false
+    }
+
     /// Decide which agent should handle a task
     fn assign_task(&self, task: &Task, available_tools: &[AgentType]) -> anyhow::Result<AgentType>;
 

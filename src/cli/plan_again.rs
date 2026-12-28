@@ -1,0 +1,266 @@
+//! `forge plan --generate` in a project that has a plan: what is new, what changed, what is there already.
+
+use crate::core::task::{Task, TaskPhase, TaskStatus};
+use std::collections::HashMap;
+
+/// What the default brain puts between the spec and the list of source files.
+const AFTER_SPEC: &str = "\n\n---\n\nEXISTING CODEBASE INVENTORY:";
+/// The title of the one task for a spec without headings.
+const WHOLE_SPEC: &str = "Implement specification";
+
+/// A plan that is made again, compared with the tasks that are there.
+#[derive(Debug, Default)]
+pub struct Again {
+    /// Tasks that are not there yet, with ids that follow the last one.
+    pub new: Vec<Task>,
+    /// Open tasks that say something else now. Only the files and the description are to be taken over.
+    pub changed: Vec<Task>,
+    /// How many of the planned tasks are there already.
+    pub known: usize,
+    /// Open tasks of the plan that the spec no longer names.
+    pub gone: Vec<String>,
+}
+
+pub fn is_finished(task: &Task) -> bool {
+    matches!(task.status, TaskStatus::Completed | TaskStatus::Failed)
+}
+
+/// A task that a plan can have made, or somebody by hand: not a check, a fix or a part of another task.
+pub fn is_planned(task: &Task) -> bool {
+    task.id.starts_with("T-")
+        && task.parent_task.is_none()
+        && !matches!(task.phase, Some(TaskPhase::Verify | TaskPhase::Fix))
+}
+
+/// Whether the default brain worded this task. It takes the title from the heading and always puts the
+/// same words before it, so its tasks can be compared with the headings of a spec.
+pub fn by_default_brain(task: &Task) -> bool {
+    task.title == WHOLE_SPEC
+        || [
+            format!("Implement: {}", task.title),
+            format!("Review existing implementation of: {}", task.title),
+        ]
+        .contains(&task.description)
+}
+
+fn key(task: &Task) -> String {
+    let words: Vec<&str> = task.title.split_whitespace().collect();
+    words.join(" ").to_lowercase()
+}
+
+/// The same text of a spec without headings. Up to v1.9.0 the list of source files could follow it.
+fn same_spec(old: &str, new: &str) -> bool {
+    old.strip_prefix(new).is_some_and(|rest| {
+        rest.is_empty() || rest.starts_with(AFTER_SPEC) || AFTER_SPEC.starts_with(rest)
+    })
+}
+
+/// Compares `wanted`, as the brain made it, with the tasks that are there. Two tasks are the same when
+/// their titles are. `same_words`: the brain takes titles and files from the spec, so another list of
+/// files means that the spec changed.
+pub fn compare(existing: &[Task], wanted: Vec<Task>, next: u32, same_words: bool) -> Again {
+    let mut there: HashMap<String, Vec<&Task>> = HashMap::new();
+    for task in existing.iter().filter(|t| is_planned(t)) {
+        there.entry(key(task)).or_default().push(task);
+    }
+    let mut asked: HashMap<String, usize> = HashMap::new();
+    for task in &wanted {
+        *asked.entry(key(task)).or_default() += 1;
+    }
+
+    let mut again = Again::default();
+    let mut ids: HashMap<String, String> = HashMap::new();
+    let mut nth: HashMap<String, usize> = HashMap::new();
+    for mut task in wanted {
+        let name = key(&task);
+        let n = nth.entry(name.clone()).or_default();
+        let olds: &[&Task] = there.get(&name).map_or(&[], Vec::as_slice);
+        // A heading that stands in the spec once can be there as several tasks: an older forge added
+        // every task again. All of them are for the same files.
+        let mut same: Vec<&Task> = match asked[&name] {
+            1 => olds.to_vec(),
+            _ => olds.get(*n).copied().into_iter().collect(),
+        };
+        *n += 1;
+        let mut other_text = false;
+        if task.title == WHOLE_SPEC {
+            let equal = |old: &&Task| same_spec(&old.description, &task.description);
+            if same.iter().any(equal) {
+                same.retain(equal);
+            } else {
+                same.retain(|old| !is_finished(old));
+                same.truncate(1);
+                other_text = true;
+            }
+        }
+        let Some(first) = same.first() else {
+            let id = format!("T-{:03}", next as usize + again.new.len());
+            ids.insert(std::mem::replace(&mut task.id, id.clone()), id);
+            again.new.push(task);
+            continue;
+        };
+        ids.insert(task.id.clone(), first.id.clone());
+        again.known += 1;
+        for old in same.into_iter().filter(|old| !is_finished(old)) {
+            let other_files = same_words
+                && !task.locked_files.is_empty()
+                && task.locked_files != old.locked_files;
+            if other_files || other_text {
+                let mut changed = old.clone();
+                if other_files {
+                    changed.locked_files = task.locked_files.clone();
+                }
+                if other_text {
+                    changed.description = task.description.clone();
+                }
+                again.changed.push(changed);
+            }
+        }
+    }
+    for task in &mut again.new {
+        for id in &mut task.depends_on {
+            if let Some(now) = ids.get(id) {
+                *id = now.clone();
+            }
+        }
+    }
+    if same_words {
+        again.gone = existing
+            .iter()
+            .filter(|t| is_planned(t) && !is_finished(t) && t.plan_version.is_some())
+            .filter(|t| by_default_brain(t) && !asked.contains_key(&key(t)))
+            .map(|t| t.id.clone())
+            .collect();
+    }
+    again
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::brain::ForgeBrain;
+    use crate::brain::rule_based::RuleBasedBrain;
+
+    fn plan(spec: &str, start: u32) -> Vec<Task> {
+        let mut tasks = RuleBasedBrain.decompose_plan(spec, &[], start).unwrap();
+        tasks.iter_mut().for_each(|t| t.plan_version = Some(1));
+        tasks
+    }
+
+    fn again(there: &[Task], spec: &str) -> Again {
+        let next = there.len() as u32 + 1;
+        compare(there, plan(spec, next), next, true)
+    }
+
+    fn ids(tasks: &[Task]) -> Vec<&str> {
+        tasks.iter().map(|t| t.id.as_str()).collect()
+    }
+
+    #[test]
+    fn an_unchanged_spec_changes_nothing() {
+        let spec = "# S\n## Login\nFiles: a.rs\n## Search\n## Search\n";
+        let mut there = plan(spec, 1);
+        there[1].status = TaskStatus::Completed;
+        let result = again(&there, spec);
+        assert!(result.new.is_empty() && result.changed.is_empty() && result.gone.is_empty());
+        assert_eq!(result.known, 3);
+        // Written code turns "Implement" into "Review existing": still the same heading.
+        let with_code =
+            format!("{spec}\n\n---\n\nEXISTING CODEBASE INVENTORY:\n\n- login.rs (3 lines)\n");
+        let result = again(&there, &with_code);
+        assert!(result.new.is_empty() && result.changed.is_empty());
+    }
+
+    #[test]
+    fn only_what_is_new_or_changed_comes() {
+        let mut there = plan("## Login\nFiles: a.rs\n## Search\n## Old\n## Done\n", 1);
+        there[3].status = TaskStatus::Completed;
+        there[1].locked_files = vec!["by_hand.rs".into()];
+        let spec = "## Login\nFiles: b.rs\n##  search\n## Done\nFiles: d.rs\n## Export\n";
+        let result = again(&there, spec);
+        assert_eq!(ids(&result.new), ["T-005"]);
+        assert_eq!(result.new[0].title, "Export");
+        assert_eq!(ids(&result.changed), ["T-001"]);
+        assert_eq!(result.changed[0].locked_files, ["b.rs"]);
+        assert_eq!(result.gone, ["T-003"]);
+    }
+
+    #[test]
+    fn a_heading_that_comes_a_second_time_is_one_more_task() {
+        let there = plan("## Search\nFiles: a.rs\n", 1);
+        let result = again(&there, "## Search\nFiles: a.rs\n## Search\nFiles: b.rs\n");
+        assert_eq!(ids(&result.new), ["T-002"]);
+        assert_eq!(result.new[0].locked_files, ["b.rs"]);
+        assert!(result.changed.is_empty());
+    }
+
+    #[test]
+    fn tasks_an_older_forge_added_twice_all_get_their_files() {
+        let mut there = plan("## Login\n", 1);
+        there.extend(plan("## Login\n", 2));
+        let result = again(&there, "## Login\nFiles: a.rs\n");
+        assert!(result.new.is_empty());
+        assert_eq!(ids(&result.changed), ["T-001", "T-002"]);
+    }
+
+    #[test]
+    fn checks_fixes_and_parts_of_a_task_are_no_plan() {
+        let mut there = plan("## Login\n## Search\n", 1);
+        there[0].phase = Some(TaskPhase::Fix);
+        there[1].parent_task = Some("T-009".into());
+        assert_eq!(again(&there, "## Login\n## Search\n").new.len(), 2);
+        there[0].phase = Some(TaskPhase::Build);
+        assert_eq!(ids(&again(&there, "## Login\n").new), [""; 0]);
+    }
+
+    #[test]
+    fn a_spec_without_headings_is_compared_by_its_text() {
+        for length in [20, 490, 700] {
+            let spec = format!("Build a shop. {}", "x".repeat(length));
+            let mut there = plan(&spec, 1);
+            // As v1.9.0 wrote it: the list of files behind the text, cut at 500 characters.
+            let old = format!("{spec}{AFTER_SPEC}\n\n- a.rs (1 lines)");
+            there[0].description = old.chars().take(500).collect();
+            let result = again(&there, &spec);
+            assert!(
+                result.new.is_empty() && result.changed.is_empty(),
+                "{length}"
+            );
+
+            // Another list of source files is not another spec.
+            let result = again(&there, &format!("{spec}{AFTER_SPEC}\n\n- b.rs (9 lines)"));
+            assert!(
+                result.new.is_empty() && result.changed.is_empty(),
+                "{length}"
+            );
+
+            let result = again(&there, "Build a bakery.");
+            assert_eq!(ids(&result.changed), ["T-001"]);
+            assert_eq!(result.changed[0].description, "Build a bakery.");
+            there[0].status = TaskStatus::Completed;
+            assert_eq!(ids(&again(&there, "Build a bakery.").new), ["T-002"]);
+        }
+    }
+
+    #[test]
+    fn a_brain_that_words_freely_adds_other_titles_and_keeps_the_order() {
+        let mut there = plan("## Login\n## Mine\n", 1);
+        there[0].locked_files = vec!["a.rs".into()];
+        let mut wanted = plan("## Login\nFiles: guess.rs\n## Export\n## Print\n", 3);
+        wanted[1].depends_on = vec!["T-003".into()];
+        wanted[2].depends_on = vec!["T-004".into(), "T-003".into()];
+        let result = compare(&there, wanted, 3, false);
+        assert_eq!(ids(&result.new), ["T-003", "T-004"]);
+        assert_eq!(result.new[0].depends_on, ["T-001"]);
+        assert_eq!(result.new[1].depends_on, ["T-003", "T-001"]);
+        assert!(result.changed.is_empty() && result.gone.is_empty());
+    }
+
+    #[test]
+    fn the_default_brain_knows_its_own_words() {
+        let mut task = plan("## Login\n", 1).remove(0);
+        assert!(by_default_brain(&task));
+        task.description = "Build the login page with a form".into();
+        assert!(!by_default_brain(&task));
+    }
+}

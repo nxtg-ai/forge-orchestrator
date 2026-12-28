@@ -134,6 +134,158 @@ fn test_plan_generate_creates_tasks() {
     assert!(dir.path().join(".forge/plan.md").exists());
 }
 
+/// A project with a plan from its SPEC.md, and what a further `forge plan --generate` says.
+struct Planned(TempDir);
+
+impl Planned {
+    fn new(spec: &str) -> Self {
+        let world = Self(TempDir::new().unwrap());
+        common::git()
+            .args(["init"])
+            .current_dir(world.0.path())
+            .output()
+            .unwrap();
+        assert!(world.forge(&["init", "--name", "Again"]).0);
+        assert!(world.plan(spec).0);
+        world
+    }
+
+    fn command(&self) -> Command {
+        let mut forge = forge_cmd();
+        forge.args(["--project", self.0.path().to_str().unwrap()]);
+        forge
+    }
+
+    fn forge(&self, args: &[&str]) -> (bool, String) {
+        let output = self.command().args(args).output().unwrap();
+        let text = [output.stdout, output.stderr].concat();
+        (
+            output.status.success(),
+            String::from_utf8_lossy(&text).into(),
+        )
+    }
+
+    fn plan(&self, spec: &str) -> (bool, String) {
+        std::fs::write(self.0.path().join("SPEC.md"), spec).unwrap();
+        self.forge(&["plan", "--generate"])
+    }
+
+    fn change(&self, id: &str, change: impl FnOnce(&mut serde_json::Value)) {
+        let path = self.0.path().join(format!(".forge/tasks/{id}.json"));
+        let mut task = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        change(&mut task);
+        std::fs::write(&path, task.to_string()).unwrap();
+    }
+
+    /// Every file of the task folder and the plan, with its bytes.
+    fn files(&self) -> std::collections::BTreeMap<std::path::PathBuf, Vec<u8>> {
+        let forge = self.0.path().join(".forge");
+        std::fs::read_dir(forge.join("tasks"))
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .chain([forge.join("plan.md")])
+            .map(|path| (path.clone(), std::fs::read(path).unwrap()))
+            .collect()
+    }
+
+    fn task(&self, id: &str) -> serde_json::Value {
+        let path = self.0.path().join(format!(".forge/tasks/{id}.json"));
+        serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
+    }
+}
+
+#[test]
+fn a_second_plan_from_the_same_spec_adds_nothing() {
+    let spec = "# App\n\n## Login\nFiles: src/a.rs\n\n## Search\nA list.\n";
+    let world = Planned::new(spec);
+    world.change("T-001", |task| task["status"] = "completed".into());
+    // Written code makes the default brain say "Review existing" for the same heading.
+    std::fs::create_dir(world.0.path().join("src")).unwrap();
+    std::fs::write(world.0.path().join("src/search.rs"), "pub fn search() {}\n").unwrap();
+    let before = world.files();
+    let (works, said) = world.plan(spec);
+    assert!(works && said.contains("Nothing new to add"), "{said}");
+    assert!(world.files() == before, "{said}");
+}
+
+#[test]
+fn a_second_plan_adds_and_changes_only_what_the_spec_changed() {
+    let world = Planned::new("# App\n\n## Login\n\n## Search\n\n## Fax\n\n## Print\n");
+    world.change("T-002", |task| task["status"] = "completed".into());
+    world.change("T-004", |task| task["status"] = "in_progress".into());
+    let state = world.0.path().join(".forge/state.json");
+    let mut now: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&state).unwrap()).unwrap();
+    now["active_locks"]["T-004"] = serde_json::json!({
+        "task_id": "T-004", "agent": "claude", "files": [], "locked_at": "2026-12-28T00:00:00Z"
+    });
+    std::fs::write(&state, now.to_string()).unwrap();
+    let finished = world.task("T-002");
+
+    let (works, said) = world.plan(
+        "# App\n\n## Login\nFiles: src/a.rs\n\n## Search\nFiles: src/b.rs\n\n\
+         ## Print\nFiles: src/p.rs\n\n## Export\n",
+    );
+    assert!(works && said.contains("1 new, 3 already there"), "{said}");
+    assert!(said.contains("T-001 has the files src/a.rs"), "{said}");
+    assert!(said.contains("T-004 changed in the spec, but"), "{said}");
+    assert!(said.contains("No longer in SPEC.md") && said.contains("as they are: T-003"));
+    assert_eq!(world.task("T-001")["locked_files"][0], "src/a.rs");
+    assert_eq!(world.task("T-002"), finished);
+    assert_eq!(world.task("T-004")["locked_files"], serde_json::json!([]));
+    assert_eq!(world.task("T-005")["title"], "Export");
+    assert!(!world.0.path().join(".forge/tasks/T-006.json").exists());
+
+    // The plan and the counts are those of all tasks.
+    let plan = std::fs::read_to_string(world.0.path().join(".forge/plan.md")).unwrap();
+    assert!(plan.contains("T-002") && plan.contains("T-005"), "{plan}");
+    let now: serde_json::Value = serde_json::from_slice(&std::fs::read(&state).unwrap()).unwrap();
+    assert_eq!(now["task_summary"]["total"], 5);
+    assert_eq!(now["task_summary"]["completed"], 1);
+}
+
+/// The openai brain finds other words each time. No request leaves the machine: the proxy is a closed
+/// port, so a plan that turns to OpenAI fails with another text.
+#[test]
+fn where_forge_cannot_compare_it_adds_nothing_without_a_yes() {
+    let spec = "# App\n\n## Login\n";
+    let world = Planned::new(spec);
+    assert!(world.forge(&["config", "brain", "openai"]).0);
+    let openai = |args: &[&str]| {
+        let output = world
+            .command()
+            .args(args)
+            .env("OPENAI_API_KEY", "made-up")
+            .env("HTTPS_PROXY", "http://127.0.0.1:1")
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        String::from_utf8(output.stderr).unwrap()
+    };
+    let before = world.files();
+    let said = openai(&["plan", "--generate"]);
+    assert!(
+        said.contains("1 tasks, 0 of them finished") && said.contains("--generate --add"),
+        "{said}"
+    );
+    let said = openai(&["plan", "--generate", "--add"]);
+    assert!(!said.contains("Nothing was added"), "{said}");
+    assert!(world.files() == before);
+
+    // And back: the open tasks have titles that no heading has.
+    assert!(world.forge(&["config", "brain", "rule-based"]).0);
+    world.change("T-001", |task| {
+        task["title"] = "Build the login page".into();
+        task["description"] = "A page with a form and a check".into();
+    });
+    let before = world.files();
+    let (works, said) = world.plan(spec);
+    assert!(!works && said.contains("Nothing was added"), "{said}");
+    assert!(world.files() == before);
+    let (works, said) = world.forge(&["plan", "--generate", "--add"]);
+    assert!(works && said.contains("1 new"), "{said}");
+}
+
 #[test]
 fn test_plan_show_template_after_init() {
     let dir = TempDir::new().unwrap();

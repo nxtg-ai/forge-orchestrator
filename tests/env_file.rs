@@ -195,7 +195,7 @@ fn the_documented_key_works_for_forges_own_requests() {
         }
         let output = forge
             .env("HTTPS_PROXY", "http://127.0.0.1:1")
-            .args(["plan", "--generate"])
+            .args(["plan", "--generate", "--add"])
             .output()
             .unwrap();
         let turned_to_openai = !output.status.success();
