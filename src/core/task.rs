@@ -1,4 +1,4 @@
-use super::whole_file::write_atomic;
+use super::whole_file::{write_atomic, write_unless_changed};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -413,6 +413,31 @@ impl TaskManager {
         task.write_to_file(&self.forge_dir)
     }
 
+    /// The task with exactly this id and the text of its file, or none. A file that is no task is an
+    /// error.
+    pub(super) fn with_text(&self, task_id: &str) -> anyhow::Result<Option<(Task, Vec<u8>)>> {
+        let Ok(path) = file_in(&self.forge_dir.join("tasks"), task_id, "json") else {
+            return Ok(None);
+        };
+        let text = match std::fs::read(&path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            read => read?,
+        };
+        let task: Task = serde_json::from_slice(&text)
+            .map_err(|e| anyhow::anyhow!("{} cannot be read: {e}", path.display()))?;
+        // On a disk that ignores letter case, `t-001` opens the file of T-001.
+        Ok((task.id == task_id).then_some((task, text)))
+    }
+
+    /// Like [`TaskManager::update_task`], but only while the task's file still holds `before`: somebody
+    /// may have saved it by hand.
+    pub(super) fn update_unless_changed(&self, task: &Task, before: &[u8]) -> anyhow::Result<()> {
+        let path = file_in(&self.forge_dir.join("tasks"), &task.id, "json")?;
+        let new = serde_json::to_string_pretty(task)?;
+        write_unless_changed(&path, new.as_bytes(), Some(before))?;
+        task.write_to_file(&self.forge_dir)
+    }
+
     /// Return the IDs of all tasks with `Completed` status.
     pub fn get_completed_task_ids(&self) -> anyhow::Result<Vec<String>> {
         Ok(self
@@ -801,6 +826,38 @@ fn truncate_output(s: &str, max: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_task_that_was_saved_by_hand_meanwhile_stays() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mgr = TaskManager::new(tmp.path());
+        mgr.create_task(&Task::new("T-001", "t", "d")).unwrap();
+        let (mut task, before) = mgr.with_text("T-001").unwrap().unwrap();
+        task.locked_files = vec!["src/a.rs".into()];
+        let json = tmp.path().join("tasks/T-001.json");
+        let md = tmp.path().join("tasks/T-001.md");
+        let by_hand = String::from_utf8(before.clone())
+            .unwrap()
+            .replace("\"d\"", "\"by hand\"");
+        std::fs::write(&json, &by_hand).unwrap();
+        std::fs::write(&md, "by hand").unwrap();
+
+        assert!(mgr.update_unless_changed(&task, &before).is_err());
+        assert_eq!(std::fs::read_to_string(&json).unwrap(), by_hand);
+        assert_eq!(std::fs::read_to_string(&md).unwrap(), "by hand");
+
+        // The next try starts from what the person saved.
+        let (mut task, before) = mgr.with_text("T-001").unwrap().unwrap();
+        task.locked_files = vec!["src/a.rs".into()];
+        mgr.update_unless_changed(&task, &before).unwrap();
+        let task = mgr.get_task("T-001").unwrap();
+        assert_eq!(task.description, "by hand");
+        assert_eq!(task.locked_files, ["src/a.rs"]);
+
+        // What a disk that ignores letter case gives for `t-001`: a file with another id in it.
+        std::fs::copy(&json, tmp.path().join("tasks/T-002.json")).unwrap();
+        assert!(mgr.with_text("T-002").unwrap().is_none());
+    }
 
     #[test]
     fn get_task_checks_the_id_inside_the_file() {

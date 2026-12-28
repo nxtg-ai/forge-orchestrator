@@ -792,8 +792,8 @@ fn tasks_that_name_no_files_are_named_once_at_the_start() {
     let text = said(&output);
     let line = "7 of 8 open tasks name no files, so forge cannot see whether they overlap: \
                 T-001, T-002, T-003, T-004, T-005 and 2 more. \
-                For tasks you already have, write \"locked_files\": [\"src/a.rs\"] in .forge/tasks/<TASK>.json. \
-                For a new plan, put a line \"Files: src/a.rs\" under the heading in SPEC.md.";
+                Name them one by one with `forge task files T-001 src/a.rs`, or put a line \
+                \"Files: src/a.rs\" under each heading in SPEC.md and run `forge plan --generate` again.";
     assert_eq!(text.matches(line).count(), 1, "{text}");
     let world = World::new();
     for id in ["T-001", "T-002"] {
@@ -830,4 +830,74 @@ fn a_spec_can_name_the_files_of_a_task() {
     let files = |id| Task::read_from_json(&forge_dir, id).unwrap().locked_files;
     assert_eq!(files("T-001"), ["src/a.rs", "src/form/"]);
     assert!(files("T-002").is_empty());
+}
+
+/// A plan of v1.9.0 or older names no files. One command per task gives it the check.
+#[test]
+fn a_command_names_the_files_of_a_task_that_is_there() {
+    let world = World::new();
+    world.task("T-001", "key=a", AgentType::Claude, &[]);
+    world.task("T-002", "key=a", AgentType::Codex, &[]);
+    world.task("T-003", "key=b", AgentType::Codex, &[]);
+    let forge_dir = world.project.join(".forge");
+    let mut done = Task::read_from_json(&forge_dir, "T-003").unwrap();
+    done.status = TaskStatus::Completed;
+    done.write_json(&forge_dir).unwrap();
+    std::fs::write(forge_dir.join("tasks/T-004.json"), "{ half a task").unwrap();
+    let files = |args: &[&str]| {
+        let output = world.run(&[&["task", "files"], args].concat());
+        (output.status.success(), said(&output))
+    };
+    let named = |id| Task::read_from_json(&forge_dir, id).unwrap().locked_files;
+
+    assert!(files(&["T-001"]).1.contains("T-001 names no files"));
+    for id in ["T-001", "T-002"] {
+        let (works, said) = files(&[id, "src/a.rs", "docs/"]);
+        assert!(works && said.contains("works on src/a.rs, docs/"), "{said}");
+        assert_eq!(named(id), ["src/a.rs", "docs/"]);
+    }
+    let text = std::fs::read_to_string(forge_dir.join("tasks/T-001.md")).unwrap();
+    assert!(text.contains("- `src/a.rs`"), "{text}");
+    assert!(files(&["T-002"]).1.contains("works on src/a.rs, docs/"));
+
+    for (args, why) in [
+        (&["T-009", "src/a.rs"][..], "there is no task T-009"),
+        (&["t-001", "src/a.rs"], "there is no task t-001"),
+        (&["../T-001", "src/a.rs"], "there is no task ../T-001"),
+        (&["T-003", "src/a.rs"], "is finished"),
+        (
+            &["T-001", "src/b.rs", "../out.rs"],
+            "no file of this project",
+        ),
+        (&["T-001", "/etc/hosts"], "no file of this project"),
+        (&["T-001", "..\\out.rs"], "no file of this project"),
+        (&["T-004", "src/a.rs"], "T-004.json cannot be read"),
+    ] {
+        let (works, said) = files(args);
+        assert!(!works && said.contains(why), "{args:?}: {said}");
+    }
+    assert_eq!(named("T-001"), ["src/a.rs", "docs/"]);
+
+    // A task that an agent has claimed keeps what is reserved.
+    world.claim("T-001");
+    let (works, said) = files(&["T-001", "src/b.rs"]);
+    assert!(!works && said.contains("somebody works on T-001"), "{said}");
+    assert_eq!(named("T-001"), ["src/a.rs", "docs/"]);
+    assert!(
+        world
+            .run(&["sync", "--give-back", "T-001"])
+            .status
+            .success()
+    );
+
+    // And the two do not run at the same time any more.
+    let output = world.run(&["start", "--i-accept-subscription-risk"]);
+    let marks = std::fs::read_to_string(world.root.path().join("marks")).unwrap();
+    assert!(!marks.contains("OVERLAP"), "{marks}");
+    assert_eq!(
+        marks.matches("end").count(),
+        2,
+        "{marks}: {}",
+        crate::said(&output)
+    );
 }

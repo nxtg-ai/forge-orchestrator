@@ -27,6 +27,8 @@ pub mod start;
 pub mod status;
 /// State reconciliation — update summaries, render adapter configs, check governance.
 pub mod sync;
+/// One task — which files it works on.
+pub mod task;
 /// Interactive UAT — capture user acceptance findings via TUI or inline.
 pub mod uat;
 /// Uninstall Forge — remove binary and optionally project data.
@@ -88,6 +90,12 @@ pub enum Commands {
         /// which tasks are new
         #[arg(long, requires = "generate")]
         add: bool,
+    },
+
+    /// Change one task
+    Task {
+        #[command(subcommand)]
+        verb: TaskVerb,
     },
 
     /// Show orchestration status — task board, agent activity, governance
@@ -230,6 +238,19 @@ pub enum Commands {
         /// Value to set
         #[arg()]
         value: Option<String>,
+    },
+}
+
+/// `forge task` verbs.
+#[derive(Subcommand, Debug)]
+pub enum TaskVerb {
+    /// Name the files a task works on, so that no other running task has one of them. Without files:
+    /// show them
+    Files {
+        /// The task, such as T-001
+        task: String,
+        /// Files or folders, as seen from the project's folder. They replace those named before
+        files: Vec<String>,
     },
 }
 
