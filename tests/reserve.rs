@@ -348,7 +348,9 @@ fn a_claim_keeps_every_other_way_out() {
 fn forge_start_ends_too_when_only_a_claim_is_in_the_way() {
     let world = World::with_overlap();
     world.claim("T-001");
+    let begin = Instant::now();
     let output = world.run(&["start", "--i-accept-subscription-risk"]);
+    assert!(begin.elapsed() > Duration::from_secs(4), "it waited");
     let said = said(&output);
     assert_eq!(output.status.code(), Some(3), "{said}");
     assert!(said.contains("forge sync --give-back T-001"), "{said}");

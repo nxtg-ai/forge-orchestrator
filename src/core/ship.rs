@@ -207,11 +207,14 @@ pub fn clean_state(forge_dir: &Path) -> anyhow::Result<()> {
 
     // Clear remaining task files (should already be archived)
     let tasks_dir = forge_dir.join("tasks");
-    if tasks_dir.exists() {
-        for entry in std::fs::read_dir(&tasks_dir)?.flatten() {
-            std::fs::remove_file(entry.path()).ok();
+    state_mgr.while_nobody_works(|| {
+        if tasks_dir.exists() {
+            for entry in std::fs::read_dir(&tasks_dir)?.flatten() {
+                std::fs::remove_file(entry.path()).ok();
+            }
         }
-    }
+        Ok(())
+    })?;
 
     // Log cycle complete
     let event_logger = EventLogger::new(forge_dir);

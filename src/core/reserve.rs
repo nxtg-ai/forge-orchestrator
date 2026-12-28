@@ -12,6 +12,7 @@ use std::fs::{File, OpenOptions, TryLockError};
 use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 /// What came of an attempt to start a task.
@@ -30,10 +31,14 @@ pub enum Reserved {
 #[derive(Debug)]
 pub struct Running {
     name: String,
+    path: PathBuf,
     /// Holds the system lock for as long as it is open. The file stays when this ends: an agent may
     /// have it open still. The next forge removes it.
     file: File,
 }
+
+/// System locks were seen not to work, see [`say_no_system_locks`].
+static NO_LOCKS: AtomicBool = AtomicBool::new(false);
 
 /// The names of this process, which needs no system lock to know that it runs.
 static OURS: Mutex<Vec<String>> = Mutex::new(Vec::new());
@@ -45,6 +50,9 @@ fn ours() -> std::sync::MutexGuard<'static, Vec<String>> {
 impl Drop for Running {
     fn drop(&mut self) {
         ours().retain(|name| *name != self.name);
+        if NO_LOCKS.load(Ordering::Relaxed) {
+            std::fs::remove_file(&self.path).ok(); // nothing else says that it ended
+        }
     }
 }
 
@@ -91,10 +99,12 @@ fn keeps_out(path: &Path) -> bool {
 /// Say once that system locks do not work here, instead of acting as if they did.
 fn say_no_system_locks(why: &str) {
     static SAID: OnceLock<()> = OnceLock::new();
+    NO_LOCKS.store(true, Ordering::Relaxed);
     SAID.get_or_init(|| {
         eprintln!(
             "forge: this folder has no system file locks ({why}). Tasks of this one forge are \
-             still kept apart. Do not start a second forge or an MCP client in this project."
+             still kept apart. Do not start a second forge or an MCP client in this project. After a \
+             crash, delete .forge/running so that the tasks it had can start again."
         );
     });
 }
@@ -134,12 +144,13 @@ impl Running {
             }
         }
         let name = format!("forge-{}", uuid::Uuid::new_v4());
-        let file = open(&dir.join(&name))?;
+        let path = dir.join(&name);
+        let file = open(&path)?;
         if let Err(e) = file.try_lock() {
             say_no_system_locks(&e.to_string());
         }
         ours().push(name.clone());
-        Ok(Self { name, file })
+        Ok(Self { name, path, file })
     }
 
     /// Let an agent hold the lock too. When forge alone dies, its files stay reserved until the agent
@@ -178,7 +189,8 @@ fn is_running(forge_dir: &Path, name: &str) -> bool {
     }
     match File::open(&path) {
         Ok(file) => match file.try_lock() {
-            Ok(()) => false,
+            // Without system locks this says nothing. Then a forge ended when its file is gone.
+            Ok(()) => NO_LOCKS.load(Ordering::Relaxed),
             Err(TryLockError::WouldBlock) => true,
             // No system locks here. Better wait for a forge that is gone than disturb one that is not.
             Err(TryLockError::Error(_)) => true,
@@ -196,6 +208,13 @@ pub(super) fn is_live(forge_dir: &Path, lock: &FileLock, status: Option<&TaskSta
         // An older forge writes no holder. As before, its task does not outlive the next start.
         None => status == Some(&TaskStatus::Assigned),
     }
+}
+
+/// The task with exactly this id. On a disk that ignores letter case, `t-001` opens the file of T-001.
+fn task_named(tasks: &TaskManager, task_id: &str) -> anyhow::Result<Task> {
+    let task = tasks.get_task(task_id)?;
+    anyhow::ensure!(task.id == task_id, "there is no task {}", shown(task_id));
+    Ok(task)
 }
 
 impl StateManager {
@@ -220,9 +239,7 @@ impl StateManager {
     ) -> anyhow::Result<Reserved> {
         let _exclusive = exclusive(&self.forge_dir)?;
         let tasks = TaskManager::new(&self.forge_dir);
-        let mut task = tasks.get_task(task_id)?;
-        // On a disk that ignores letter case, `t-001` opens the file of T-001.
-        anyhow::ensure!(task.id == task_id, "there is no task {}", shown(task_id));
+        let mut task = task_named(&tasks, task_id)?;
         let mut state = self.load()?;
         self.drop_dead(&mut state, &tasks);
 
@@ -444,7 +461,7 @@ impl StateManager {
     pub fn give_back(&self, task_id: &str) -> anyhow::Result<()> {
         let _exclusive = exclusive(&self.forge_dir)?;
         let tasks = TaskManager::new(&self.forge_dir);
-        let mut task = tasks.get_task(task_id)?;
+        let mut task = task_named(&tasks, task_id)?;
         let mut state = self.load()?;
         anyhow::ensure!(
             matches!(task.status, TaskStatus::InProgress | TaskStatus::Assigned),
@@ -494,7 +511,6 @@ fn parts(root: &Path, file: &str) -> Vec<String> {
     let file = file.trim().replace('\\', "/");
     let end = file.find(['*', '?', '{']).unwrap_or(file.len());
     let plain = match file[..end].rfind('/') {
-        _ if root.join(&file).exists() => &file,
         Some(slash) if end < file.len() => &file[..slash],
         None if end < file.len() => "",
         _ => &file,

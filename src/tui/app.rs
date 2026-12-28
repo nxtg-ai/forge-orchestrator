@@ -147,9 +147,12 @@ pub struct App {
     /// What each waiting task waits for, as it was said, and when it last asked.
     waits: HashMap<String, (String, Instant)>,
     /// The agents without a terminal of their own, to stop one that is tried again.
-    piped: HashMap<String, tokio::task::AbortHandle>,
-    /// Tasks to try again, since when. What the old try still reports is not about the new one.
-    retrying: HashMap<String, Instant>,
+    /// Each has the name of its start, empty once that start no longer counts.
+    piped: HashMap<String, (String, tokio::task::AbortHandle)>,
+    /// The name each agent program was started with, and the task it was started for.
+    pty_started: HashMap<AgentType, (String, Option<String>)>,
+    /// Agent programs of an old try, until they have ended.
+    ending: Vec<(String, PtySession)>,
     last_recovery: Instant,
     /// Maps agent type to the task ID it's currently running
     pub agent_running_task: HashMap<AgentType, String>,
@@ -253,7 +256,8 @@ impl App {
             running_forge: None,
             waits: HashMap::new(),
             piped: HashMap::new(),
-            retrying: HashMap::new(),
+            pty_started: HashMap::new(),
+            ending: Vec::new(),
             last_recovery: Instant::now(),
             agent_running_task: HashMap::new(),
             selected_index: 0,
@@ -463,7 +467,7 @@ impl App {
         let waits = match state_mgr.reserve(&task.id, agent, self.running_forge.as_ref(), false) {
             Ok(Reserved::Yes(_)) => {
                 self.waits.remove(&task.id);
-                self.retrying.remove(&task.id);
+                self.ending.retain(|(id, _)| *id != task.id);
                 return true;
             }
             Ok(Reserved::Held(held)) => format!("waits for {}", waits_for(&held)),
@@ -490,36 +494,43 @@ impl App {
             .flatten()
     }
 
-    /// Whether the old try of a task may still work, or still has something to report.
+    /// Whether the agent of an old try may still work.
     fn old_try_goes_on(&self, task_id: &str) -> bool {
-        self.retrying.get(task_id).is_some_and(|since| {
-            since.elapsed() < Duration::from_secs(1)
-                || self
-                    .piped
-                    .get(task_id)
-                    .is_some_and(|old| !old.is_finished())
-        })
+        let piped = self.piped.get(task_id);
+        piped.is_some_and(|(start, old)| start.is_empty() && !old.is_finished())
+            || self
+                .ending
+                .iter()
+                .any(|(id, old)| id == task_id && !old.ended())
     }
 
-    /// The task a report from an agent is about. `None` when it is about nothing that runs.
-    fn reported_task(&mut self, task_id: String, agent: &AgentType) -> Option<String> {
-        if self.retrying.contains_key(&task_id) {
-            return None;
+    /// The task a report from an agent is about, and whether the agent did it. `None` when the report
+    /// is about an older start, or about an agent program without a task.
+    fn reported_task(&mut self, id: String, agent: &AgentType, ok: bool) -> Option<(String, bool)> {
+        if id.starts_with("piped-") {
+            let mut starts = self.piped.iter();
+            let (task_id, _) = starts.find(|(_, (start, _))| *start == id)?;
+            return Some((task_id.clone(), ok));
         }
-        if !self.pty_mode || self.running_task_ids.contains(&task_id) {
-            return Some(task_id);
+        if !id.starts_with("pty-") {
+            return Some((id, ok));
         }
-        // An agent program ended. It reports the name it was started with, not the task it has now.
-        let newer = self.pty_sessions.get_mut(agent);
-        if newer.is_some_and(|session| session.try_wait().is_none()) {
-            return None;
+        // The agent program ended.
+        let first = match self.pty_started.get(agent) {
+            Some((start, first)) if *start == id => first.clone(),
+            _ => return None,
+        };
+        if let Some(task_id) = self.agent_running_task.get(agent).cloned() {
+            // Its end is an answer only to the task it was started for.
+            let ok = ok && first.as_ref() == Some(&task_id);
+            return Some((task_id, ok));
         }
-        Some(
-            self.agent_running_task
-                .get(agent)
-                .cloned()
-                .unwrap_or(task_id),
-        )
+        self.pty_sessions.remove(agent);
+        if self.attached_pane.is_some() && self.attached_pane == agent_pane_index(agent) {
+            self.attached_pane = None;
+        }
+        self.push_event(&format!("{agent} TUI closed"));
+        None
     }
 
     pub fn handle_agent_event(
@@ -585,7 +596,7 @@ impl App {
                 success,
                 exit_code,
             } => {
-                let Some(task_id) = self.reported_task(task_id, &agent) else {
+                let Some((task_id, success)) = self.reported_task(task_id, &agent, success) else {
                     return Ok(());
                 };
                 self.piped.remove(&task_id);
@@ -829,7 +840,7 @@ impl App {
                 agent,
                 message,
             } => {
-                let Some(task_id) = self.reported_task(task_id, &agent) else {
+                let Some((task_id, _)) = self.reported_task(task_id, &agent, false) else {
                     return Ok(());
                 };
                 self.piped.remove(&task_id);
@@ -1765,8 +1776,8 @@ impl App {
                     return;
                 }
                 // The old try ends first. Until the new one starts, the files stay reserved.
-                self.retrying.insert(task_id.clone(), Instant::now());
-                if let Some(old) = self.piped.get(&task_id) {
+                if let Some((start, old)) = self.piped.get_mut(&task_id) {
+                    start.clear();
                     old.abort();
                 }
                 let agents: Vec<AgentType> = self
@@ -1780,6 +1791,7 @@ impl App {
                     self.awaiting_completion.remove(&agent);
                     if let Some(mut session) = self.pty_sessions.remove(&agent) {
                         session.kill();
+                        self.ending.push((task_id.clone(), session));
                     }
                 }
                 let task_mgr = TaskManager::new(&self.forge_dir);
@@ -2083,7 +2095,12 @@ impl App {
                     path.file_name().unwrap_or_default().to_string_lossy()
                 ));
             }
-            Err(e) => self.push_event(&format!("SHIP: Archive error: {e}")),
+            Err(e) => {
+                // The records are still needed: cleaning would delete them.
+                self.push_event(&format!("SHIP: not archived, nothing cleaned: {e}"));
+                self.reload_tasks().ok();
+                return;
+            }
         }
 
         // Clean state
@@ -2365,7 +2382,9 @@ impl App {
         };
 
         // Use a placeholder task_id for the PTY reader thread
-        let placeholder_id = format!("idle-{agent}");
+        let placeholder_id = format!("pty-{}", uuid::Uuid::new_v4());
+        self.pty_started
+            .insert(agent.clone(), (placeholder_id.clone(), None));
 
         match PtySession::spawn(
             pty_cmd,
@@ -2456,11 +2475,14 @@ impl App {
             pixel_height: 0,
         };
 
+        let start = format!("pty-{}", uuid::Uuid::new_v4());
+        self.pty_started
+            .insert(agent.clone(), (start.clone(), Some(task.id.clone())));
         match PtySession::spawn(
             pty_cmd,
             size,
             tx.clone(),
-            task.id.clone(),
+            start,
             agent.clone(),
             OUTPUT_BUFFER_CAP,
         ) {
@@ -2569,7 +2591,8 @@ impl App {
             Ok(mut child) => {
                 let task_id = task.id.clone();
                 let task_id2 = task.id.clone();
-                let task_id3 = task.id.clone();
+                let start = format!("piped-{}", uuid::Uuid::new_v4());
+                let task_id3 = start.clone();
                 let agent2 = agent.clone();
                 let agent3 = agent.clone();
                 let tx2 = tx.clone();
@@ -2615,7 +2638,8 @@ impl App {
                     }
                 });
 
-                self.piped.insert(task.id.clone(), waiting.abort_handle());
+                self.piped
+                    .insert(task.id.clone(), (start, waiting.abort_handle()));
 
                 // The prompt is on its command line.
                 self.agents_worked.store(true, Ordering::Release);
@@ -2661,26 +2685,33 @@ impl App {
 
     pub fn cleanup_running_tasks(&mut self) {
         // DX-024: Kill all active PTY sessions
-        for (_agent, mut session) in self.pty_sessions.drain() {
+        for (agent, mut session) in std::mem::take(&mut self.pty_sessions) {
             session.kill();
+            let task_id = self.agent_running_task.get(&agent).cloned();
+            self.ending.push((task_id.unwrap_or_default(), session));
         }
         if let Some(mut shell) = self.shell_pty.take() {
             shell.kill();
         }
         self.attached_pane = None;
         self.awaiting_completion.clear();
-        // The agents without a terminal: their files are free when they have ended.
-        for agent in self.piped.values() {
+        for (start, agent) in self.piped.values_mut() {
+            start.clear();
             agent.abort();
         }
+        // The files of a task are free when its agent has ended. One that does not end keeps them.
+        let running = std::mem::take(&mut self.running_task_ids);
         let end = Instant::now() + Duration::from_secs(2);
-        while Instant::now() < end && self.piped.values().any(|agent| !agent.is_finished()) {
+        while Instant::now() < end && running.iter().any(|id| self.old_try_goes_on(id)) {
             std::thread::sleep(Duration::from_millis(10));
         }
 
         let event_logger = EventLogger::new(&self.forge_dir);
 
-        for task_id in std::mem::take(&mut self.running_task_ids) {
+        for task_id in running {
+            if self.old_try_goes_on(&task_id) {
+                continue;
+            }
             if self
                 .end(&task_id, |task| task.status = TaskStatus::Pending)
                 .is_some()
@@ -4503,5 +4534,94 @@ mod tests {
         app.handle_key(KeyEvent::from(KeyCode::Char('c')), &tx);
         // Should not cycle — task is InProgress
         assert!(app.events.iter().any(|e| e.contains("can only reassign")));
+    }
+
+    /// A dashboard that has reserved T-001 for claude and counts it as running.
+    fn with_a_running_task() -> (
+        tempfile::TempDir,
+        App,
+        mpsc::UnboundedSender<AgentEvent>,
+        mpsc::UnboundedReceiver<AgentEvent>,
+    ) {
+        let tmp = tempfile::tempdir().unwrap();
+        let forge_dir = tmp.path().join(".forge");
+        let mut task = Task::new("T-001", "Work", "Do it");
+        task.locked_files = vec!["src/a.rs".into()];
+        task.write_json(&forge_dir).unwrap();
+        StateManager::new(&forge_dir)
+            .save(&Default::default())
+            .unwrap();
+        let (mut app, rx, tx) = App::new(forge_dir, tmp.path().to_path_buf(), 3, false);
+        assert!(app.reserve(&task, &AgentType::Claude));
+        app.running_task_ids.insert("T-001".into());
+        app.agent_running_task
+            .insert(AgentType::Claude, "T-001".into());
+        app.reload_tasks().unwrap();
+        (tmp, app, tx, rx)
+    }
+
+    fn ended(id: &str) -> AgentEvent {
+        AgentEvent::Completed {
+            task_id: id.into(),
+            agent: AgentType::Claude,
+            success: true,
+            exit_code: 0,
+        }
+    }
+
+    fn status_of(app: &App) -> TaskStatus {
+        let tasks = TaskManager::new(&app.forge_dir);
+        tasks.get_task("T-001").unwrap().status
+    }
+
+    #[tokio::test]
+    async fn a_late_report_of_an_old_try_does_not_end_the_new_one() {
+        let (_tmp, mut app, tx, _rx) = with_a_running_task();
+        let old = tokio::spawn(std::future::pending::<()>());
+        app.piped
+            .insert("T-001".into(), ("piped-1".into(), old.abort_handle()));
+        app.retry_selected_task(&tx);
+        assert_eq!(status_of(&app), TaskStatus::Pending);
+        assert!(app.old_try_goes_on("T-001"), "asked to stop, not stopped");
+        assert!(old.await.unwrap_err().is_cancelled());
+        assert!(!app.old_try_goes_on("T-001"));
+
+        app.waits.clear();
+        let task = app.tasks[0].clone();
+        assert!(app.reserve(&task, &AgentType::Claude));
+        app.running_task_ids.insert("T-001".into());
+        let new = tokio::spawn(async {});
+        app.piped
+            .insert("T-001".into(), ("piped-2".into(), new.abort_handle()));
+        app.handle_agent_event(ended("piped-1"), &tx).unwrap();
+        assert_eq!(status_of(&app), TaskStatus::InProgress);
+        app.handle_agent_event(ended("piped-2"), &tx).unwrap();
+        assert_eq!(status_of(&app), TaskStatus::Completed);
+    }
+
+    #[test]
+    fn an_agent_program_that_ends_ends_the_task_it_has_and_no_other() {
+        for (first, status) in [
+            (None, TaskStatus::Failed),
+            (Some("T-000"), TaskStatus::Failed),
+            (Some("T-001"), TaskStatus::Completed),
+        ] {
+            let (_tmp, mut app, tx, _rx) = with_a_running_task();
+            app.pty_mode = true;
+            app.pty_started
+                .insert(AgentType::Claude, ("pty-2".into(), first.map(String::from)));
+            app.handle_agent_event(ended("pty-1"), &tx).unwrap();
+            assert_eq!(status_of(&app), TaskStatus::InProgress, "an older program");
+            app.handle_agent_event(ended("pty-2"), &tx).unwrap();
+            assert_eq!(status_of(&app), status, "{first:?}");
+        }
+    }
+
+    #[test]
+    fn a_ship_phase_that_cannot_archive_deletes_nothing() {
+        let (_tmp, mut app, _tx, _rx) = with_a_running_task();
+        app.run_ship_phase();
+        assert_eq!(status_of(&app), TaskStatus::InProgress);
+        assert!(app.events.iter().any(|e| e.contains("nothing cleaned")));
     }
 }

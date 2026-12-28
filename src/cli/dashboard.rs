@@ -92,78 +92,83 @@ pub async fn execute(
     // Main loop — priority drain pattern (DX-026):
     // Keys are drained first to prevent starvation under heavy agent output.
     let mut interval = tokio::time::interval(tokio::time::Duration::from_millis(50));
-    loop {
-        terminal.draw(|f| ui::render(f, &app))?;
+    let ran: anyhow::Result<()> = async {
+        loop {
+            terminal.draw(|f| ui::render(f, &app))?;
 
-        // 1. PRIORITY: Drain ALL pending key/tick events first
-        while let Ok(tui_event) = tui_rx.try_recv() {
-            match tui_event {
-                TuiEvent::Key(key) => {
-                    if key.kind == KeyEventKind::Press {
-                        app.handle_key(key, &agent_tx);
-                        if app.should_quit {
-                            break;
-                        }
-                    }
-                }
-                TuiEvent::Tick => {
-                    app.handle_tick(&agent_tx)?;
-                }
-                TuiEvent::Resize(cols, rows) => {
-                    app.handle_resize(cols, rows);
-                }
-            }
-        }
-        if app.should_quit {
-            break;
-        }
-
-        // 2. Then drain pending agent events (batch up to 50 per frame to stay responsive)
-        let mut agent_count = 0;
-        while let Ok(agent_event) = agent_rx.try_recv() {
-            app.handle_agent_event(agent_event, &agent_tx)?;
-            agent_count += 1;
-            if agent_count >= 50 {
-                break;
-            }
-        }
-
-        // 3. If nothing was ready, wait for the next event with a short timeout
-        //    This prevents busy-spinning when idle
-        if agent_count == 0 {
-            tokio::select! {
-                Some(tui_event) = tui_rx.recv() => {
-                    match tui_event {
-                        TuiEvent::Key(key) => {
-                            if key.kind == KeyEventKind::Press {
-                                app.handle_key(key, &agent_tx);
+            // 1. PRIORITY: Drain ALL pending key/tick events first
+            while let Ok(tui_event) = tui_rx.try_recv() {
+                match tui_event {
+                    TuiEvent::Key(key) => {
+                        if key.kind == KeyEventKind::Press {
+                            app.handle_key(key, &agent_tx);
+                            if app.should_quit {
+                                break;
                             }
                         }
-                        TuiEvent::Tick => {
-                            app.handle_tick(&agent_tx)?;
-                        }
-                        TuiEvent::Resize(cols, rows) => {
-                            app.handle_resize(cols, rows);
-                        }
+                    }
+                    TuiEvent::Tick => {
+                        app.handle_tick(&agent_tx)?;
+                    }
+                    TuiEvent::Resize(cols, rows) => {
+                        app.handle_resize(cols, rows);
                     }
                 }
-                Some(agent_event) = agent_rx.recv() => {
-                    app.handle_agent_event(agent_event, &agent_tx)?;
+            }
+            if app.should_quit {
+                break;
+            }
+
+            // 2. Then drain pending agent events (batch up to 50 per frame to stay responsive)
+            let mut agent_count = 0;
+            while let Ok(agent_event) = agent_rx.try_recv() {
+                app.handle_agent_event(agent_event, &agent_tx)?;
+                agent_count += 1;
+                if agent_count >= 50 {
+                    break;
                 }
-                _ = interval.tick() => {
-                    // Periodic tick to keep UI refreshed even when idle
+            }
+
+            // 3. If nothing was ready, wait for the next event with a short timeout
+            //    This prevents busy-spinning when idle
+            if agent_count == 0 {
+                tokio::select! {
+                    Some(tui_event) = tui_rx.recv() => {
+                        match tui_event {
+                            TuiEvent::Key(key) => {
+                                if key.kind == KeyEventKind::Press {
+                                    app.handle_key(key, &agent_tx);
+                                }
+                            }
+                            TuiEvent::Tick => {
+                                app.handle_tick(&agent_tx)?;
+                            }
+                            TuiEvent::Resize(cols, rows) => {
+                                app.handle_resize(cols, rows);
+                            }
+                        }
+                    }
+                    Some(agent_event) = agent_rx.recv() => {
+                        app.handle_agent_event(agent_event, &agent_tx)?;
+                    }
+                    _ = interval.tick() => {
+                        // Periodic tick to keep UI refreshed even when idle
+                    }
                 }
             }
         }
+        Ok(())
     }
+    .await;
 
-    // DX-021 Part 1: Reset running tasks back to pending before exit
+    // DX-021 Part 1: Reset running tasks back to pending before exit, also after an error
     app.cleanup_running_tasks();
 
     // Cleanup: restore terminal
     disable_raw_mode()?;
     execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
     terminal.show_cursor()?;
+    ran?;
 
     // Print summary
     let completed = app

@@ -424,7 +424,8 @@ pub async fn execute_all(
                 Reserved::Held(held) => {
                     let waits = reserve::waits_for(&held);
                     if said.get(&task.id) != Some(&waits) {
-                        println!("  {} {} waits for {waits}", "⏳".yellow(), task.id);
+                        let id = reserve::shown(&task.id);
+                        println!("  {} {id} waits for {waits}", "⏳".yellow());
                         said.insert(task.id.clone(), waits);
                     }
                     held_by.extend(held);

@@ -636,7 +636,8 @@ async fn run_agent_loop(
         };
         for (task_id, waits) in next.waiting {
             if said.get(&task_id) != Some(&waits) {
-                println!("  {tag} {} {task_id} waits for {waits}", "⏳".yellow());
+                let id = reserve::shown(&task_id);
+                println!("  {tag} {} {id} waits for {waits}", "⏳".yellow());
                 said.insert(task_id, waits);
             }
         }
@@ -677,6 +678,8 @@ async fn run_agent_loop(
                 // Smart timeout: only give up if NO progress is being made globally.
                 let total_finished =
                     stats.completed.load(Ordering::Relaxed) + stats.failed.load(Ordering::Relaxed);
+                let locks = StateManager::new(forge_dir).load()?.active_locks;
+                let forge_works = locks.values().any(|lock| lock.holder.is_some());
                 let claimed: Vec<&Task> = tasks
                     .iter()
                     .filter(|t| t.status == TaskStatus::Assigned)
@@ -689,6 +692,9 @@ async fn run_agent_loop(
 
                 if tasks.iter().any(|t| t.status == TaskStatus::InProgress) {
                     // Someone is actively working
+                    idle_since = None;
+                } else if forge_works {
+                    // An agent reported its task as done and works on: its files are not free yet.
                     idle_since = None;
                 } else if total_finished >= stats.total {
                     // Everything is either done or failed — nothing left to unblock us
@@ -1116,14 +1122,17 @@ fn complete_task(
         t.completed_by_source = Some(CompletedBySource::Engine);
     })?;
 
-    event_logger.log(
-        &ForgeEvent::new(
-            EventType::TaskCompleted,
-            format!("Task {} completed by {agent}", task.id),
+    // The task is done and its files are free, with or without a log entry.
+    event_logger
+        .log(
+            &ForgeEvent::new(
+                EventType::TaskCompleted,
+                format!("Task {} completed by {agent}", task.id),
+            )
+            .with_task(&task.id)
+            .with_agent(agent.clone()),
         )
-        .with_task(&task.id)
-        .with_agent(agent.clone()),
-    )?;
+        .ok();
 
     Ok(())
 }
