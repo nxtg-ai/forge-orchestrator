@@ -275,20 +275,35 @@ if [[ "$FAILED" -ne 0 ]]; then
 fi
 
 # Every recorded hook is verified non-forge. Remove the shim, then backup, then journal LAST.
-# Only our own shim is removed: a program that somebody has put there stays. What stood there before the
-# adoption comes back.
-if [[ -f "$SHIM" && ! -L "$SHIM" ]] && head -n 2 "$SHIM" | grep -qa '^# forge pod adoption shim'; then
+# Only our own shim is removed: a program that somebody has put there stays. What this adoption had put
+# aside comes back. The same rules as in the binary: our script is known by its second line; what cannot be
+# read can be either, so nothing is cleared; a link to our script was left by a forge up to v1.9.1.
+is_our_shim() { LC_ALL=C sed -n '2{p;q;}' "$1" | grep -qa '^# forge pod adoption shim'; }
+SHIM_SAID="no shim was there"
+if [[ -L "$SHIM" && -f "$SHIM" && -r "$SHIM" ]] && is_our_shim "$SHIM"; then
   rm -f "$SHIM"
+  SHIM_SAID="the link to an old shim removed, the file behind it stays"
+elif [[ -f "$SHIM" && ! -L "$SHIM" && ! -r "$SHIM" ]]; then
+  echo "forge-pod-unadopt: FAIL — $SHIM cannot be read, so it may be the shim; make it readable or move it away, then run this again. Journal (frozen 'unadopting') and backup preserved" >&2
+  exit 1
+elif [[ -f "$SHIM" && ! -L "$SHIM" ]] && is_our_shim "$SHIM"; then
+  rm -f "$SHIM"
+  SHIM_SAID="shim removed"
+elif [[ -e "$SHIM" || -L "$SHIM" ]]; then
+  SHIM_SAID="$SHIM is not forge's and stays"
 fi
 KEPT="$SHIM.before-forge"
-if [[ -e "$KEPT" || -L "$KEPT" ]]; then
+KEPT_RECORD="$STATE_HOME/pod-adoption.kept"
+if [[ -e "$KEPT_RECORD" ]] && [[ -e "$KEPT" || -L "$KEPT" ]]; then
   if [[ -e "$SHIM" || -L "$SHIM" ]]; then
-    echo "forge-pod-unadopt: $SHIM is not forge's, so it stays, and $KEPT stays beside it"
+    SHIM_SAID="$SHIM_SAID, $KEPT stays beside it"
   else
     mv "$KEPT" "$SHIM"
+    SHIM_SAID="$SHIM_SAID, what was there before is back"
   fi
 fi
+rm -f "$KEPT_RECORD"
 rm -f "$HOOKS"
 rm -f "$JOURNAL"
 
-echo "forge-pod-unadopt: rolled back — every recorded cosmux hook restored (verified), shim removed, journal cleared"
+echo "forge-pod-unadopt: rolled back — every recorded cosmux hook restored (verified), $SHIM_SAID, journal cleared"

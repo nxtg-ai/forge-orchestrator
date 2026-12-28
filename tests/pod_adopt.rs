@@ -395,6 +395,53 @@ fn forge_unadopt_is_equivalent_to_the_script() {
     assert!(!w.shim.exists());
 }
 
+/// A file's text, also when its permissions keep the user from reading it. They stay.
+fn text_of(path: &Path) -> String {
+    use std::os::unix::fs::PermissionsExt;
+    let before = std::fs::metadata(path).unwrap().permissions();
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let text = std::fs::read_to_string(path).unwrap();
+    std::fs::set_permissions(path, before).unwrap();
+    text
+}
+
+const OWN: &str = "#!/bin/sh\necho my own cosmux\n";
+
+impl World {
+    /// A cosmux of the user's where the shim goes.
+    fn put_own(&self, text: &str, mode: u32) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::create_dir_all(self.shim.parent().unwrap()).unwrap();
+        std::fs::remove_file(&self.shim).ok();
+        std::fs::write(&self.shim, text).unwrap();
+        std::fs::set_permissions(&self.shim, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    fn kept(&self) -> PathBuf {
+        self.shim.with_file_name("cosmux.before-forge")
+    }
+
+    /// Both ways back, and what they say.
+    fn roll_back(&self, by_script: bool) -> (bool, String) {
+        if !by_script {
+            let (code, out, err) = self.forge(&["unadopt"]);
+            return (code == 0, out + &err);
+        }
+        let out = Command::new("bash")
+            .arg(self.unadopt_script())
+            .env("FORGE_POD_TMUX_SOCKET", &self.socket)
+            .env("FORGE_POD_JOURNAL_DIR", &self.journal_dir)
+            .env("FORGE_POD_SHIM_PATH", &self.shim)
+            .output()
+            .expect("run unadopt script");
+        let said = [out.stdout, out.stderr].concat();
+        (
+            out.status.success(),
+            String::from_utf8_lossy(&said).into_owned(),
+        )
+    }
+}
+
 /// cosmux itself, a script or a link of the user's stands where the shim goes. It waits beside it and
 /// comes back byte for byte, whichever way the adoption is rolled back.
 #[test]
@@ -404,77 +451,200 @@ fn a_cosmux_that_was_there_comes_back() {
         return;
     }
     use std::os::unix::fs::{PermissionsExt, symlink};
-    let own = "#!/bin/sh\necho my own cosmux\n";
-    for (tag, link, mode, by_script) in [
-        ("own-run", false, 0o755, false),
-        ("own-plain", false, 0o644, true),
-        ("own-link", true, 0o755, true),
-        ("own-link2", true, 0o644, false),
+    for (tag, link, mode) in [
+        ("run", false, 0o755),
+        ("plain", false, 0o644),
+        // A program that can be started and not read.
+        ("unread", false, 0o111),
+        ("link", true, 0o644),
     ] {
-        let w = World::new(tag);
-        w.make_session_with_cosmux_hooks("solo", false);
-        std::fs::create_dir_all(w.shim.parent().unwrap()).unwrap();
-        let file = match link {
-            true => w.root.join("real-cosmux"),
-            false => w.shim.clone(),
-        };
-        std::fs::write(&file, own).unwrap();
-        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(mode)).unwrap();
-        if link {
-            symlink(&file, &w.shim).unwrap();
-        }
-        let kept = w.shim.with_file_name("cosmux.before-forge");
+        for by_script in [false, true] {
+            let w = World::new(&format!("own-{tag}-{by_script}"));
+            w.make_session_with_cosmux_hooks("solo", false);
+            w.put_own(OWN, mode);
+            if link {
+                let real = w.root.join("real-cosmux");
+                std::fs::rename(&w.shim, &real).unwrap();
+                symlink(&real, &w.shim).unwrap();
+            }
 
-        let (code, out, err) = w.forge(&["adopt"]);
-        assert_eq!(code, 0, "{tag}: {out}{err}");
-        assert!(out.contains("cosmux.before-forge"), "{tag}: {out}");
-        assert_eq!(std::fs::read_to_string(&kept).unwrap(), own, "{tag}");
-        let shim = std::fs::read_to_string(&w.shim).unwrap();
-        assert!(shim.contains("forge pod adoption shim"), "{tag}: {shim}");
-        assert!(w.shim_present_and_exec() && !w.shim.is_symlink(), "{tag}");
+            let (code, out, err) = w.forge(&["adopt"]);
+            assert_eq!(code, 0, "{tag}: {out}{err}");
+            assert!(out.contains("cosmux.before-forge"), "{tag}: {out}");
+            assert_eq!(text_of(&w.kept()), OWN, "{tag}");
+            let shim = std::fs::read_to_string(&w.shim).unwrap();
+            assert!(shim.contains("forge pod adoption shim"), "{tag}: {shim}");
+            assert!(w.shim_present_and_exec() && !w.shim.is_symlink(), "{tag}");
 
-        match by_script {
-            true => assert!(w.run_script(&w.socket).success(), "{tag}"),
-            false => assert_eq!(w.forge(&["unadopt"]).0, 0, "{tag}"),
+            let (works, said) = w.roll_back(by_script);
+            assert!(works, "{tag}: {said}");
+            assert_eq!(text_of(&w.shim), OWN, "{tag}");
+            assert_eq!(w.shim.is_symlink(), link, "{tag}");
+            let now = std::fs::metadata(&w.shim).unwrap().permissions().mode();
+            assert_eq!(now & 0o777, mode, "{tag}");
+            assert!(!w.kept().exists(), "{tag}");
         }
-        assert_eq!(std::fs::read_to_string(&w.shim).unwrap(), own, "{tag}");
-        assert_eq!(w.shim.is_symlink(), link, "{tag}");
-        let now = std::fs::metadata(&w.shim).unwrap().permissions().mode();
-        assert_eq!(now & 0o777, mode, "{tag}");
-        assert!(!kept.exists(), "{tag}");
     }
 }
 
-/// Somebody installs cosmux again while forge has the store: the rollback takes nothing of it away.
+/// Somebody installs cosmux again while forge has the store: the rollback takes nothing of it away. The
+/// older one stays beside it, and a later adoption leaves it there.
 #[test]
 fn a_cosmux_that_came_later_stays() {
     if !tmux_available() {
         eprintln!("SKIP: tmux unavailable");
         return;
     }
-    for (tag, by_script) in [("later-forge", false), ("later-script", true)] {
-        let w = World::new(tag);
+    // forge knows its script by the second line, not by the first.
+    let later = "# forge pod adoption shim\necho a newer cosmux\n";
+    for by_script in [false, true] {
+        let w = World::new(&format!("later-{by_script}"));
         w.make_session_with_cosmux_hooks("solo", false);
-        std::fs::create_dir_all(w.shim.parent().unwrap()).unwrap();
-        std::fs::write(&w.shim, "the old one").unwrap();
-        assert_eq!(w.forge(&["adopt"]).0, 0, "{tag}");
-        std::fs::write(&w.shim, "the new one").unwrap();
-        match by_script {
-            true => assert!(w.run_script(&w.socket).success(), "{tag}"),
-            false => assert_eq!(w.forge(&["unadopt"]).0, 0, "{tag}"),
-        }
-        let kept = w.shim.with_file_name("cosmux.before-forge");
-        assert_eq!(std::fs::read_to_string(&w.shim).unwrap(), "the new one");
-        assert_eq!(std::fs::read_to_string(&kept).unwrap(), "the old one");
+        w.put_own(OWN, 0o755);
+        assert_eq!(w.forge(&["adopt"]).0, 0);
+        w.put_own(later, 0o755);
+        let (works, said) = w.roll_back(by_script);
+        assert!(works && said.contains("stays"), "{said}");
+        assert!(!said.contains("shim removed"), "{said}");
+        assert_eq!(text_of(&w.shim), later);
+        assert_eq!(text_of(&w.kept()), OWN);
 
         // Both places are taken now, so the next adoption stops and touches neither.
         let (code, out, err) = w.forge(&["adopt"]);
-        assert_ne!(code, 0, "{tag}: {out}");
-        assert!(err.contains("Move one of them away"), "{tag}: {err}");
-        assert_eq!(std::fs::read_to_string(&w.shim).unwrap(), "the new one");
-        assert_eq!(std::fs::read_to_string(&kept).unwrap(), "the old one");
-        assert_eq!(w.forge(&["adopt", "--abort"]).0, 0, "{tag}");
-        assert_eq!(std::fs::read_to_string(&w.shim).unwrap(), "the new one");
+        assert_ne!(code, 0, "{out}");
+        assert!(err.contains("Move one of them away"), "{err}");
+        assert_eq!(w.forge(&["adopt", "--abort"]).0, 0);
+        assert_eq!(text_of(&w.shim), later);
+        assert_eq!(text_of(&w.kept()), OWN);
+
+        // The newer one is moved away. This adoption puts nothing aside, so it brings nothing back.
+        std::fs::remove_file(&w.shim).unwrap();
+        assert_eq!(w.forge(&["adopt"]).0, 0);
+        assert!(w.shim_present_and_exec());
+        let (works, said) = w.roll_back(by_script);
+        assert!(works, "{said}");
+        assert!(!w.shim.exists() && text_of(&w.kept()) == OWN);
+    }
+}
+
+/// Up to v1.9.1 the shim was written through a link of the user's. The link leads to forge's script, so
+/// it goes, as it did then.
+#[test]
+fn an_old_link_to_the_shim_goes() {
+    if !tmux_available() {
+        eprintln!("SKIP: tmux unavailable");
+        return;
+    }
+    for by_script in [false, true] {
+        let w = World::new(&format!("oldlink-{by_script}"));
+        w.make_session_with_cosmux_hooks("solo", false);
+        assert_eq!(w.forge(&["adopt"]).0, 0);
+        let behind = w.root.join("notes.sh");
+        std::fs::rename(&w.shim, &behind).unwrap();
+        std::os::unix::fs::symlink(&behind, &w.shim).unwrap();
+        let (works, said) = w.roll_back(by_script);
+        assert!(works && said.contains("file"), "{said}");
+        assert!(!w.shim.is_symlink() && behind.exists(), "{said}");
+    }
+}
+
+/// What cannot be read can be the shim or not. The rollback stops, keeps its records and goes on when
+/// the file can be read.
+#[test]
+fn a_shim_that_cannot_be_read_stops_the_rollback_and_loses_nothing() {
+    if !tmux_available() {
+        eprintln!("SKIP: tmux unavailable");
+        return;
+    }
+    use std::os::unix::fs::PermissionsExt;
+    let mode = |w: &World, mode| {
+        std::fs::set_permissions(&w.shim, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    for by_script in [false, true] {
+        let w = World::new(&format!("unread-{by_script}"));
+        w.make_session_with_cosmux_hooks("solo", false);
+        w.put_own(OWN, 0o755);
+        assert_eq!(w.forge(&["adopt"]).0, 0);
+        mode(&w, 0o111);
+        if std::fs::read(&w.shim).is_ok() {
+            eprintln!("SKIP: this user can read everything");
+            return;
+        }
+        let (works, said) = w.roll_back(by_script);
+        assert!(!works && said.contains("cannot be read"), "{said}");
+        assert!(w.journal_exists() && w.kept().exists());
+        mode(&w, 0o755);
+        let (works, said) = w.roll_back(by_script);
+        assert!(works && !w.journal_exists(), "{said}");
+        assert_eq!(text_of(&w.shim), OWN);
+    }
+}
+
+/// The script rolls the adoption back while forge is in the middle of it. Then forge stops there.
+#[test]
+fn an_adoption_that_was_rolled_back_meanwhile_stops() {
+    if !tmux_available() {
+        eprintln!("SKIP: tmux unavailable");
+        return;
+    }
+    let w = World::new("meanwhile");
+    w.make_session_with_cosmux_hooks("solo", false);
+    w.put_own(OWN, 0o755);
+    std::thread::scope(|scope| {
+        let stop = [("FORGE_POD_ADOPT_FAIL_AT", "shim/after-pending:wait")];
+        let world = &w;
+        let adopt = scope.spawn(move || world.forge_env(&["adopt"], &stop));
+        for _ in 0..500 {
+            if w.journal_dir.join("waits").exists() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let (works, said) = w.roll_back(true);
+        std::fs::write(w.journal_dir.join("go"), "").unwrap();
+        assert!(works, "{said}");
+        let (code, out, err) = adopt.join().unwrap();
+        assert_ne!(code, 0, "{out}{err}");
+        assert!(err.contains("rolled back in the meantime"), "{out}{err}");
+    });
+    assert_eq!(text_of(&w.shim), OWN);
+    assert!(!w.kept().exists() && !w.journal_exists());
+    assert!(w.hook("solo", "pane-died").contains("/usr/bin/cosmux"));
+}
+
+/// An adoption that stops at any point of the shim's step can go on or be rolled back, and the user's
+/// cosmux is there afterwards.
+#[test]
+fn a_crash_around_the_shim_never_loses_the_cosmux_that_was_there() {
+    if !tmux_available() {
+        eprintln!("SKIP: tmux unavailable");
+        return;
+    }
+    for marker in [
+        "shim/before-pending",
+        "shim/after-pending",
+        "shim/after-kept",
+        "shim/after-side-effect",
+        "shim/after-complete",
+    ] {
+        for (resumes, by_script) in [(true, false), (false, false), (false, true)] {
+            let tag = format!("{}-{resumes}-{by_script}", marker.replace('/', "-"));
+            let w = World::new(&format!("own-{tag}"));
+            w.make_session_with_cosmux_hooks("node", false);
+            w.put_own(OWN, 0o755);
+            let stop = [("FORGE_POD_ADOPT_FAIL_AT", marker)];
+            assert_ne!(w.forge_env(&["adopt"], &stop).0, 0, "{tag}");
+            if resumes {
+                let (code, out, err) = w.forge(&["adopt"]);
+                assert_eq!(code, 0, "{tag}: {out}{err}");
+                assert!(w.shim_present_and_exec(), "{tag}");
+                assert_eq!(text_of(&w.kept()), OWN, "{tag}");
+            }
+            let (works, said) = w.roll_back(by_script);
+            assert!(works, "{tag}: {said}");
+            assert_eq!(text_of(&w.shim), OWN, "{tag}: {said}");
+            assert!(!w.kept().exists() && !w.journal_exists(), "{tag}");
+        }
     }
 }
 
