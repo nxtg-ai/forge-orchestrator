@@ -815,11 +815,14 @@ mod tests {
         let dir = scratch_repo("clean");
         // A copy of a file that a person keeps out of git does not come in under its other name.
         std::fs::write(dir.join("CLAUDE.md.before-forge"), "private\n").unwrap();
+        // Nor does the half of one that a stopped forge left behind.
+        std::fs::write(dir.join(".CLAUDE.md.0b1c.forge-tmp"), "priv").unwrap();
+        std::fs::write(dir.join(".a.tmp"), "a person's own\n").unwrap();
         std::fs::write(dir.join("a.txt"), "a\n").unwrap();
         assert_eq!(auto_commit(&dir, "chore: first"), AutoCommit::Committed);
         assert_eq!(commit_count(&dir), 1);
         let files = project_git(&dir).arg("ls-files").output().unwrap();
-        assert_eq!(String::from_utf8_lossy(&files.stdout), "a.txt\n");
+        assert_eq!(String::from_utf8_lossy(&files.stdout), ".a.tmp\na.txt\n");
 
         assert_eq!(
             auto_commit(&dir, "chore: second"),

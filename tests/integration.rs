@@ -833,6 +833,16 @@ fn a_ship_that_is_stopped_while_it_writes_leaves_the_changelog_whole() {
     assert!(said.contains("Login"), "{said}");
     assert!(std::fs::read_to_string(&changelog).unwrap() == text);
     assert!(world.files() == before);
+    // The half file stays behind, and forge's own `git add` leaves it out.
+    let left = std::fs::read_dir(world.0.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .filter(|name| name.starts_with(".CHANGELOG.md."))
+        .collect::<Vec<_>>();
+    assert!(
+        left.len() == 1 && left[0].ends_with(".forge-tmp"),
+        "{left:?}"
+    );
 
     let (works, said) = world.forge(&["ship"]);
     assert!(works, "{said}");

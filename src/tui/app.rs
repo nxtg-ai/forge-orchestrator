@@ -2100,12 +2100,19 @@ impl App {
                         Ok(true) => self.push_event("SHIP: Updated CHANGELOG.md"),
                         Ok(false) => {}
                         Err(e) => {
-                            self.push_event(&format!("SHIP: CHANGELOG.md not updated: {e}"));
+                            // The tasks are still needed, for the next try.
+                            self.push_event(&format!(
+                                "SHIP: CHANGELOG.md not updated, so nothing is archived: {e} Then run `forge ship`."
+                            ));
+                            return;
                         }
                     }
                 }
             }
-            Err(e) => self.push_event(&format!("SHIP: Changelog error: {e}")),
+            Err(e) => {
+                self.push_event(&format!("SHIP: no changelog, nothing archived: {e}"));
+                return;
+            }
         }
 
         // Suggest version bump
@@ -4492,11 +4499,13 @@ mod tests {
         assert!(said.contains("CHANGELOG.md not updated"), "{said}");
         assert!(!said.contains("Updated CHANGELOG.md"), "{said}");
         assert_eq!(std::fs::read(&changelog).unwrap(), b"\xff## old");
+        assert!(project.join(".forge/tasks/T-001.json").exists());
 
         std::fs::remove_file(&changelog).unwrap();
         std::fs::write(tmp.path().join("other.md"), text).unwrap();
         std::os::unix::fs::symlink("../other.md", &changelog).unwrap();
         assert_eq!(ship(), text);
+        assert!(project.join(".forge/tasks/T-001.json").exists());
     }
 
     #[test]
