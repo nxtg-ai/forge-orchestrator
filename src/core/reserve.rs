@@ -2,7 +2,7 @@
 //!
 //! `state.json` holds the reservations (`active_locks`). They change only under a system lock on
 //! `.forge/running/state.lock`, so two processes never both read "free". A forge that runs tasks
-//! holds a lock on a file of its own there, [`Running`]. The system drops it when the process ends,
+//! holds a lock on a file of its own there, `Running`. The system drops it when the process ends,
 //! also after a crash, and what that forge had reserved is free again.
 
 use super::state::{FileLock, ForgeState, StateManager};

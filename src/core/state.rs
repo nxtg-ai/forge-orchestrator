@@ -205,7 +205,7 @@ impl StateManager {
 
     /// Persist the given state. The file locks on disk stay as they are: the caller may have read the
     /// state before another process reserved files. They change through [`StateManager::reserve`],
-    /// [`StateManager::unlock_files`] and [`StateManager::clear_locks`].
+    /// [`StateManager::end`] and [`StateManager::unlock_files`].
     pub fn save(&self, state: &ForgeState) -> anyhow::Result<()> {
         let _exclusive = super::reserve::exclusive(&self.forge_dir)?;
         let mut state = state.clone();
