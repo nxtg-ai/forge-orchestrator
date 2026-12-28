@@ -266,6 +266,12 @@ impl Look {
             .any(|t| self.holds(t).next().is_none())
     }
 
+    /// Whether this is the end: nobody works on a task, and none can start.
+    pub fn is_over(&self) -> bool {
+        let taken = |t: &Task| matches!(t.status, TaskStatus::Assigned | TaskStatus::InProgress);
+        self.locks.is_empty() && !self.tasks.iter().any(taken) && !self.can_start(|_| true)
+    }
+
     /// What keeps the pending ones of these tasks from starting: a task they need, directly or through
     /// others, or one that holds their files. Work that none of them waits for is not counted.
     pub fn in_the_way(&self, these: impl Fn(&Task) -> bool) -> InTheWay {
@@ -1047,6 +1053,7 @@ mod tests {
         state.unlock_files("T-001").unwrap();
         assert!(state.free_finished().unwrap().is_empty());
         assert!(state.while_nobody_works(|| Ok(())).is_err());
+        assert!(!state.look().unwrap().is_over());
         assert!(matches!(ask(&second), Reserved::NotPending(_)));
         assert!(matches!(
             state.reserve("T-002", &claude, Some(&second), false),
@@ -1081,6 +1088,7 @@ mod tests {
         assert!(matches!(got, Reserved::NotPending(_)), "{got:?}");
         assert!(state.free_left_behind().unwrap().is_empty());
         assert!(state.files_of("T-001", vec!["src/b.rs".into()]).is_err());
+        assert!(!state.look().unwrap().is_over());
         state.give_back("T-001").unwrap();
         assert_eq!(tasks.get_task("T-001").unwrap().status, TaskStatus::Pending);
     }

@@ -987,8 +987,13 @@ async fn run_agent_loop(
                 .ok();
         }
 
-        // DX-033: Subscription pacing — random delay between tasks
-        if success && auth_mode == "subscription" {
+        // DX-033: Subscription pacing — random delay between tasks, so not behind the last one
+        let is_over = || {
+            StateManager::new(forge_dir)
+                .look()
+                .map(|look| look.is_over())
+        };
+        if success && auth_mode == "subscription" && !is_over()? {
             let delay =
                 rand::rng().random_range(scheduler.pacing_min_secs..=scheduler.pacing_max_secs);
             println!(
@@ -996,7 +1001,12 @@ async fn run_agent_loop(
                 "⏳".dimmed(),
                 delay,
             );
-            tokio::time::sleep(Duration::from_secs(delay)).await;
+            // The others can come to the end of the plan in the meantime.
+            let next = Instant::now() + Duration::from_secs(delay);
+            while Instant::now() < next && !is_over()? {
+                let left = next - Instant::now();
+                tokio::time::sleep(left.min(Duration::from_secs(1))).await;
+            }
         }
     }
 

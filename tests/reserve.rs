@@ -913,3 +913,52 @@ fn a_command_names_the_files_of_a_task_that_is_there() {
         crate::said(&output)
     );
 }
+
+/// On a subscription an agent pauses between two tasks. Behind the last one there is nothing to wait for.
+#[test]
+fn a_run_ends_with_its_last_task_and_keeps_the_pause_between_two() {
+    let world = World::new();
+    world.task("T-001", "key=a", AgentType::Claude, &[]);
+    world.task("T-002", "key=b", AgentType::Codex, &[]);
+    world.task("T-003", "key=c", AgentType::Codex, &[]);
+    world.task("T-004", "key=fail", AgentType::Codex, &[]);
+    // For the second one of claude something is still at work when the first one ends.
+    world.task("T-005", "key=d", AgentType::Claude, &[]);
+    world.needs("T-005", "T-003");
+    // This one never starts, so nobody waits for it either.
+    world.task("T-006", "key=e", AgentType::Claude, &[]);
+    world.needs("T-006", "T-004");
+    // The other agent ends the plan, while claude pauses again.
+    world.task("T-007", "key=f", AgentType::Codex, &[]);
+    world.needs("T-007", "T-005");
+    let auth = world.run(&["config", "claude.auth", "subscription"]);
+    assert!(auth.status.success());
+    let state_mgr = StateManager::new(world.project.join(".forge"));
+    let mut state = state_mgr.load().unwrap();
+    state.scheduler.pacing_min_secs = 12;
+    state.scheduler.pacing_max_secs = 12;
+    state_mgr.save(&state).unwrap();
+
+    // Each task works for longer than the second between two looks.
+    let start = || {
+        let started = Instant::now();
+        let output = world
+            .command(&["start", "--i-accept-subscription-risk"])
+            .env("WORK", "2.5")
+            .output()
+            .unwrap();
+        (started.elapsed().as_secs(), said(&output))
+    };
+    let (took, text) = start();
+    let marks = world.marks();
+    assert!(marks.ends_with("end T-007\n"), "{marks}: {text}");
+    assert_eq!(world.status("T-006"), TaskStatus::Pending);
+    // 2.5 s, the pause of 12 s, and two more tasks. A second whole pause would make it 29.
+    assert!((19..27).contains(&took), "{took} s: {text}");
+
+    // One task alone: no pause, and no word of one.
+    world.task("T-008", "key=g", AgentType::Claude, &[]);
+    let (took, text) = start();
+    assert_eq!(world.status("T-008"), TaskStatus::Completed, "{text}");
+    assert!(took < 12 && !text.contains("Subscription pacing"), "{text}");
+}
