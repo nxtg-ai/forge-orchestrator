@@ -1,7 +1,7 @@
-use super::ToolAdapter;
-use crate::core::file_name::project_file;
+use super::{ToolAdapter, context_file};
 use crate::core::state::ForgeState;
 use crate::core::task::{AgentType, Task};
+use crate::core::whole_file::write_unless_changed;
 use std::path::Path;
 use std::process::Command;
 
@@ -14,17 +14,9 @@ use std::process::Command;
 /// stored in task files, config keys and MCP arguments; users see "Antigravity CLI (agy)".
 pub struct GeminiAdapter;
 
-impl ToolAdapter for GeminiAdapter {
-    fn name(&self) -> &str {
-        "antigravity"
-    }
-
-    fn render_config(
-        &self,
-        state: &ForgeState,
-        tasks: &[Task],
-        project_root: &Path,
-    ) -> anyhow::Result<()> {
+impl GeminiAdapter {
+    /// What forge tells the tool in `ANTIGRAVITY.md`.
+    pub fn context(&self, state: &ForgeState, tasks: &[Task]) -> String {
         let assigned: Vec<_> = tasks
             .iter()
             .filter(|t| {
@@ -76,8 +68,22 @@ impl ToolAdapter for GeminiAdapter {
         content.push_str("- Do NOT modify files outside your assigned task scope\n");
         content.push_str("- Run tests before marking a task complete\n");
         content.push_str("- Check `.forge/state.json` for current orchestration state\n");
+        content
+    }
+}
 
-        std::fs::write(project_file(project_root, "ANTIGRAVITY.md")?, content)?;
+impl ToolAdapter for GeminiAdapter {
+    fn name(&self) -> &str {
+        "antigravity"
+    }
+
+    fn render_config(
+        &self,
+        state: &ForgeState,
+        tasks: &[Task],
+        project_root: &Path,
+    ) -> anyhow::Result<()> {
+        context_file::write(project_root, "ANTIGRAVITY.md", &self.context(state, tasks))?;
 
         // Only a project the user has allowed: agy starts what a trusted folder asks for.
         if crate::consent::is_allowed(project_root) {
@@ -154,26 +160,57 @@ impl ToolAdapter for GeminiAdapter {
 /// folder-trust dialog (`--dangerously-skip-permissions` does not skip it).
 pub fn trust(project_root: &Path) -> anyhow::Result<()> {
     let home = std::env::var("HOME").unwrap_or_else(|_| "/root".to_string());
-    let settings_path = Path::new(&home)
+    let home = Path::new(&home);
+    // The file is one for all projects, and each can have its own forge.
+    let _exclusive = crate::core::reserve::exclusive(&home.join(".forge"))?;
+    let settings_path = home
         .join(".gemini")
         .join("antigravity-cli")
         .join("settings.json");
     add_trusted_workspace(&settings_path, project_root)
 }
 
-/// Add `workspace` to agy's trusted workspaces at `settings_path`.
+/// Add `workspace` to agy's trusted workspaces at `settings_path`. A file that forge cannot read stays
+/// as it is, and the error says what to add by hand.
 /// Exposed as pub(crate) so tests can inject a tempdir path instead of ~/.gemini/...
 pub(crate) fn add_trusted_workspace(settings_path: &Path, workspace: &Path) -> anyhow::Result<()> {
-    let content = if settings_path.exists() {
-        std::fs::read_to_string(settings_path)?
-    } else {
-        "{}".to_string()
+    let workspace_str = workspace.to_string_lossy().into_owned();
+    let quoted = serde_json::Value::from(workspace_str.as_str()).to_string();
+    let by_hand = |why: &str| {
+        anyhow::anyhow!(
+            "{} stays as it is: {why}. Add {quoted} to the list \"trustedWorkspaces\" there yourself, or \
+             agy asks whether you trust the folder.",
+            settings_path.display()
+        )
     };
 
-    let mut settings: serde_json::Value =
-        serde_json::from_str(&content).unwrap_or(serde_json::Value::Object(Default::default()));
-
-    let workspace_str = workspace.to_string_lossy().into_owned();
+    let before = match std::fs::metadata(settings_path) {
+        Ok(file) if !file.is_file() => return Err(by_hand("it is no file")),
+        Ok(_) => Some(
+            std::fs::read(settings_path)
+                .map_err(|e| by_hand(&format!("forge cannot read it ({e})")))?,
+        ),
+        Err(_) => None,
+    };
+    let content = std::str::from_utf8(before.as_deref().unwrap_or_default())
+        .map_err(|_| by_hand("it is no text"))?;
+    let mut settings: serde_json::Value = match content.trim() {
+        "" => serde_json::json!({}),
+        text => serde_json::from_str(text).unwrap_or_default(),
+    };
+    let list = settings.get("trustedWorkspaces");
+    if !settings.is_object() || list.is_some_and(|list| !list.is_array() && !list.is_null()) {
+        let added = content
+            .split_once("\"trustedWorkspaces\"")
+            .is_some_and(|(_, after)| after.contains(&quoted));
+        if added {
+            return Ok(());
+        }
+        return Err(by_hand(match settings.is_object() {
+            true => "\"trustedWorkspaces\" is no list there",
+            false => "it is not plain JSON, for example because of a comment",
+        }));
+    }
 
     let already_trusted = settings["trustedWorkspaces"]
         .as_array()
@@ -189,7 +226,13 @@ pub(crate) fn add_trusted_workspace(settings_path: &Path, workspace: &Path) -> a
         if let Some(parent) = settings_path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        std::fs::write(settings_path, serde_json::to_string_pretty(&settings)?)?;
+        let new = serde_json::to_string_pretty(&settings)?;
+        // The file may be a link to one that the user keeps elsewhere. The link stays.
+        match settings_path.canonicalize() {
+            Ok(path) => write_unless_changed(&path, new.as_bytes(), before.as_deref())?,
+            Err(_) if settings_path.is_symlink() => std::fs::write(settings_path, new)?,
+            Err(_) => write_unless_changed(settings_path, new.as_bytes(), None)?,
+        }
     }
 
     Ok(())

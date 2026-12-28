@@ -1,13 +1,14 @@
-use crate::adapters::ToolAdapter;
 use crate::adapters::claude::ClaudeAdapter;
 use crate::adapters::codex::CodexAdapter;
-use crate::adapters::gemini::GeminiAdapter;
+use crate::adapters::context_file;
+use crate::adapters::gemini::{self, GeminiAdapter};
 use crate::core::event::{EventLogger, EventType, ForgeEvent};
 use crate::core::file_name::project_file;
 use crate::core::state::{StateManager, TaskSummary};
 use crate::core::task::{AgentType, TaskManager, TaskStatus};
 use colored::Colorize;
 use std::path::Path;
+use std::sync::Mutex;
 
 /// `forge sync --give-back <task>`: a task claimed through MCP that nobody will finish is pending
 /// again and its files are free. Only on the user's word: forge cannot see whether the agent works.
@@ -116,29 +117,42 @@ pub fn execute(project_root: &Path) -> anyhow::Result<()> {
     println!("  {} Rendering adapter configs...", "→".cyan());
     let updated_state = state_mgr.load()?;
 
+    let mut apart: Vec<(&'static str, bool)> = Vec::new();
     for tool in &fresh_tools {
         if !tool.available {
             continue;
         }
-        match tool.agent_type {
-            AgentType::Claude => {
-                let adapter = ClaudeAdapter;
-                adapter.render_config(&updated_state, &tasks, project_root)?;
-                println!("    {} CLAUDE.md updated", "✓".green());
-            }
-            AgentType::Codex => {
-                let adapter = CodexAdapter;
-                adapter.render_config(&updated_state, &tasks, project_root)?;
-                println!("    {} AGENTS.md updated", "✓".green());
-            }
-            AgentType::Gemini => {
-                let adapter = GeminiAdapter;
-                adapter.render_config(&updated_state, &tasks, project_root)?;
-                println!("    {} ANTIGRAVITY.md updated", "✓".green());
-            }
-            AgentType::Any => {}
+        let (name, text) = match tool.agent_type {
+            AgentType::Claude => ("CLAUDE.md", ClaudeAdapter.context(&updated_state, &tasks)),
+            AgentType::Codex => ("AGENTS.md", CodexAdapter.context(&updated_state, &tasks)),
+            AgentType::Gemini => (
+                "ANTIGRAVITY.md",
+                GeminiAdapter.context(&updated_state, &tasks),
+            ),
+            AgentType::Any => continue,
+        };
+        let written = context_file::write(project_root, name, &text)?;
+        if written.apart {
+            println!("    {} {name} is yours and stays as it is", "✓".green());
+            apart.push((name, written.included));
+        } else {
+            println!("    {} {name} updated", "✓".green());
+        }
+        if let Some(copy) = written.copy {
+            println!(
+                "    {} Forge's part could hold words of yours. The file as it was before: {copy}",
+                "!".yellow()
+            );
+        }
+        // Only a project the user has allowed: agy starts what a trusted folder asks for.
+        if tool.agent_type == AgentType::Gemini
+            && crate::consent::is_allowed(project_root)
+            && let Err(e) = gemini::trust(project_root)
+        {
+            println!("    {} {e}", "!".yellow());
         }
     }
+    say_how_to_include(&apart);
 
     // Step 5: Log reconciliation event
     event_logger.log(&ForgeEvent::new(
@@ -153,4 +167,53 @@ pub fn execute(project_root: &Path) -> anyhow::Result<()> {
     println!("{} Sync complete.", "✓".green().bold());
 
     Ok(())
+}
+
+/// Where the tasks for the tools are when a file is the user's own. Once for each file, also when
+/// `forge start` syncs after each round.
+fn say_how_to_include(apart: &[(&'static str, bool)]) {
+    static SAID: Mutex<Vec<&str>> = Mutex::new(Vec::new());
+    let new = not_said(apart, &mut SAID.lock().unwrap_or_else(|e| e.into_inner()));
+    if new.is_empty() {
+        return;
+    }
+    println!(
+        "  {} Forge's list of tasks is in .forge/context/ instead of your {}.",
+        "→".cyan(),
+        new.join(", ")
+    );
+    // agy loads no such file by itself, so there is nothing to add.
+    for name in new.iter().filter(|name| **name != "ANTIGRAVITY.md") {
+        let line = match *name {
+            "CLAUDE.md" => "@.forge/context/CLAUDE.md".to_string(),
+            _ => format!("Read .forge/context/{name} before you start."),
+        };
+        println!("    To have your tool read it, add to {name}: {line}");
+    }
+}
+
+/// The files whose owner has not taken up forge's text and was not told yet.
+fn not_said(apart: &[(&'static str, bool)], said: &mut Vec<&'static str>) -> Vec<&'static str> {
+    let names = apart.iter().filter(|(_, included)| !included);
+    let new: Vec<_> = names
+        .map(|(name, _)| *name)
+        .filter(|name| !said.contains(name))
+        .collect();
+    said.extend(&new);
+    new
+}
+
+#[cfg(test)]
+mod tests {
+    use super::not_said;
+
+    #[test]
+    fn each_file_is_said_once() {
+        let mut said = Vec::new();
+        let round = [("CLAUDE.md", false), ("AGENTS.md", true)];
+        assert_eq!(not_said(&round, &mut said), ["CLAUDE.md"]);
+        assert!(not_said(&round, &mut said).is_empty());
+        let round = [("CLAUDE.md", false), ("AGENTS.md", false)];
+        assert_eq!(not_said(&round, &mut said), ["AGENTS.md"]);
+    }
 }

@@ -1,5 +1,4 @@
-use super::ToolAdapter;
-use crate::core::file_name::project_file;
+use super::{ToolAdapter, context_file};
 use crate::core::state::ForgeState;
 use crate::core::task::{AgentType, Task};
 use std::path::Path;
@@ -129,41 +128,9 @@ impl CodexAdapter {
     }
 }
 
-impl ToolAdapter for CodexAdapter {
-    fn name(&self) -> &str {
-        "codex"
-    }
-
-    /// Extract Codex's `Context NN% left` (context REMAINING → used `100 - left`) only when the FULL
-    /// statusline structural signature is present on a line: the model token (`gpt-`), the middle-dot
-    /// `·` separators, AND both the `Context …% left` and `weekly …% left` gauges co-occurring. A
-    /// bare `Context 5% left` diagnostic has no model token, no separators, and no weekly gauge →
-    /// `None` (n/a) by construction. Case-insensitive.
-    fn parse_ctx_pct(&self, statusline: &str) -> Option<u8> {
-        for line in statusline.lines() {
-            let lower = line.to_lowercase();
-            let has_model = lower.contains("gpt-");
-            let has_separator = line.contains('\u{00b7}'); // middle dot ·
-            let has_context = lower.contains("context") && lower.contains("% left");
-            let has_weekly = lower.contains("weekly");
-            if has_model
-                && has_separator
-                && has_context
-                && has_weekly
-                && let Some(left) = super::pct_after_word_percent(&lower, "context")
-            {
-                return Some(100 - left);
-            }
-        }
-        None
-    }
-
-    fn render_config(
-        &self,
-        state: &ForgeState,
-        tasks: &[Task],
-        project_root: &Path,
-    ) -> anyhow::Result<()> {
+impl CodexAdapter {
+    /// What forge tells the tool in `AGENTS.md`.
+    pub fn context(&self, state: &ForgeState, tasks: &[Task]) -> String {
         let assigned: Vec<_> = tasks
             .iter()
             .filter(|t| {
@@ -213,8 +180,46 @@ impl ToolAdapter for CodexAdapter {
         content.push_str("- Do NOT modify files outside your assigned task scope\n");
         content.push_str("- Run tests before marking a task complete\n");
         content.push_str("- Check `.forge/state.json` for current orchestration state\n");
+        content
+    }
+}
 
-        std::fs::write(project_file(project_root, "AGENTS.md")?, content)?;
+impl ToolAdapter for CodexAdapter {
+    fn name(&self) -> &str {
+        "codex"
+    }
+
+    /// Extract Codex's `Context NN% left` (context REMAINING → used `100 - left`) only when the FULL
+    /// statusline structural signature is present on a line: the model token (`gpt-`), the middle-dot
+    /// `·` separators, AND both the `Context …% left` and `weekly …% left` gauges co-occurring. A
+    /// bare `Context 5% left` diagnostic has no model token, no separators, and no weekly gauge →
+    /// `None` (n/a) by construction. Case-insensitive.
+    fn parse_ctx_pct(&self, statusline: &str) -> Option<u8> {
+        for line in statusline.lines() {
+            let lower = line.to_lowercase();
+            let has_model = lower.contains("gpt-");
+            let has_separator = line.contains('\u{00b7}'); // middle dot ·
+            let has_context = lower.contains("context") && lower.contains("% left");
+            let has_weekly = lower.contains("weekly");
+            if has_model
+                && has_separator
+                && has_context
+                && has_weekly
+                && let Some(left) = super::pct_after_word_percent(&lower, "context")
+            {
+                return Some(100 - left);
+            }
+        }
+        None
+    }
+
+    fn render_config(
+        &self,
+        state: &ForgeState,
+        tasks: &[Task],
+        project_root: &Path,
+    ) -> anyhow::Result<()> {
+        context_file::write(project_root, "AGENTS.md", &self.context(state, tasks))?;
         Ok(())
     }
 

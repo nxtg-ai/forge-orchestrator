@@ -1,5 +1,6 @@
 pub mod claude;
 pub mod codex;
+pub mod context_file;
 pub mod gemini;
 
 use crate::core::state::ForgeState;

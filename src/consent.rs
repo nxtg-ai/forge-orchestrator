@@ -7,7 +7,8 @@
 
 use crate::core::quality_gate::{QualityGate, detect_gates, npm_settings};
 use crate::core::state::{ForgeState, StateManager};
-use crate::core::task::{TaskManager, TaskStatus, write_atomic};
+use crate::core::task::{TaskManager, TaskStatus};
+use crate::core::whole_file::write_atomic;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::io::{IsTerminal, Write};

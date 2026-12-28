@@ -58,7 +58,7 @@ impl Drop for Running {
 }
 
 /// The system lock around one change of `state.json`; dropping it ends it.
-pub(super) struct Exclusive {
+pub(crate) struct Exclusive {
     _file: Option<File>,
 }
 
@@ -110,7 +110,7 @@ fn say_no_system_locks(why: &str) {
     });
 }
 
-pub(super) fn exclusive(forge_dir: &Path) -> anyhow::Result<Exclusive> {
+pub(crate) fn exclusive(forge_dir: &Path) -> anyhow::Result<Exclusive> {
     let path = folder(forge_dir)?.join("state.lock");
     let file = open(&path)?;
     match file.lock() {
