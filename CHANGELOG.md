@@ -13,6 +13,7 @@ Generated from the conventional-commit subjects merged since the last release ta
 
 <!-- changelog:generated unreleased -->
 ### Fixed
+- **plan:** a second plan adds only what is new (#195)
 - **install:** install v1.9.1 by default (#194)
 <!-- changelog:end -->
 
