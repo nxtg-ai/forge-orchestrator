@@ -2,7 +2,7 @@ use crate::adapters::claude::ClaudeAdapter;
 use crate::adapters::codex::CodexAdapter;
 use crate::adapters::gemini::GeminiAdapter;
 use crate::adapters::{ToolAdapter, execute_command_async};
-use crate::cli::run::{EXIT_LEFT_TO_OTHERS, claim_wait};
+use crate::cli::run::{EXIT_LEFT_TO_OTHERS, EXIT_NOT_DONE, claim_wait, exit_code};
 use crate::core::event::{EventLogger, EventType, ForgeEvent};
 use crate::core::file_name::file_in;
 use crate::core::reserve::{self, Reserved, Running};
@@ -11,7 +11,7 @@ use crate::core::task::{AgentType, CompletedBySource, Task, TaskManager, TaskSta
 use crate::detect;
 use colored::Colorize;
 use rand::Rng;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -79,9 +79,10 @@ type ProviderTracker = Arc<Mutex<HashMap<AgentType, ProviderState>>>;
 
 /// CEO Mode: loop `execute()` until all tasks are done or permanently stuck.
 /// Resets failed tasks between passes (treats them as retryable).
-pub async fn execute_loop(project_root: &Path, agent_filter: Option<&str>) -> anyhow::Result<()> {
+pub async fn execute_loop(project_root: &Path, agent_filter: Option<&str>) -> anyhow::Result<i32> {
     let forge_dir = project_root.join(".forge");
     let mut pass = 0u32;
+    let mut asked = None;
     const MAX_PASSES: u32 = 5;
 
     loop {
@@ -97,13 +98,20 @@ pub async fn execute_loop(project_root: &Path, agent_filter: Option<&str>) -> an
             println!();
         }
 
-        if one_pass(project_root, agent_filter).await? {
-            std::process::exit(EXIT_LEFT_TO_OTHERS);
+        let code = one_pass(project_root, agent_filter, &mut asked).await?;
+        let Some(asked) = &asked else {
+            return Ok(code); // it could not even begin
+        };
+        if code == EXIT_LEFT_TO_OTHERS {
+            return Ok(code);
         }
 
         // Check remaining work
         let task_mgr = TaskManager::new(&forge_dir);
-        let tasks = task_mgr.list_tasks()?;
+        let mut tasks = task_mgr.list_tasks()?;
+        if agent_filter.is_some() {
+            tasks.retain(|t| asked.contains(&t.id));
+        }
         let pending = tasks
             .iter()
             .filter(|t| t.status == TaskStatus::Pending || t.status == TaskStatus::Blocked)
@@ -119,7 +127,7 @@ pub async fn execute_loop(project_root: &Path, agent_filter: Option<&str>) -> an
                 "\n  {} CEO Mode: All tasks complete. Ship it.",
                 "✓".green().bold()
             );
-            break;
+            return Ok(0);
         }
 
         if pass >= MAX_PASSES {
@@ -129,7 +137,7 @@ pub async fn execute_loop(project_root: &Path, agent_filter: Option<&str>) -> an
                 total_remaining,
                 MAX_PASSES
             );
-            break;
+            return Ok(code);
         }
 
         // Reset failed tasks for retry in next pass
@@ -153,21 +161,22 @@ pub async fn execute_loop(project_root: &Path, agent_filter: Option<&str>) -> an
         println!("\n  {} Waiting 30s before next pass...\n", "⏳".dimmed());
         tokio::time::sleep(std::time::Duration::from_secs(30)).await;
     }
-
-    Ok(())
 }
 
 /// Autonomous orchestration — runs all tasks respecting dependencies,
 /// one task per agent type, with retry, progress tracking, and auto-sync.
-pub async fn execute(project_root: &Path, agent_filter: Option<&str>) -> anyhow::Result<()> {
-    if one_pass(project_root, agent_filter).await? {
-        std::process::exit(EXIT_LEFT_TO_OTHERS);
-    }
-    Ok(())
+/// Returns the exit code, see [`exit_code`].
+pub async fn execute(project_root: &Path, agent_filter: Option<&str>) -> anyhow::Result<i32> {
+    one_pass(project_root, agent_filter, &mut None).await
 }
 
-/// Returns whether it ended while a task was with somebody else.
-async fn one_pass(project_root: &Path, agent_filter: Option<&str>) -> anyhow::Result<bool> {
+/// `asked` keeps the tasks it was asked for with `--agent`: those this agent has in the first pass, also
+/// when another agent takes one later.
+async fn one_pass(
+    project_root: &Path,
+    agent_filter: Option<&str>,
+    asked: &mut Option<HashSet<String>>,
+) -> anyhow::Result<i32> {
     let forge_dir = project_root.join(".forge");
 
     if !forge_dir.exists() {
@@ -176,7 +185,7 @@ async fn one_pass(project_root: &Path, agent_filter: Option<&str>) -> anyhow::Re
             "!".yellow(),
             "forge init".cyan()
         );
-        return Ok(false);
+        return Ok(EXIT_NOT_DONE);
     }
 
     let start_time = Instant::now();
@@ -212,7 +221,7 @@ async fn one_pass(project_root: &Path, agent_filter: Option<&str>) -> anyhow::Re
             "  {} No AI tools detected. Install claude, codex, or agy (Antigravity CLI).",
             "✗".red()
         );
-        return Ok(false);
+        return Ok(EXIT_NOT_DONE);
     }
 
     let target_agents: Vec<AgentType> = if let Some(filter) = agent_filter {
@@ -223,7 +232,7 @@ async fn one_pass(project_root: &Path, agent_filter: Option<&str>) -> anyhow::Re
                 "✗".red(),
                 filter
             );
-            return Ok(false);
+            return Ok(EXIT_NOT_DONE);
         }
         vec![agent]
     } else {
@@ -274,6 +283,17 @@ async fn one_pass(project_root: &Path, agent_filter: Option<&str>) -> anyhow::Re
     state_mgr.free_left_behind()?;
     let task_mgr = TaskManager::new(&forge_dir);
     let tasks = task_mgr.list_tasks()?;
+    let asked_ids = asked.get_or_insert_with(|| {
+        tasks
+            .iter()
+            .filter(|t| {
+                t.assigned_to
+                    .as_ref()
+                    .is_some_and(|a| target_agents.contains(a))
+            })
+            .map(|t| t.id.clone())
+            .collect()
+    });
     let total = tasks.len();
     let already_done = tasks
         .iter()
@@ -309,7 +329,7 @@ async fn one_pass(project_root: &Path, agent_filter: Option<&str>) -> anyhow::Re
 
     if total == already_done {
         println!("\n  {} All tasks already complete!", "✓".green().bold());
-        return Ok(false);
+        return Ok(0);
     }
 
     // ── Shared stats ────────────────────────────────────────────
@@ -478,11 +498,15 @@ async fn one_pass(project_root: &Path, agent_filter: Option<&str>) -> anyhow::Re
 
     println!();
 
-    // Also when this run had nothing to wait for: not everything is done.
-    let with_others = tasks
+    let asked = tasks
         .iter()
+        .filter(|t| agent_filter.is_none() || asked_ids.contains(&t.id));
+    // Also when this run had nothing to wait for: not everything is done.
+    let with_others = asked
+        .clone()
         .any(|t| matches!(t.status, TaskStatus::Assigned | TaskStatus::InProgress));
-    Ok(with_others || stats.left_to_others.load(Ordering::Relaxed))
+    let left = with_others || stats.left_to_others.load(Ordering::Relaxed);
+    Ok(exit_code(asked, left))
 }
 
 /// Print a progress bar.
@@ -649,10 +673,11 @@ async fn run_agent_loop(
                 t
             }
             None => {
-                // A forge that ended a moment ago leaves its tasks and files to us.
-                StateManager::new(forge_dir).free_left_behind()?;
-                let task_mgr = TaskManager::new(forge_dir);
-                let tasks = task_mgr.list_tasks()?;
+                // One look, which also takes over what a forge that ended has left. Everything below
+                // goes by it: a task that ends in the meantime is for the next look.
+                let look = StateManager::new(forge_dir).look()?;
+                let tasks = &look.tasks;
+                let mine = |t: &Task| t.assigned_to.as_ref() == Some(agent);
                 let my_remaining = tasks
                     .iter()
                     .filter(|t| {
@@ -664,6 +689,11 @@ async fn run_agent_loop(
                 if my_remaining == 0 {
                     println!("  {tag} {} Nothing left for this agent.", "✓".green());
                     break;
+                }
+
+                if look.can_start(mine) {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    continue;
                 }
 
                 // Once a minute, to reduce noise
@@ -678,23 +708,18 @@ async fn run_agent_loop(
                 // Smart timeout: only give up if NO progress is being made globally.
                 let total_finished =
                     stats.completed.load(Ordering::Relaxed) + stats.failed.load(Ordering::Relaxed);
-                let locks = StateManager::new(forge_dir).load()?.active_locks;
-                let forge_works = locks.values().any(|lock| lock.holder.is_some());
-                let claimed: Vec<&Task> = tasks
-                    .iter()
-                    .filter(|t| t.status == TaskStatus::Assigned)
-                    .collect();
-                let limit = if claimed.is_empty() {
+                // Another agent of this run comes to its end, and may then start what this one needs.
+                let we_work = look.locks.values().any(|lock| running.has(lock));
+                let way = look.in_the_way(mine);
+                // Of any agent: what it finishes can free one of ours.
+                let can_start = look.can_start(|_| true);
+                let limit = if way.claims.is_empty() {
                     Duration::from_secs(300)
                 } else {
                     claim_wait()
                 };
 
-                if tasks.iter().any(|t| t.status == TaskStatus::InProgress) {
-                    // Someone is actively working
-                    idle_since = None;
-                } else if forge_works {
-                    // An agent reported its task as done and works on: its files are not free yet.
+                if we_work || way.forge {
                     idle_since = None;
                 } else if total_finished >= stats.total {
                     // Everything is either done or failed — nothing left to unblock us
@@ -703,20 +728,24 @@ async fn run_agent_loop(
                         "!".yellow()
                     );
                     break;
+                } else if way.claims.is_empty() && !can_start {
+                    println!(
+                        "  {tag} {} {my_remaining} tasks cannot start: a task they need failed.",
+                        "!".yellow()
+                    );
+                    break;
                 } else if idle_since.get_or_insert_with(Instant::now).elapsed() >= limit {
-                    if claimed.is_empty() {
+                    if way.claims.is_empty() {
                         println!(
                             "  {tag} {} No progress detected for 5 minutes. Stopping.",
                             "!".yellow()
                         );
                     }
-                    for t in &claimed {
+                    for id in &way.claims {
                         stats.left_to_others.store(true, Ordering::Relaxed);
                         println!(
-                            "  {tag} {} {} is claimed through MCP and not finished. Stopping. Give it back with: forge sync --give-back {}",
+                            "  {tag} {} {id} is claimed through MCP and not finished. Stopping. Give it back with: forge sync --give-back {id}",
                             "!".yellow(),
-                            t.id,
-                            t.id
                         );
                     }
                     break;

@@ -8,6 +8,7 @@
 use super::state::{FileLock, ForgeState, StateManager};
 use super::task::{AgentType, Task, TaskManager, TaskStatus};
 use chrono::Utc;
+use std::collections::{BTreeSet, HashMap};
 use std::fs::{File, OpenOptions, TryLockError};
 use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
@@ -153,6 +154,11 @@ impl Running {
         Ok(Self { name, path, file })
     }
 
+    /// Whether this reservation is one of this forge.
+    pub fn has(&self, lock: &FileLock) -> bool {
+        lock.holder.as_ref() == Some(&self.name)
+    }
+
     /// Let an agent hold the lock too. When forge alone dies, its files stay reserved until the agent
     /// is done. Not on Windows, and not for an agent in a terminal of the dashboard, which ends with it.
     pub fn hand_to(&self, agent: &mut Command) {
@@ -217,7 +223,109 @@ fn task_named(tasks: &TaskManager, task_id: &str) -> anyhow::Result<Task> {
     Ok(task)
 }
 
+/// Tasks and reservations as they stood at one moment, see [`StateManager::look`].
+#[derive(Debug)]
+pub struct Look {
+    pub tasks: Vec<Task>,
+    pub locks: HashMap<String, FileLock>,
+    /// The tasks a forge left behind when it ended; they are pending again.
+    pub freed: Vec<String>,
+    root: PathBuf,
+}
+
+/// What waiting tasks wait for, see [`Look::in_the_way`].
+#[derive(Debug, Default)]
+pub struct InTheWay {
+    /// A forge that runs works on one of them. It will finish, or be noticed as gone.
+    pub forge: bool,
+    /// Tasks claimed through MCP. Such a claim can stay for ever.
+    pub claims: Vec<String>,
+}
+
+impl Look {
+    /// The reservations that keep this task from its files, its own among them: then another forge is
+    /// about to try it again.
+    fn holds(&self, task: &Task) -> impl Iterator<Item = &FileLock> {
+        let wanted = named(&self.root, &task.locked_files);
+        self.locks.values().filter(move |lock| {
+            lock.task_id == task.id || overlap(&named(&self.root, &lock.files), &wanted)
+        })
+    }
+
+    /// Whether one of these tasks has all it needs, and nobody holds its files.
+    pub fn can_start(&self, these: impl Fn(&Task) -> bool) -> bool {
+        let done: Vec<String> = self
+            .tasks
+            .iter()
+            .filter(|t| t.status == TaskStatus::Completed)
+            .map(|t| t.id.clone())
+            .collect();
+        self.tasks
+            .iter()
+            .filter(|t| t.status == TaskStatus::Pending && these(t) && !t.is_blocked(&done))
+            .any(|t| self.holds(t).next().is_none())
+    }
+
+    /// What keeps the pending ones of these tasks from starting: a task they need, directly or through
+    /// others, or one that holds their files. Work that none of them waits for is not counted.
+    pub fn in_the_way(&self, these: impl Fn(&Task) -> bool) -> InTheWay {
+        let waits = |t: &&Task| matches!(t.status, TaskStatus::Pending | TaskStatus::Blocked);
+        let mut todo: Vec<&Task> = self.tasks.iter().filter(|t| waits(t) && these(t)).collect();
+        let mut seen: BTreeSet<&str> = BTreeSet::new();
+        while let Some(task) = todo.pop() {
+            seen.extend(self.holds(task).map(|lock| lock.task_id.as_str()));
+            for id in &task.depends_on {
+                if seen.insert(id) {
+                    todo.extend(self.tasks.iter().filter(|t| t.id == *id).filter(waits));
+                }
+            }
+        }
+        let is_claimed = |id: &str| {
+            self.tasks
+                .iter()
+                .any(|t| t.id == id && t.status == TaskStatus::Assigned)
+        };
+        InTheWay {
+            forge: seen.iter().any(|id| {
+                self.locks
+                    .get(*id)
+                    .is_some_and(|lock| lock.holder.is_some())
+            }),
+            claims: seen
+                .iter()
+                .filter(|id| is_claimed(id))
+                .map(|id| id.to_string())
+                .collect(),
+        }
+    }
+}
+
+/// For the tests: `FORGE_TEST_LOOK` names a folder. With a file `stop` in it, forge says there that it
+/// looks, and goes on when it is told to, so that something can happen at this very moment. Not in a
+/// release.
+fn pause_for_a_test() {
+    #[cfg(debug_assertions)]
+    if let Some(dir) = std::env::var_os("FORGE_TEST_LOOK").map(PathBuf::from)
+        && dir.join("stop").exists()
+    {
+        std::fs::write(dir.join("looking"), "").ok();
+        // The other agents of this forge go on meanwhile.
+        tokio::task::block_in_place(|| {
+            while dir.exists() && !dir.join("look-on").exists() {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        });
+    }
+}
+
 impl StateManager {
+    fn root(&self) -> &Path {
+        match self.forge_dir.parent() {
+            Some(root) if !root.as_os_str().is_empty() => root,
+            _ => Path::new("."),
+        }
+    }
+
     fn drop_dead(&self, state: &mut ForgeState, tasks: &TaskManager) {
         let forge_dir = &self.forge_dir;
         state.active_locks.retain(|id, lock| {
@@ -260,10 +368,7 @@ impl StateManager {
             return Ok(Reserved::Held(vec![lock.clone()]));
         }
 
-        let root = match self.forge_dir.parent() {
-            Some(root) if !root.as_os_str().is_empty() => root,
-            _ => Path::new("."),
-        };
+        let root = self.root();
         let wanted = named(root, &task.locked_files);
         let mut held: Vec<FileLock> = state
             .active_locks
@@ -426,19 +531,28 @@ impl StateManager {
     /// Tasks that a forge left behind when it ended go back to pending, and their files are free.
     /// Tasks of a forge that still runs, and claims through MCP, stay. Returns the ids.
     pub fn free_left_behind(&self) -> anyhow::Result<Vec<String>> {
+        Ok(self.look()?.freed)
+    }
+
+    /// Tasks and reservations from one moment. Who decides whether to wait or to give up needs both, and
+    /// read one after the other they can miss a task that ends in between. Frees first what
+    /// [`StateManager::free_left_behind`] does.
+    pub fn look(&self) -> anyhow::Result<Look> {
         let _exclusive = exclusive(&self.forge_dir)?;
-        let tasks = TaskManager::new(&self.forge_dir);
+        let manager = TaskManager::new(&self.forge_dir);
         let mut state = self.load()?;
         let before = state.active_locks.len();
-        self.drop_dead(&mut state, &tasks);
+        self.drop_dead(&mut state, &manager);
+        pause_for_a_test();
+        let mut tasks = manager.list_tasks()?;
         let mut freed = Vec::new();
-        for mut task in tasks.list_tasks()? {
+        for task in &mut tasks {
             // A claim through MCP before v1.9 left no entry when the task named no files.
             if task.status == TaskStatus::InProgress && !state.active_locks.contains_key(&task.id) {
                 task.status = TaskStatus::Pending;
                 task.updated_at = Utc::now();
-                tasks.update_task(&task)?;
-                freed.push(task.id);
+                manager.update_task(task)?;
+                freed.push(task.id.clone());
             }
         }
         // A waiting run asks every second.
@@ -446,7 +560,12 @@ impl StateManager {
             state.updated_at = Utc::now();
             self.write(&state)?;
         }
-        Ok(freed)
+        Ok(Look {
+            tasks,
+            locks: state.active_locks,
+            freed,
+            root: self.root().to_path_buf(),
+        })
     }
 
     /// Only the tasks of a forge that is known to have ended go back to pending. For `forge sync`, which

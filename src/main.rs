@@ -7,6 +7,13 @@ use clap::Parser;
 use cli::{Cli, Commands};
 use std::path::{Path, PathBuf};
 
+/// Ends with this code when it is not 0.
+fn exit_with(code: i32) {
+    if code != 0 {
+        std::process::exit(code);
+    }
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     // Initialize tracing — only active when RUST_LOG is set.
@@ -92,13 +99,13 @@ async fn main() -> anyhow::Result<()> {
         } => {
             if let (Some(task_id), Some(agent_name)) = (&task, &agent) {
                 ask(&project_root, 1, &[agent_name], None)?;
-                cli::run::execute(&project_root, task_id, agent_name).await?;
+                exit_with(cli::run::execute(&project_root, task_id, agent_name).await?);
             } else if task.is_none() && agent.is_none() {
                 let open = consent::open_tasks(&project_root);
                 if open > 0 && !dry_run {
                     ask(&project_root, open, &consent::AGENTS, None)?;
                 }
-                cli::run::execute_all(&project_root, parallel, dry_run).await?;
+                exit_with(cli::run::execute_all(&project_root, parallel, dry_run).await?);
             } else {
                 anyhow::bail!(
                     "Specify both --task and --agent for single-task mode, or omit both for autonomous mode."
@@ -117,7 +124,7 @@ async fn main() -> anyhow::Result<()> {
                     let state_mgr = cli::start::load_state_for_risk_check(&forge_dir);
                     if let Some(warning) = state_mgr {
                         println!("{warning}");
-                        return Ok(());
+                        exit_with(1); // it did nothing
                     }
                 }
             }
@@ -128,9 +135,9 @@ async fn main() -> anyhow::Result<()> {
                 None => ask(&project_root, open, &consent::AGENTS, None)?,
             }
             if r#loop {
-                cli::start::execute_loop(&project_root, agent.as_deref()).await?;
+                exit_with(cli::start::execute_loop(&project_root, agent.as_deref()).await?);
             } else {
-                cli::start::execute(&project_root, agent.as_deref()).await?;
+                exit_with(cli::start::execute(&project_root, agent.as_deref()).await?);
             }
         }
         Commands::Pod { verb } => {

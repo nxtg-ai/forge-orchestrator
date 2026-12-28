@@ -6,7 +6,7 @@ use crate::consent::agent_settings;
 use crate::core::event::{EventLogger, EventType, ForgeEvent};
 use crate::core::file_name::file_in;
 use crate::core::reserve::{self, Reserved, Running};
-use crate::core::state::{FileLock, StateManager};
+use crate::core::state::StateManager;
 use crate::core::task::{AgentType, CompletedBySource, Task, TaskManager, TaskStatus};
 use crate::tui::app::commit_type_for_task;
 use colored::Colorize;
@@ -25,7 +25,8 @@ fn spinner_style() -> ProgressStyle {
         ])
 }
 
-pub async fn execute(project_root: &Path, task_id: &str, agent_name: &str) -> anyhow::Result<()> {
+/// Runs one task. Returns the exit code, see [`exit_code`].
+pub async fn execute(project_root: &Path, task_id: &str, agent_name: &str) -> anyhow::Result<i32> {
     let forge_dir = project_root.join(".forge");
 
     if !forge_dir.exists() {
@@ -34,7 +35,7 @@ pub async fn execute(project_root: &Path, task_id: &str, agent_name: &str) -> an
             "!".yellow(),
             "forge init".cyan()
         );
-        return Ok(());
+        return Ok(EXIT_NOT_DONE);
     }
 
     let task_mgr = TaskManager::new(&forge_dir);
@@ -43,7 +44,7 @@ pub async fn execute(project_root: &Path, task_id: &str, agent_name: &str) -> an
 
     if let Err(e) = task_mgr.get_task(task_id) {
         println!("{} Task {} not opened: {e}", "✗".red(), task_id.cyan());
-        return Ok(());
+        return Ok(EXIT_NOT_DONE);
     }
 
     // Parse agent type
@@ -68,7 +69,7 @@ pub async fn execute(project_root: &Path, task_id: &str, agent_name: &str) -> an
                     lock.agent.to_string().dimmed()
                 );
             }
-            std::process::exit(EXIT_LEFT_TO_OTHERS);
+            return Ok(EXIT_LEFT_TO_OTHERS);
         }
         Reserved::NotPending(status) => {
             println!(
@@ -76,7 +77,7 @@ pub async fn execute(project_root: &Path, task_id: &str, agent_name: &str) -> an
                 "✗".red(),
                 task_id.cyan()
             );
-            std::process::exit(EXIT_LEFT_TO_OTHERS);
+            return Ok(EXIT_LEFT_TO_OTHERS);
         }
     };
 
@@ -162,7 +163,7 @@ pub async fn execute(project_root: &Path, task_id: &str, agent_name: &str) -> an
         format!(".forge/results/{task_id}.txt").cyan()
     );
 
-    Ok(())
+    Ok(if result.success { 0 } else { EXIT_NOT_DONE })
 }
 
 /// Build the adapter command for a given agent type.
@@ -279,7 +280,7 @@ pub async fn execute_all(
     project_root: &Path,
     parallel_limit: usize,
     dry_run: bool,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<i32> {
     let forge_dir = project_root.join(".forge");
 
     if !forge_dir.exists() {
@@ -288,7 +289,7 @@ pub async fn execute_all(
             "!".yellow(),
             "forge init".cyan()
         );
-        return Ok(());
+        return Ok(EXIT_NOT_DONE);
     }
 
     let task_mgr = TaskManager::new(&forge_dir);
@@ -300,7 +301,7 @@ pub async fn execute_all(
             "!".yellow(),
             "forge plan --generate".cyan()
         );
-        return Ok(());
+        return Ok(0);
     }
 
     let running_forge = Running::start(&forge_dir)?;
@@ -369,7 +370,7 @@ pub async fn execute_all(
         }
         println!();
         println!("Run without {} to execute.", "--dry-run".cyan());
-        return Ok(());
+        return Ok(0);
     }
 
     // Main loop: keep going until all done or stuck
@@ -404,7 +405,6 @@ pub async fn execute_all(
             .collect();
 
         // Spawn up to parallel_limit. A task whose files are held waits; the next one may start.
-        let mut held_by: Vec<FileLock> = Vec::new();
         let mut started = false;
         for task in ready {
             if running.len() >= parallel_limit.max(1) {
@@ -428,7 +428,6 @@ pub async fn execute_all(
                         println!("  {} {id} waits for {waits}", "⏳".yellow());
                         said.insert(task.id.clone(), waits);
                     }
-                    held_by.extend(held);
                     continue;
                 }
                 // Another forge or an agent took it a moment ago.
@@ -508,30 +507,31 @@ pub async fn execute_all(
 
         // Nothing of ours works, and nothing could start: is anybody else in the way?
         if running.is_empty() && !started && !finished_one {
-            // A forge that ended a moment ago leaves its tasks and files to us.
-            if !state_mgr.free_left_behind()?.is_empty() {
-                continue;
-            }
-            let tasks = task_mgr.list_tasks()?;
-            let done: Vec<String> = tasks
-                .iter()
-                .filter(|t| t.status == TaskStatus::Completed)
-                .map(|t| t.id.clone())
-                .collect();
-            let pending: Vec<_> = tasks
-                .iter()
-                .filter(|t| t.status == TaskStatus::Pending)
-                .collect();
-            if held_by.is_empty() && pending.iter().any(|t| !t.is_blocked(&done)) {
-                // It became ready since the start of this round.
+            // One look, which also takes over what a forge that ended has left. Everything below goes by
+            // it: a task that ends in the meantime is for the next look.
+            let look = state_mgr.look()?;
+            if look.can_start(|_| true) {
                 tokio::time::sleep(std::time::Duration::from_millis(50)).await;
                 continue;
             }
-            let with_others: Vec<_> = tasks
+            let pending: Vec<_> = look
+                .tasks
+                .iter()
+                .filter(|t| t.status == TaskStatus::Pending)
+                .collect();
+            let with_others: Vec<_> = look
+                .tasks
                 .iter()
                 .filter(|t| matches!(t.status, TaskStatus::InProgress | TaskStatus::Assigned))
                 .collect();
-            if with_others.is_empty() && held_by.is_empty() {
+
+            // A forge that runs will finish or end. A claim through MCP can stay for ever.
+            let by_a_forge =
+                |id: &str| look.locks.get(id).is_some_and(|lock| lock.holder.is_some());
+            let way = look.in_the_way(|_| true);
+            if way.forge {
+                only_claims_since = None;
+            } else if with_others.is_empty() {
                 if !pending.is_empty() {
                     println!();
                     println!(
@@ -548,17 +548,9 @@ pub async fn execute_all(
                     }
                 }
                 break;
-            }
-
-            // A forge that runs will finish or end. A claim through MCP can stay for ever.
-            let locks = state_mgr.load()?.active_locks;
-            let by_a_forge = |id: &str| locks.get(id).is_some_and(|lock| lock.holder.is_some());
-            let forge_works = with_others.iter().any(|t| by_a_forge(&t.id))
-                || held_by.iter().any(|lock| lock.holder.is_some());
-            let since = *only_claims_since.get_or_insert_with(Instant::now);
-            if forge_works && !pending.is_empty() {
-                only_claims_since = None;
-            } else if pending.is_empty() || since.elapsed() >= claim_wait() {
+            } else if way.claims.is_empty()
+                || only_claims_since.get_or_insert_with(Instant::now).elapsed() >= claim_wait()
+            {
                 left_to_others = true;
                 println!();
                 for t in &with_others {
@@ -616,15 +608,35 @@ pub async fn execute_all(
     );
     println!();
 
-    if left_to_others {
-        drop(running_forge);
-        std::process::exit(EXIT_LEFT_TO_OTHERS);
-    }
-    Ok(())
+    Ok(exit_code(&tasks, left_to_others))
 }
+
+/// A task failed, or could not start because of one that failed.
+pub(crate) const EXIT_NOT_DONE: i32 = 1;
 
 /// `forge run` ended while a task was with somebody else: a claim through MCP, or another forge.
 pub(crate) const EXIT_LEFT_TO_OTHERS: i32 = 3;
+
+/// What a run says with its exit code: 0 only when everything it was asked for is done.
+pub(crate) fn exit_code<'a>(
+    tasks: impl IntoIterator<Item = &'a Task>,
+    left_to_others: bool,
+) -> i32 {
+    let open: Vec<&TaskStatus> = tasks
+        .into_iter()
+        .map(|t| &t.status)
+        .filter(|status| **status != TaskStatus::Completed)
+        .collect();
+    if open.contains(&&TaskStatus::Failed) {
+        EXIT_NOT_DONE
+    } else if left_to_others {
+        EXIT_LEFT_TO_OTHERS
+    } else if !open.is_empty() {
+        EXIT_NOT_DONE
+    } else {
+        0
+    }
+}
 
 /// How long a run that has nothing else to do waits for a claim through MCP: ten minutes, or
 /// `FORGE_CLAIM_WAIT_SECS`.
