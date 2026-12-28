@@ -16,6 +16,7 @@ Generated from the conventional-commit subjects merged since the last release ta
 - **task:** forge task files names the files of a task that is there (#196)
 
 ### Fixed
+- **pod:** a cosmux that was there comes back (#199)
 - **drift:** the report says how many tasks it judged (#200)
 - **ship:** a stopped write leaves CHANGELOG.md whole (#198)
 - **start:** a run ends with its last task (#197)
