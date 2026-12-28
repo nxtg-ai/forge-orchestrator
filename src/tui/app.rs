@@ -58,7 +58,52 @@ pub struct AwaitingCompletion {
     /// The ready-pattern must disappear (agent started working) before reappearance
     /// counts as completion. Prevents false positives when prompt text sits unsubmitted.
     pub pattern_disappeared: bool,
+    /// Set when the agent has said that it is done.
+    pub reported: Option<Reported>,
 }
+
+/// An agent said that it is done, and its program may still be at work. The files of its task stay
+/// reserved until its prompt is back.
+#[derive(Debug, Default)]
+pub struct Reported {
+    /// Its prompt was away since then, so it is back when it shows again.
+    was_away: bool,
+    /// Since when the screen looks as if the agent waits for the next task.
+    waits_since: Option<Instant>,
+}
+
+impl AwaitingCompletion {
+    fn has_signal(&self) -> bool {
+        self.signal.as_ref().is_some_and(|file| file.exists())
+    }
+
+    /// Whether the agent has said that it is done, also when forge has not looked since.
+    fn is_reported(&self) -> bool {
+        self.reported.is_some() || self.has_signal()
+    }
+}
+
+impl Reported {
+    /// Looks at the screen: `waits` when it shows the prompt and nothing that says the agent works,
+    /// `quiet` how long the program has written nothing. Returns whether the agent has ended its work.
+    fn has_ended(&mut self, waits: bool, quiet: Duration, now: Instant) -> bool {
+        if !waits {
+            self.was_away = true;
+            self.waits_since = None;
+            // A question to the user, or a prompt that forge does not know.
+            return quiet >= Duration::from_secs(15);
+        }
+        let waits = now - *self.waits_since.get_or_insert(now);
+        // Some programs leave the prompt on the screen while they work. Then it has to be quiet too,
+        // but a status line that moves must not hold up the plan for ever.
+        (waits >= Duration::from_secs(1) && self.was_away)
+            || (waits >= Duration::from_secs(2) && quiet >= Duration::from_secs(2))
+            || waits >= Duration::from_secs(10)
+    }
+}
+
+/// What the agents show while they work.
+const AT_WORK: [&str; 2] = ["esc to interrupt", "esc to cancel"];
 
 /// Per-agent rate limit backoff tracking.
 pub struct BackoffState {
@@ -537,8 +582,10 @@ impl App {
             _ => return None,
         };
         if let Some(task_id) = self.agent_running_task.get(agent).cloned() {
-            // Its end is an answer only to the task it was started for.
-            let ok = ok && first.as_ref() == Some(&task_id);
+            // Its end is an answer only to the task it was started for. What it said before counts.
+            let said = self.awaiting_completion.get(agent);
+            let said = said.is_some_and(|said| said.task_id == task_id && said.is_reported());
+            let ok = said || (ok && first.as_ref() == Some(&task_id));
             return Some((task_id, ok));
         }
         self.pty_sessions.remove(agent);
@@ -673,7 +720,7 @@ impl App {
                 // Compute task duration from dispatch time
                 let duration_ms = self
                     .awaiting_completion
-                    .get(&agent)
+                    .remove(&agent)
                     .map(|a| a.dispatched_at.elapsed().as_millis() as u64);
 
                 // Save agent output to .forge/results/ (PTY or piped mode)
@@ -1198,27 +1245,45 @@ impl App {
 
     /// DX-050 Builder Mode: detect task completion in full TUI mode.
     /// Two detection methods (checked in priority order):
-    /// 1. **Signal file** (reliable): agent creates the file it was asked for in `.forge/signals/`
+    /// 1. **Signal file** (reliable): agent creates the file it was asked for in `.forge/signals/`. The
+    ///    task ends when the agent's prompt is back, or its program has ended: until then it can write
     /// 2. **Heuristic** (fallback): ready-pattern reappears + 10s min work + 3s quiet
     fn check_pty_completion(&mut self, tx: &mpsc::UnboundedSender<AgentEvent>) {
         let now = Instant::now();
         let mut completed: Vec<AgentType> = Vec::new();
+        let mut said_done: Vec<String> = Vec::new();
 
         for (agent, awaiting) in &mut self.awaiting_completion {
-            // Method 1: Check for signal file (instant, no timing requirements)
-            if let Some(signal) = awaiting.signal.as_ref().filter(|file| file.exists()) {
-                // Clean up signal file
-                std::fs::remove_file(signal).ok();
-                completed.push(agent.clone());
-                continue;
-            }
-
             // Get the agent's ready pattern
             let pattern = match agent {
                 AgentType::Claude | AgentType::Any => ClaudeAdapter.ready_pattern(),
                 AgentType::Codex => CodexAdapter.ready_pattern(),
                 AgentType::Gemini => GeminiAdapter.ready_pattern(),
             };
+
+            // Method 1: Check for signal file
+            if awaiting.has_signal() {
+                if let Some(signal) = awaiting.signal.take() {
+                    std::fs::remove_file(signal).ok();
+                }
+                awaiting.reported = Some(Reported::default());
+                said_done.push(format!(
+                    "{} is done, says {agent}; its files stay reserved until it has stopped",
+                    awaiting.task_id
+                ));
+            }
+            if let Some(reported) = &mut awaiting.reported {
+                let quiet = now.saturating_duration_since(awaiting.last_output_at);
+                let has_ended = self.pty_sessions.get(agent).is_none_or(|session| {
+                    let shows = |text| session.has_pattern_in_last_n(text, usize::MAX);
+                    let waits = pattern.is_none_or(shows) && !AT_WORK.into_iter().any(shows);
+                    session.ended() || reported.has_ended(waits, quiet, now)
+                });
+                if has_ended {
+                    completed.push(agent.clone());
+                }
+                continue;
+            }
 
             // Track pattern disappearance — agent started working when prompt vanishes
             if !awaiting.pattern_disappeared {
@@ -1248,6 +1313,10 @@ impl App {
             {
                 completed.push(agent.clone());
             }
+        }
+
+        for text in said_done {
+            self.push_event(&text);
         }
 
         // Process completions
@@ -1729,6 +1798,7 @@ impl App {
                 dispatched_at: now,
                 last_output_at: now,
                 pattern_disappeared: false,
+                reported: None,
             },
         );
 
@@ -2311,6 +2381,7 @@ impl App {
                 dispatched_at: now,
                 last_output_at: now,
                 pattern_disappeared: false,
+                reported: None,
             },
         );
 
@@ -2571,6 +2642,7 @@ impl App {
                         dispatched_at: Instant::now(),
                         last_output_at: Instant::now(),
                         pattern_disappeared: false,
+                        reported: None,
                     },
                 );
 
@@ -2738,7 +2810,11 @@ impl App {
             shell.kill();
         }
         self.attached_pane = None;
-        self.awaiting_completion.clear();
+        let said_done: HashMap<String, AgentType> = std::mem::take(&mut self.awaiting_completion)
+            .into_iter()
+            .filter(|(_, said)| said.is_reported())
+            .map(|(agent, said)| (said.task_id, agent))
+            .collect();
         for agent in self.piped.values_mut() {
             agent.stop();
         }
@@ -2758,8 +2834,17 @@ impl App {
             if self
                 .end(&task_id, |task| {
                     // What its agent reported as done stays done.
-                    if task.status == TaskStatus::InProgress {
-                        task.status = TaskStatus::Pending;
+                    if task.status != TaskStatus::InProgress {
+                        return;
+                    }
+                    match said_done.get(&task_id) {
+                        None => task.status = TaskStatus::Pending,
+                        Some(agent) => {
+                            task.status = TaskStatus::Completed;
+                            task.completed_at = Some(chrono::Utc::now());
+                            task.completed_by = Some(agent.clone());
+                            task.completed_by_source = Some(CompletedBySource::Engine);
+                        }
                     }
                 })
                 .filter(|task| task.status == TaskStatus::Pending)
@@ -4345,6 +4430,7 @@ mod tests {
                 dispatched_at: Instant::now(),
                 last_output_at: Instant::now(),
                 pattern_disappeared: false,
+                reported: None,
             },
         );
         app.check_pty_completion(&tx);
@@ -4352,6 +4438,73 @@ mod tests {
         std::fs::write(&file, "").unwrap();
         app.check_pty_completion(&tx);
         assert!(app.awaiting_completion.is_empty() && !file.exists());
+    }
+
+    /// The program ends with an error after its agent said that the task is done.
+    #[test]
+    fn the_end_of_the_program_does_not_undo_what_the_agent_said() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let (mut app, _rx, tx) = App::new(root.join(".forge"), root, 3, false);
+        let claude = AgentType::Claude;
+        app.pty_started
+            .insert(claude.clone(), ("pty-1".into(), Some("T-001".into())));
+        app.agent_running_task
+            .insert(claude.clone(), "T-001".into());
+        let end = |app: &mut App| app.reported_task("pty-1".into(), &AgentType::Claude, false);
+        let said = |task_id: &str, reported| AwaitingCompletion {
+            task_id: task_id.into(),
+            signal: None,
+            dispatched_at: Instant::now(),
+            last_output_at: Instant::now(),
+            pattern_disappeared: false,
+            reported,
+        };
+        for (task_id, reported, ok) in [
+            ("T-001", Some(Reported::default()), true),
+            ("T-001", None, false),
+            ("T-002", Some(Reported::default()), false),
+        ] {
+            app.awaiting_completion
+                .insert(claude.clone(), said(task_id, reported));
+            assert_eq!(end(&mut app), Some(("T-001".into(), ok)), "{task_id}");
+        }
+
+        // And then it is over: nothing completes the task a second time.
+        app.awaiting_completion
+            .insert(claude.clone(), said("T-001", Some(Reported::default())));
+        let done = AgentEvent::Completed {
+            task_id: "pty-1".into(),
+            agent: claude,
+            success: false,
+            exit_code: 3,
+        };
+        app.handle_agent_event(done, &tx).unwrap();
+        assert!(app.awaiting_completion.is_empty());
+    }
+
+    #[test]
+    fn an_agent_has_ended_when_its_prompt_is_back() {
+        let begin = Instant::now();
+        // What the screen looks like each second after the report: (waits, quiet).
+        let ends_at = |looks: &dyn Fn(u64) -> (bool, u64)| {
+            let mut reported = Reported::default();
+            (0..60).find(|second| {
+                let (waits, quiet) = looks(*second);
+                let now = begin + Duration::from_secs(*second);
+                reported.has_ended(waits, Duration::from_secs(quiet), now)
+            })
+        };
+        // It works on for 20 s and writes all the time; then the prompt is back, with a status line that
+        // moves.
+        assert_eq!(ends_at(&|second| (second >= 20, 0)), Some(21));
+        // The prompt was never away: it has to be quiet for a while, or be there for longer.
+        assert_eq!(ends_at(&|second| (true, second)), Some(2));
+        assert_eq!(ends_at(&|_| (true, 0)), Some(10));
+        // It shows a prompt that forge does not know.
+        assert_eq!(ends_at(&|second| (false, second)), Some(15));
+        // It comes back for less than a second in between.
+        assert_eq!(ends_at(&|second| (second == 5, 0)), None);
     }
 
     #[test]
@@ -4369,6 +4522,7 @@ mod tests {
                 dispatched_at: Instant::now(),
                 last_output_at: Instant::now(),
                 pattern_disappeared: false,
+                reported: None,
             },
         );
 
@@ -4396,6 +4550,7 @@ mod tests {
                 dispatched_at: now - Duration::from_secs(15),
                 last_output_at: now - Duration::from_secs(5),
                 pattern_disappeared: true,
+                reported: None,
             },
         );
 
@@ -4419,6 +4574,7 @@ mod tests {
                 dispatched_at: Instant::now(),
                 last_output_at: Instant::now(),
                 pattern_disappeared: false,
+                reported: None,
             },
         );
         assert!(!app.awaiting_completion.is_empty());

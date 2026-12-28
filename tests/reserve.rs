@@ -49,9 +49,14 @@ case "$*" in
     echo 'shift+tab to cycle'
     while IFS= read -r line; do
       case "$line" in *key=*) ;; *) continue ;; esac
-      work "$line"
       signal=$(printf '%s' "$line" | grep -o '[^ ]*/signals/[^ ]*[.]complete' | head -1)
-      mkdir -p "${signal%/*}" && touch "$signal"
+      # It says that it is done, and works on. Its prompt can stay on the screen; another line tells.
+      case "$line" in *key=tell*)
+        printf '\033[2J\033[Hshift+tab to cycle - esc to interrupt\n'
+        mkdir -p "${signal%/*}" && touch "$signal" ;;
+      esac
+      work "$line"
+      case "$line" in *key=tell*) printf '\033[2J\033[H' ;; *) mkdir -p "${signal%/*}" && touch "$signal" ;; esac
       echo 'shift+tab to cycle'
     done ;;
 esac
@@ -312,6 +317,28 @@ fn the_dashboard_with_agent_programs_keeps_them_apart() {
     let world = World::with_overlap();
     let screen = world.dashboard(&["--pty"]);
     world.all_ran_apart(&screen);
+}
+
+/// The agent writes the file that says "done" and works on. The next task on the same file waits until its
+/// prompt is back.
+#[test]
+fn the_dashboard_waits_for_the_prompt_of_an_agent_that_says_done() {
+    let world = World::new();
+    world.task("T-001", "key=tell", AgentType::Claude, &["src/a.rs"]);
+    world.task("T-002", "key=tell", AgentType::Codex, &["src/a.rs"]);
+    world.task("T-003", "key=b", AgentType::Codex, &["src/b.rs"]);
+    let screen = world.dashboard(&["--pty"]);
+    world.all_ran_apart(&screen);
+}
+
+/// It is closed in that time: what the agent said counts.
+#[test]
+fn a_dashboard_that_closes_keeps_what_an_agent_in_a_terminal_said() {
+    let world = World::new();
+    world.task("T-001", "key=tell", AgentType::Claude, &["src/a.rs"]);
+    world.dashboard_until(&["--pty"], || world.marks().contains("start T-001"));
+    assert_eq!(world.status("T-001"), TaskStatus::Completed);
+    assert!(!world.marks().contains("end"), "it was still at work");
 }
 
 #[test]
