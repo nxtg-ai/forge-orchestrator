@@ -2,7 +2,7 @@ use crate::adapters::claude::ClaudeAdapter;
 use crate::adapters::codex::CodexAdapter;
 use crate::adapters::gemini::GeminiAdapter;
 use crate::adapters::{ToolAdapter, execute_command_async};
-use crate::cli::run::{EXIT_LEFT_TO_OTHERS, claim_wait};
+use crate::cli::run::{EXIT_LEFT_TO_OTHERS, EXIT_NOT_DONE, claim_wait, exit_code};
 use crate::core::event::{EventLogger, EventType, ForgeEvent};
 use crate::core::file_name::file_in;
 use crate::core::reserve::{self, Reserved, Running};
@@ -79,7 +79,7 @@ type ProviderTracker = Arc<Mutex<HashMap<AgentType, ProviderState>>>;
 
 /// CEO Mode: loop `execute()` until all tasks are done or permanently stuck.
 /// Resets failed tasks between passes (treats them as retryable).
-pub async fn execute_loop(project_root: &Path, agent_filter: Option<&str>) -> anyhow::Result<()> {
+pub async fn execute_loop(project_root: &Path, agent_filter: Option<&str>) -> anyhow::Result<i32> {
     let forge_dir = project_root.join(".forge");
     let mut pass = 0u32;
     const MAX_PASSES: u32 = 5;
@@ -97,8 +97,9 @@ pub async fn execute_loop(project_root: &Path, agent_filter: Option<&str>) -> an
             println!();
         }
 
-        if one_pass(project_root, agent_filter).await? {
-            std::process::exit(EXIT_LEFT_TO_OTHERS);
+        let code = execute(project_root, agent_filter).await?;
+        if code == EXIT_LEFT_TO_OTHERS {
+            return Ok(code);
         }
 
         // Check remaining work
@@ -119,7 +120,7 @@ pub async fn execute_loop(project_root: &Path, agent_filter: Option<&str>) -> an
                 "\n  {} CEO Mode: All tasks complete. Ship it.",
                 "✓".green().bold()
             );
-            break;
+            return Ok(0);
         }
 
         if pass >= MAX_PASSES {
@@ -129,7 +130,7 @@ pub async fn execute_loop(project_root: &Path, agent_filter: Option<&str>) -> an
                 total_remaining,
                 MAX_PASSES
             );
-            break;
+            return Ok(code);
         }
 
         // Reset failed tasks for retry in next pass
@@ -153,21 +154,12 @@ pub async fn execute_loop(project_root: &Path, agent_filter: Option<&str>) -> an
         println!("\n  {} Waiting 30s before next pass...\n", "⏳".dimmed());
         tokio::time::sleep(std::time::Duration::from_secs(30)).await;
     }
-
-    Ok(())
 }
 
 /// Autonomous orchestration — runs all tasks respecting dependencies,
 /// one task per agent type, with retry, progress tracking, and auto-sync.
-pub async fn execute(project_root: &Path, agent_filter: Option<&str>) -> anyhow::Result<()> {
-    if one_pass(project_root, agent_filter).await? {
-        std::process::exit(EXIT_LEFT_TO_OTHERS);
-    }
-    Ok(())
-}
-
-/// Returns whether it ended while a task was with somebody else.
-async fn one_pass(project_root: &Path, agent_filter: Option<&str>) -> anyhow::Result<bool> {
+/// Returns the exit code, see [`exit_code`].
+pub async fn execute(project_root: &Path, agent_filter: Option<&str>) -> anyhow::Result<i32> {
     let forge_dir = project_root.join(".forge");
 
     if !forge_dir.exists() {
@@ -176,7 +168,7 @@ async fn one_pass(project_root: &Path, agent_filter: Option<&str>) -> anyhow::Re
             "!".yellow(),
             "forge init".cyan()
         );
-        return Ok(false);
+        return Ok(EXIT_NOT_DONE);
     }
 
     let start_time = Instant::now();
@@ -212,7 +204,7 @@ async fn one_pass(project_root: &Path, agent_filter: Option<&str>) -> anyhow::Re
             "  {} No AI tools detected. Install claude, codex, or agy (Antigravity CLI).",
             "✗".red()
         );
-        return Ok(false);
+        return Ok(EXIT_NOT_DONE);
     }
 
     let target_agents: Vec<AgentType> = if let Some(filter) = agent_filter {
@@ -223,7 +215,7 @@ async fn one_pass(project_root: &Path, agent_filter: Option<&str>) -> anyhow::Re
                 "✗".red(),
                 filter
             );
-            return Ok(false);
+            return Ok(EXIT_NOT_DONE);
         }
         vec![agent]
     } else {
@@ -309,7 +301,7 @@ async fn one_pass(project_root: &Path, agent_filter: Option<&str>) -> anyhow::Re
 
     if total == already_done {
         println!("\n  {} All tasks already complete!", "✓".green().bold());
-        return Ok(false);
+        return Ok(0);
     }
 
     // ── Shared stats ────────────────────────────────────────────
@@ -478,11 +470,19 @@ async fn one_pass(project_root: &Path, agent_filter: Option<&str>) -> anyhow::Re
 
     println!();
 
+    // With `--agent` it was asked only for the tasks of that one.
+    let asked = tasks.iter().filter(|t| {
+        agent_filter.is_none()
+            || t.assigned_to
+                .as_ref()
+                .is_some_and(|a| target_agents.contains(a))
+    });
     // Also when this run had nothing to wait for: not everything is done.
-    let with_others = tasks
-        .iter()
+    let with_others = asked
+        .clone()
         .any(|t| matches!(t.status, TaskStatus::Assigned | TaskStatus::InProgress));
-    Ok(with_others || stats.left_to_others.load(Ordering::Relaxed))
+    let left = with_others || stats.left_to_others.load(Ordering::Relaxed);
+    Ok(exit_code(asked, left))
 }
 
 /// Print a progress bar.
@@ -680,6 +680,15 @@ async fn run_agent_loop(
                     stats.completed.load(Ordering::Relaxed) + stats.failed.load(Ordering::Relaxed);
                 let locks = StateManager::new(forge_dir).load()?.active_locks;
                 let forge_works = locks.values().any(|lock| lock.holder.is_some());
+                let done: Vec<String> = tasks
+                    .iter()
+                    .filter(|t| t.status == TaskStatus::Completed)
+                    .map(|t| t.id.clone())
+                    .collect();
+                // Of any agent: what it finishes can free one of ours.
+                let can_start = tasks
+                    .iter()
+                    .any(|t| t.status == TaskStatus::Pending && !t.is_blocked(&done));
                 let claimed: Vec<&Task> = tasks
                     .iter()
                     .filter(|t| t.status == TaskStatus::Assigned)
@@ -700,6 +709,12 @@ async fn run_agent_loop(
                     // Everything is either done or failed — nothing left to unblock us
                     println!(
                         "  {tag} {} All other tasks finished but dependencies not met.",
+                        "!".yellow()
+                    );
+                    break;
+                } else if claimed.is_empty() && !can_start {
+                    println!(
+                        "  {tag} {} {my_remaining} tasks cannot start: a task they need failed.",
                         "!".yellow()
                     );
                     break;

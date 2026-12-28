@@ -37,6 +37,7 @@ work() {
   fi
 }
 case "$*" in
+  *key=fail*) exit 7 ;;
   *key=*) work "$*" ;;
   *)
     echo 'shift+tab to cycle'
@@ -490,6 +491,45 @@ fn a_dashboard_that_is_closed_takes_its_agents_with_it() {
     assert!(!world.marks().contains("end"), "{}", world.marks());
     let state = std::fs::read_to_string(world.project.join(".forge/state.json")).unwrap();
     assert!(!state.contains("\"holder\""), "{state}");
+}
+
+#[test]
+fn the_exit_code_says_whether_everything_is_done() {
+    // codex fails its task; T-002 waits for that one.
+    let world = World::new();
+    world.task("T-001", "key=fail", AgentType::Codex, &[]);
+    world.task("T-002", "key=a", AgentType::Claude, &[]);
+    let forge_dir = world.project.join(".forge");
+    let mut task = Task::read_from_json(&forge_dir, "T-002").unwrap();
+    task.depends_on = vec!["T-001".into()];
+    task.write_json(&forge_dir).unwrap();
+    let start = &["start", "--i-accept-subscription-risk"][..];
+    let code = |args: &[&str]| {
+        let output = world.run(args);
+        (output.status.code(), said(&output))
+    };
+
+    let (one, text) = code(&["run", "--task", "T-001", "--agent", "codex"]);
+    assert_eq!(one, Some(1), "{text}");
+    for args in [&["run"][..], start] {
+        world.task("T-001", "key=fail", AgentType::Codex, &[]);
+        let (all, text) = code(args);
+        assert_eq!(all, Some(1), "{args:?}: {text}");
+        assert_eq!(world.status("T-002"), TaskStatus::Pending);
+    }
+    assert_eq!(
+        code(&["run", "--task", "T-009", "--agent", "codex"]).0,
+        Some(1)
+    );
+    assert_eq!(code(&["run", "--dry-run"]).0, Some(0));
+
+    // Asked only for the tasks of one agent, and those are done.
+    world.task("T-002", "key=a", AgentType::Claude, &[]);
+    let only = [start, &["--agent", "claude"]].concat();
+    let (claude, text) = code(&only);
+    assert_eq!(claude, Some(0), "{text}");
+    world.task("T-001", "key=a", AgentType::Codex, &[]);
+    assert_eq!(code(&["run"]).0, Some(0));
 }
 
 fn wait_for(there: impl Fn() -> bool) {

@@ -25,7 +25,8 @@ fn spinner_style() -> ProgressStyle {
         ])
 }
 
-pub async fn execute(project_root: &Path, task_id: &str, agent_name: &str) -> anyhow::Result<()> {
+/// Runs one task. Returns the exit code, see [`exit_code`].
+pub async fn execute(project_root: &Path, task_id: &str, agent_name: &str) -> anyhow::Result<i32> {
     let forge_dir = project_root.join(".forge");
 
     if !forge_dir.exists() {
@@ -34,7 +35,7 @@ pub async fn execute(project_root: &Path, task_id: &str, agent_name: &str) -> an
             "!".yellow(),
             "forge init".cyan()
         );
-        return Ok(());
+        return Ok(EXIT_NOT_DONE);
     }
 
     let task_mgr = TaskManager::new(&forge_dir);
@@ -43,7 +44,7 @@ pub async fn execute(project_root: &Path, task_id: &str, agent_name: &str) -> an
 
     if let Err(e) = task_mgr.get_task(task_id) {
         println!("{} Task {} not opened: {e}", "✗".red(), task_id.cyan());
-        return Ok(());
+        return Ok(EXIT_NOT_DONE);
     }
 
     // Parse agent type
@@ -68,7 +69,7 @@ pub async fn execute(project_root: &Path, task_id: &str, agent_name: &str) -> an
                     lock.agent.to_string().dimmed()
                 );
             }
-            std::process::exit(EXIT_LEFT_TO_OTHERS);
+            return Ok(EXIT_LEFT_TO_OTHERS);
         }
         Reserved::NotPending(status) => {
             println!(
@@ -76,7 +77,7 @@ pub async fn execute(project_root: &Path, task_id: &str, agent_name: &str) -> an
                 "✗".red(),
                 task_id.cyan()
             );
-            std::process::exit(EXIT_LEFT_TO_OTHERS);
+            return Ok(EXIT_LEFT_TO_OTHERS);
         }
     };
 
@@ -162,7 +163,7 @@ pub async fn execute(project_root: &Path, task_id: &str, agent_name: &str) -> an
         format!(".forge/results/{task_id}.txt").cyan()
     );
 
-    Ok(())
+    Ok(if result.success { 0 } else { EXIT_NOT_DONE })
 }
 
 /// Build the adapter command for a given agent type.
@@ -279,7 +280,7 @@ pub async fn execute_all(
     project_root: &Path,
     parallel_limit: usize,
     dry_run: bool,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<i32> {
     let forge_dir = project_root.join(".forge");
 
     if !forge_dir.exists() {
@@ -288,7 +289,7 @@ pub async fn execute_all(
             "!".yellow(),
             "forge init".cyan()
         );
-        return Ok(());
+        return Ok(EXIT_NOT_DONE);
     }
 
     let task_mgr = TaskManager::new(&forge_dir);
@@ -300,7 +301,7 @@ pub async fn execute_all(
             "!".yellow(),
             "forge plan --generate".cyan()
         );
-        return Ok(());
+        return Ok(0);
     }
 
     let running_forge = Running::start(&forge_dir)?;
@@ -369,7 +370,7 @@ pub async fn execute_all(
         }
         println!();
         println!("Run without {} to execute.", "--dry-run".cyan());
-        return Ok(());
+        return Ok(0);
     }
 
     // Main loop: keep going until all done or stuck
@@ -616,15 +617,35 @@ pub async fn execute_all(
     );
     println!();
 
-    if left_to_others {
-        drop(running_forge);
-        std::process::exit(EXIT_LEFT_TO_OTHERS);
-    }
-    Ok(())
+    Ok(exit_code(&tasks, left_to_others))
 }
+
+/// A task failed, or could not start because of one that failed.
+pub(crate) const EXIT_NOT_DONE: i32 = 1;
 
 /// `forge run` ended while a task was with somebody else: a claim through MCP, or another forge.
 pub(crate) const EXIT_LEFT_TO_OTHERS: i32 = 3;
+
+/// What a run says with its exit code: 0 only when everything it was asked for is done.
+pub(crate) fn exit_code<'a>(
+    tasks: impl IntoIterator<Item = &'a Task>,
+    left_to_others: bool,
+) -> i32 {
+    let open: Vec<&TaskStatus> = tasks
+        .into_iter()
+        .map(|t| &t.status)
+        .filter(|status| **status != TaskStatus::Completed)
+        .collect();
+    if open.contains(&&TaskStatus::Failed) {
+        EXIT_NOT_DONE
+    } else if left_to_others {
+        EXIT_LEFT_TO_OTHERS
+    } else if !open.is_empty() {
+        EXIT_NOT_DONE
+    } else {
+        0
+    }
+}
 
 /// How long a run that has nothing else to do waits for a claim through MCP: ten minutes, or
 /// `FORGE_CLAIM_WAIT_SECS`.
