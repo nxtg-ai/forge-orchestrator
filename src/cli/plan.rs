@@ -1,3 +1,5 @@
+use super::plan_again::{self, Again, Change};
+use crate::adapters::context_file::without_forge;
 use crate::brain::ForgeBrain;
 use crate::brain::openai::OpenAIBrain;
 use crate::brain::project_env::openai_key;
@@ -6,10 +8,12 @@ use crate::core::event::{EventLogger, EventType, ForgeEvent};
 use crate::core::file_name::project_file;
 use crate::core::finding::{FindingManager, FindingSeverity, FindingType};
 use crate::core::plan::PlanManager;
+use crate::core::reserve::shown;
 use crate::core::state::StateManager;
 use crate::core::task::{AgentType, Task, TaskManager, TaskPhase};
 use colored::Colorize;
 use indicatif::{ProgressBar, ProgressStyle};
+use std::io::{IsTerminal, Write};
 use std::path::Path;
 
 fn spinner_style() -> ProgressStyle {
@@ -41,6 +45,7 @@ pub fn execute(
     generate: bool,
     spec_path: Option<String>,
     from_findings: bool,
+    add: bool,
 ) -> anyhow::Result<()> {
     let forge_dir = project_root.join(".forge");
 
@@ -58,7 +63,7 @@ pub fn execute(
     }
 
     if generate {
-        generate_plan(project_root, &forge_dir, spec_path)?;
+        generate_plan(project_root, &forge_dir, spec_path, add)?;
     } else {
         show_plan(&forge_dir)?;
     }
@@ -87,6 +92,7 @@ fn generate_plan(
     project_root: &Path,
     forge_dir: &Path,
     spec_path: Option<String>,
+    add: bool,
 ) -> anyhow::Result<()> {
     println!("{}", "FORGE — CEO Mode: Plan Generation".bold());
     println!("{}", "=".repeat(40));
@@ -184,7 +190,9 @@ fn generate_plan(
 
     // ── Phase 3: Decompose into tasks ───────────────────────────
     let task_mgr = TaskManager::new(forge_dir);
+    let existing = task_mgr.list_tasks()?;
     let start_id = task_mgr.next_task_number()?;
+    let has_plan = existing.iter().any(plan_again::is_planned);
 
     if start_id > 1 {
         println!(
@@ -194,13 +202,48 @@ fn generate_plan(
             start_id
         );
     }
+    // Before the request, which costs money.
+    if has_plan && !add && !brain.repeats_itself() {
+        may_add(
+            &existing,
+            "The openai brain words its tasks differently each time",
+        )?;
+    }
 
     let sp = new_spinner("Decomposing spec into tasks...");
-    let mut tasks = brain.decompose_plan(&brain_input, &tools_for_brain, start_id)?;
+    let tasks = brain.decompose_plan(&brain_input, &tools_for_brain, start_id)?;
     finish_spinner(
         sp,
         &format!("{} Generated {} tasks", "✓".green(), tasks.len()),
     );
+
+    // A second plan adds what is new, and nothing twice.
+    let again = plan_again::compare(&existing, tasks, start_id, brain.repeats_itself());
+    let others = |t: &Task| {
+        plan_again::is_planned(t)
+            && !plan_again::is_finished(t)
+            && t.plan_version.is_some()
+            && !plan_again::by_default_brain(t)
+    };
+    if brain.repeats_itself() && !add && !again.new.is_empty() && existing.iter().any(others) {
+        may_add(
+            &existing,
+            "The plan that is there comes from another brain, with its own titles",
+        )?;
+    }
+    let changed = take_over(&state_mgr, &again.changed)?;
+    if has_plan {
+        say_what_is_there(&again, &source_label);
+    }
+    let mut tasks = again.new;
+    if tasks.is_empty() {
+        if changed {
+            write_plan(&state.project_name, &task_mgr, forge_dir)?;
+        }
+        println!();
+        println!("{} Nothing new to add.", "✓".green().bold());
+        return Ok(());
+    }
 
     // ── Phase 4: Assign agents ──────────────────────────────────
     let sp = new_spinner("Assigning agents to tasks...");
@@ -212,7 +255,6 @@ fn generate_plan(
 
     // Stamp plan version on all new tasks
     let plan_version = if start_id > 1 {
-        let existing = task_mgr.list_tasks()?;
         existing
             .iter()
             .filter_map(|t| t.plan_version)
@@ -260,14 +302,11 @@ fn generate_plan(
 
     // ── Phase 5: Write to disk ──────────────────────────────────
     let sp = new_spinner("Writing task board...");
-    let task_mgr = TaskManager::new(forge_dir);
     for task in &tasks {
         task_mgr.create_task(task)?;
     }
 
-    let plan_mgr = PlanManager::new(forge_dir);
-    let plan_content = generate_plan_markdown(&state.project_name, &tasks);
-    plan_mgr.write_plan(&plan_content)?;
+    write_plan(&state.project_name, &task_mgr, forge_dir)?;
 
     let event_logger = EventLogger::new(forge_dir);
     event_logger.log(&ForgeEvent::new(
@@ -275,12 +314,7 @@ fn generate_plan(
         format!("Plan generated from {source_label}: {} tasks", tasks.len()),
     ))?;
 
-    let summary = crate::core::state::TaskSummary {
-        total: tasks.len(),
-        pending: tasks.len(),
-        ..Default::default()
-    };
-    state_mgr.update_task_summary(summary)?;
+    state_mgr.refresh_task_summary()?;
     finish_spinner(
         sp,
         &format!("{} Plan written to .forge/plan.md", "✓".green()),
@@ -310,6 +344,113 @@ fn generate_plan(
     );
 
     Ok(())
+}
+
+/// Asks before tasks are added that forge cannot compare with those that are there.
+fn may_add(existing: &[Task], why: &str) -> anyhow::Result<()> {
+    let planned = existing.iter().filter(|t| plan_again::is_planned(t));
+    let finished = planned
+        .clone()
+        .filter(|t| plan_again::is_finished(t))
+        .count();
+    let text = format!(
+        "This project has a plan with {} tasks, {finished} of them finished. {why}, so forge cannot tell \
+         which ones are new, and the same work can come twice.",
+        planned.count()
+    );
+    if !(std::io::stdin().is_terminal() && std::io::stderr().is_terminal()) {
+        anyhow::bail!("{text}\nNothing was added. To add them all: forge plan --generate --add");
+    }
+    eprint!("{text}\nAdd them all? [y/N] ");
+    std::io::stderr().flush()?;
+    let mut answer = String::new();
+    std::io::stdin().read_line(&mut answer)?;
+    if !matches!(answer.trim().to_lowercase().as_str(), "y" | "yes") {
+        anyhow::bail!("Nothing was added.");
+    }
+    Ok(())
+}
+
+/// Gives open tasks the files and the text that the spec has for them now. Nothing else of the task is
+/// written, and it is looked at again: it can have changed since it was compared. One that somebody works
+/// on stays as it is. Returns whether any task changed.
+fn take_over(state_mgr: &StateManager, changed: &[Change]) -> anyhow::Result<bool> {
+    let mut any = false;
+    for Change { id, files, text } in changed {
+        let (mut free, mut before) = (false, None);
+        let done = state_mgr.change_free(id, |now| {
+            free = true;
+            if plan_again::is_finished(now) {
+                return false;
+            }
+            if let Some(files) = files
+                && plan_again::lacks_one_of(now, files)
+            {
+                before = Some(std::mem::replace(&mut now.locked_files, files.clone()));
+            }
+            if let Some(text) = text {
+                now.description = text.clone();
+            }
+            before.is_some() || text.is_some()
+        })?;
+        any |= done;
+        if !free {
+            println!(
+                "  {} {id} changed in the spec, but somebody works on it, so it stays as it is",
+                "!".yellow(),
+            );
+        }
+        if let (Some(files), Some(before)) = (files, before) {
+            let before = match before.is_empty() {
+                true => String::new(),
+                false => format!(" (before: {})", names(&before)),
+            };
+            println!(
+                "  {} {id} has the files {}{before}",
+                "✓".green(),
+                names(files)
+            );
+        }
+        if done && text.is_some() {
+            println!("  {} {id} has the new text", "✓".green());
+        }
+    }
+    Ok(any)
+}
+
+fn say_what_is_there(again: &Again, source_label: &str) {
+    println!(
+        "  {} {} new, {} already there",
+        "→".cyan(),
+        again.new.len(),
+        again.known
+    );
+    for (id, files) in &again.more {
+        println!(
+            "  {} {id} keeps files that {source_label} does not name: {}",
+            "→".cyan(),
+            names(files)
+        );
+    }
+    if !again.gone.is_empty() {
+        println!(
+            "  {} No longer in {source_label}, left as they are: {}",
+            "!".yellow(),
+            again.gone.join(", ")
+        );
+    }
+}
+
+fn names(files: &[String]) -> String {
+    let files: Vec<String> = files.iter().map(|file| shown(file)).collect();
+    files.join(", ")
+}
+
+/// `plan.md` with every task of the plan, not only those of the last pass.
+fn write_plan(project: &str, task_mgr: &TaskManager, forge_dir: &Path) -> anyhow::Result<()> {
+    let mut tasks = task_mgr.list_tasks()?;
+    tasks.retain(plan_again::is_planned);
+    PlanManager::new(forge_dir).write_plan(&generate_plan_markdown(project, &tasks))
 }
 
 fn generate_from_findings(project_root: &Path) -> anyhow::Result<()> {
@@ -557,10 +698,13 @@ fn gather_project_context(project_root: &Path) -> anyhow::Result<String> {
 
         for entry in md_files {
             let name = entry.file_name().to_string_lossy().to_string();
-            if stays_inside(project_root, &entry.path())
-                && let Ok(content) = std::fs::read_to_string(entry.path())
-                && !content.trim().is_empty()
-            {
+            if !stays_inside(project_root, &entry.path()) {
+                continue;
+            }
+            let content = std::fs::read_to_string(entry.path()).unwrap_or_default();
+            // What `forge sync` wrote is the plan itself, and its headings are no work to do.
+            let content = without_forge(&name, &content);
+            if !content.trim().is_empty() {
                 let truncated: String = content.lines().take(100).collect::<Vec<_>>().join("\n");
                 sections.push(format!("# {name}\n\n{truncated}"));
             }
@@ -822,7 +966,46 @@ mod tests {
         assert_eq!(files, 1);
         assert!(inventory.contains("export const label"));
     }
+
+    /// The question before a plan is added can stand for minutes. What somebody writes into a task in
+    /// that time stays, as far as the spec says nothing else about it.
+    #[test]
+    fn what_somebody_wrote_while_forge_asked_stays() {
+        let tmp = tempfile::tempdir().unwrap();
+        let forge_dir = tmp.path().join(".forge");
+        let state_mgr = StateManager::new(&forge_dir);
+        state_mgr.save(&Default::default()).unwrap();
+        let task_mgr = TaskManager::new(&forge_dir);
+        let plan = |spec: &str| RuleBasedBrain.decompose_plan(spec, &[], 1).unwrap();
+        for task in plan("## Login\n## Search\n## Print\n") {
+            task_mgr.create_task(&task).unwrap();
+        }
+        let spec =
+            "## Login\nFiles: src/a.rs\n## Search\nFiles: src/b.rs\n## Print\nFiles: src/c.rs\n";
+        let again = plan_again::compare(&task_mgr.list_tasks().unwrap(), plan(spec), 4, true);
+        assert_eq!(again.changed.len(), 3);
+
+        let write = |id: &str, change: fn(&mut Task)| {
+            let mut task = task_mgr.get_task(id).unwrap();
+            change(&mut task);
+            task_mgr.update_task(&task).unwrap();
+        };
+        write("T-001", |t| t.description = "Login with a passkey".into());
+        write("T-002", |t| {
+            t.locked_files = vec!["src/b.rs".into(), "src/by_hand.rs".into()]
+        });
+        write("T-003", |t| t.status = TaskStatus::Completed);
+        assert!(take_over(&state_mgr, &again.changed).unwrap());
+        let task = task_mgr.get_task("T-001").unwrap();
+        assert_eq!(task.description, "Login with a passkey");
+        assert_eq!(task.locked_files, ["src/a.rs"]);
+        let task = task_mgr.get_task("T-002").unwrap();
+        assert_eq!(task.locked_files, ["src/b.rs", "src/by_hand.rs"]);
+        assert!(task_mgr.get_task("T-003").unwrap().locked_files.is_empty());
+    }
+
     use crate::core::finding::{Finding, FindingSeverity, FindingType};
+    use crate::core::task::TaskStatus;
 
     fn setup_forge_project(tmp: &std::path::Path) {
         let forge_dir = tmp.join(".forge");

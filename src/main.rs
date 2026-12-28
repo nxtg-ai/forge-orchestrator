@@ -70,8 +70,9 @@ async fn main() -> anyhow::Result<()> {
             generate,
             spec,
             from_findings,
+            add,
         } => {
-            cli::plan::execute(&project_root, generate, spec, from_findings)?;
+            cli::plan::execute(&project_root, generate, spec, from_findings, add)?;
         }
         Commands::Status {
             events,

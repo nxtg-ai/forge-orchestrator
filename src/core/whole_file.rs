@@ -169,11 +169,13 @@ mod tests {
             let file = dir.path().join("a.md");
             std::fs::write(&file, "x").unwrap();
             std::fs::set_permissions(&file, std::fs::Permissions::from_mode(mode)).unwrap();
+            // A Windows drive below WSL can keep no such permissions.
+            let before = std::fs::metadata(&file).unwrap().permissions().mode();
             let copy = keep_copy(&file, b"x").unwrap();
             write_atomic(&file, b"y").unwrap();
             for path in [file, copy] {
                 let now = std::fs::metadata(path).unwrap().permissions().mode();
-                assert_eq!(now & 0o777, mode);
+                assert_eq!(now, before);
             }
         }
     }

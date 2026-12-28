@@ -283,11 +283,21 @@ impl ForgeBrain for RuleBasedBrain {
             tasks.push(Task::new(
                 format!("T-{start_id:03}"),
                 "Implement specification",
-                spec.chars().take(500).collect::<String>(),
+                // Without the list of source files, which changes while the spec does not.
+                spec.split("\n\n---\n\nEXISTING CODEBASE INVENTORY:")
+                    .next()
+                    .unwrap_or_default()
+                    .chars()
+                    .take(500)
+                    .collect::<String>(),
             ));
         }
 
         Ok(tasks)
+    }
+
+    fn repeats_itself(&self) -> bool {
+        true
     }
 
     fn assign_task(&self, task: &Task, available_tools: &[AgentType]) -> anyhow::Result<AgentType> {

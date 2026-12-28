@@ -322,6 +322,9 @@ fn settings_of_agy_that_forge_cannot_read_stay() {
         let kept = world.root.path().join("home/dotfiles.json");
         std::fs::write(&kept, r#"{"theme": "dark", "trustedWorkspaces": ["/x"]}"#).unwrap();
         std::fs::set_permissions(&kept, std::fs::Permissions::from_mode(0o600)).unwrap();
+        // A Windows drive below WSL can keep no such permissions.
+        let mode = |file: &PathBuf| std::fs::metadata(file).unwrap().permissions().mode();
+        let before = mode(&kept);
         std::fs::remove_file(&settings).unwrap();
         symlink(&kept, &settings).unwrap();
         world.go(way);
@@ -331,8 +334,7 @@ fn settings_of_agy_that_forge_cannot_read_stay() {
         assert_eq!(now["theme"], "dark");
         assert_eq!(now["trustedWorkspaces"][0], "/x");
         assert_eq!(now["trustedWorkspaces"][1], world.project.to_str().unwrap());
-        let mode = std::fs::metadata(&kept).unwrap().permissions().mode();
-        assert_eq!(mode & 0o777, 0o600);
+        assert_eq!(mode(&kept), before);
     }
 }
 
@@ -418,4 +420,30 @@ fn two_projects_at_once_are_both_in_the_settings_of_agy() {
     for project in &others {
         assert!(text.contains(project.to_str().unwrap()), "{text}");
     }
+}
+
+/// Without a spec forge plans from the project's texts. The ones it wrote itself hold the plan, not
+/// more work; what a person wrote around them counts.
+#[test]
+fn the_part_of_forge_is_no_new_work() {
+    let world = World::new();
+    std::fs::rename(
+        world.project.join("SPEC.md"),
+        world.project.join("README.md"),
+    )
+    .unwrap();
+    world.forge(&["sync"]);
+    for name in FILES {
+        assert!(world.read(name).contains("## "), "{name}");
+    }
+    let said = world.forge(&["plan", "--generate"]);
+    assert!(said.contains("Nothing new to add"), "{said}");
+    world.write("CLAUDE.md", &of_v1_9_0("CLAUDE.md"));
+    let said = world.forge(&["plan", "--generate"]);
+    assert!(said.contains("Nothing new to add"), "{said}");
+
+    let text = world.read("AGENTS.md");
+    world.write("AGENTS.md", &format!("{text}\n## Print the receipt\n"));
+    let said = world.forge(&["plan", "--generate"]);
+    assert!(said.contains("1 new, 3 already there"), "{said}");
 }

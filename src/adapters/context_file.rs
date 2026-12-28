@@ -145,6 +145,16 @@ fn renew(old: &str, name: &str, text: &str) -> Option<(String, bool)> {
     Some((format!("{bom}{block}{after}"), true))
 }
 
+/// The text of such a file without the part of forge: what somebody else wrote.
+pub fn without_forge(name: &str, text: &str) -> String {
+    // The new part is empty here, so what is left around it is the rest.
+    let empty = block(name, "", if text.contains("\r\n") { "\r\n" } else { "\n" });
+    match renew(text, name, "") {
+        Some((rest, _)) => rest.replacen(&empty, "", 1),
+        None => text.to_string(),
+    }
+}
+
 /// A text with one part of forge.
 struct Part<'a> {
     before: &'a str,
@@ -316,6 +326,20 @@ mod tests {
         ] {
             assert_eq!(renewed(&theirs), None, "{theirs}");
         }
+    }
+
+    #[test]
+    fn what_somebody_else_wrote_is_left() {
+        let mine = "# Mine\nabove\n";
+        for text in [part("old"), text("old")] {
+            assert_eq!(without_forge(NAME, &text).trim(), "");
+            assert_eq!(
+                without_forge(NAME, &format!("{text}below\n")).trim(),
+                "below"
+            );
+        }
+        assert_eq!(without_forge(NAME, &format!("{mine}{}", part("old"))), mine);
+        assert_eq!(without_forge(NAME, mine), mine);
     }
 
     #[test]

@@ -10,6 +10,8 @@ pub mod init;
 pub mod mcp;
 /// Master plan generation and display from SPEC.md or UAT findings.
 pub mod plan;
+/// A plan that is made again, compared with the tasks that are there.
+mod plan_again;
 /// Declarative tmux pod management (cosmux parity surface). Unix-only (tmux + flock(2)); the
 /// `PodVerb` clap surface below stays cross-platform so `forge pod` parses everywhere, but the
 /// handlers compile only on Unix — Windows stubs the dispatch.
@@ -81,6 +83,11 @@ pub enum Commands {
         /// Generate fix tasks from UAT findings (.forge/findings/)
         #[arg(long)]
         from_findings: bool,
+
+        /// With --generate: add to the plan that is there without asking, where forge cannot tell
+        /// which tasks are new
+        #[arg(long, requires = "generate")]
+        add: bool,
     },
 
     /// Show orchestration status — task board, agent activity, governance
