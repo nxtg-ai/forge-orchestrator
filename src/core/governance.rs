@@ -971,6 +971,33 @@ mod tests {
     }
 
     #[test]
+    fn a_lock_is_orphaned_only_when_its_forge_is_gone() {
+        use crate::core::{reserve::Running, state::StateManager, task::AgentType};
+        let dir = TempDir::new().unwrap();
+        setup_initialized_project(&dir);
+        let forge_dir = dir.path().join(".forge");
+        let tasks = crate::core::task::TaskManager::new(&forge_dir);
+        let mut task = crate::core::task::Task::new("T-001", "Work", "");
+        tasks.create_task(&task).unwrap();
+        let running = Running::start(&forge_dir).unwrap();
+        StateManager::new(&forge_dir)
+            .reserve("T-001", &AgentType::Claude, Some(&running), false)
+            .unwrap();
+        // Reported as done, and its agent still works.
+        task.status = crate::core::task::TaskStatus::Completed;
+        tasks.update_task(&task).unwrap();
+        let orphaned = || {
+            let findings = GovernanceChecker::new(dir.path()).check_architecture();
+            findings
+                .iter()
+                .any(|f| f.message.contains("Orphaned file lock for T-001"))
+        };
+        assert!(!orphaned());
+        drop(running);
+        assert!(orphaned());
+    }
+
+    #[test]
     fn test_check_architecture_early_return_on_missing_forge_dir() {
         let dir = TempDir::new().unwrap();
         let checker = GovernanceChecker::new(dir.path());

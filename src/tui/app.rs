@@ -4698,6 +4698,28 @@ mod tests {
     }
 
     #[test]
+    fn the_ship_phase_waits_for_the_last_agent_and_then_comes() {
+        let (_tmp, mut app, _tx, _rx) = with_a_running_task();
+        let tasks = TaskManager::new(&app.forge_dir);
+        let mut task = tasks.get_task("T-001").unwrap();
+        task.status = TaskStatus::Completed; // reported through MCP, its agent still works
+        tasks.update_task(&task).unwrap();
+        app.phase = DashboardPhase::Complete;
+        app.reload_tasks().unwrap();
+        for _ in 0..2 {
+            assert!(!app.check_phase_transition());
+        }
+        let waits = |e: &&String| e.contains("SHIP waits: still being worked on: T-001");
+        assert_eq!(app.events.iter().filter(waits).count(), 1, "said once");
+        assert_eq!(status_of(&app), TaskStatus::Completed, "still there");
+
+        app.end("T-001", |_| {}).unwrap();
+        assert!(app.check_phase_transition());
+        assert!(app.phase == DashboardPhase::Ship);
+        assert!(app.events.iter().any(|e| e.contains("SHIP: Archived")));
+    }
+
+    #[test]
     fn a_ship_phase_that_cannot_archive_deletes_nothing() {
         let (_tmp, mut app, _tx, _rx) = with_a_running_task();
         app.run_ship_phase();
