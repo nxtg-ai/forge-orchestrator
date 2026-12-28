@@ -16,7 +16,7 @@ Generated from the conventional-commit subjects merged since the last release ta
 
 ## [1.9.1] - 2026-12-28
 
-**Please upgrade if you have your own `CLAUDE.md`, `AGENTS.md` or `ANTIGRAVITY.md`, or settings with comments in agy.** Up to v1.9.0 `forge sync`, and `forge start` when it ends, replaced these three files, also when you had written them yourself. From this version on, what you wrote stays.
+**Please upgrade if you have your own `CLAUDE.md`, `AGENTS.md` or `ANTIGRAVITY.md`, or a settings file of Antigravity CLI (agy) with a comment in it.** Up to v1.9.0 `forge sync`, and `forge start` when it ends, replaced these three files, also when you had written them yourself. From this version on, what you wrote stays.
 
 **If you miss one of your files:** when it was committed, `git log -- CLAUDE.md` shows the commits, and `git checkout <commit> -- CLAUDE.md` brings that state back. Forge kept no copy.
 
