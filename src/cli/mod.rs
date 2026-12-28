@@ -134,7 +134,11 @@ pub enum Commands {
     },
 
     /// Reconcile state — update summaries, render adapter configs, check governance
-    Sync,
+    Sync {
+        /// Give back a task that an agent claimed through MCP and will not finish
+        #[arg(long, value_name = "TASK")]
+        give_back: Option<String>,
+    },
 
     /// Start the MCP server (stdio transport) — AI tools connect to query/update state
     Mcp,

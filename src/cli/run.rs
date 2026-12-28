@@ -5,7 +5,8 @@ use crate::adapters::{ToolAdapter, execute_command_async};
 use crate::consent::agent_settings;
 use crate::core::event::{EventLogger, EventType, ForgeEvent};
 use crate::core::file_name::file_in;
-use crate::core::state::StateManager;
+use crate::core::reserve::{self, Reserved, Running};
+use crate::core::state::{FileLock, StateManager};
 use crate::core::task::{AgentType, CompletedBySource, Task, TaskManager, TaskStatus};
 use crate::tui::app::commit_type_for_task;
 use colored::Colorize;
@@ -40,50 +41,44 @@ pub async fn execute(project_root: &Path, task_id: &str, agent_name: &str) -> an
     let state_mgr = StateManager::new(&forge_dir);
     let event_logger = EventLogger::new(&forge_dir);
 
-    // Load task
-    let mut task = match task_mgr.get_task(task_id) {
-        Ok(t) => t,
-        Err(e) => {
-            println!("{} Task {} not opened: {e}", "✗".red(), task_id.cyan());
-            return Ok(());
-        }
-    };
+    if let Err(e) = task_mgr.get_task(task_id) {
+        println!("{} Task {} not opened: {e}", "✗".red(), task_id.cyan());
+        return Ok(());
+    }
 
     // Parse agent type
     let agent_type: AgentType = agent_name.parse()?;
     // Per-agent settings, as far as the user has allowed them. Fails before the task is touched.
     let (auth_mode, permissions) = agent_settings(project_root, &agent_type.to_string())?;
 
-    // Check for file conflicts
-    if !task.locked_files.is_empty() {
-        let conflicts = state_mgr.check_file_conflicts(&task.locked_files)?;
-        if !conflicts.is_empty() {
+    // Check for file conflicts, reserve the files and mark the task, in one step
+    let running = Running::start(&forge_dir)?;
+    let task = match state_mgr.reserve(task_id, &agent_type, Some(&running), true)? {
+        Reserved::Yes(task) => *task,
+        Reserved::Held(held) => {
             println!(
                 "{} File conflict detected! The following files are locked:",
                 "✗".red()
             );
-            for conflict in &conflicts {
+            for lock in &held {
                 println!(
                     "  {} locked by task {} ({})",
-                    conflict.files.join(", ").yellow(),
-                    conflict.task_id.cyan(),
-                    conflict.agent.to_string().dimmed()
+                    reserve::shown(&lock.files.join(", ")).yellow(),
+                    reserve::shown(&lock.task_id).cyan(),
+                    lock.agent.to_string().dimmed()
                 );
             }
-            return Ok(());
+            std::process::exit(EXIT_LEFT_TO_OTHERS);
         }
-    }
-
-    // Update task status
-    task.status = TaskStatus::InProgress;
-    task.assigned_to = Some(agent_type.clone());
-    task.updated_at = chrono::Utc::now();
-    task_mgr.update_task(&task)?;
-
-    // Lock files
-    if !task.locked_files.is_empty() {
-        state_mgr.lock_files(task_id, agent_type.clone(), task.locked_files.clone())?;
-    }
+        Reserved::NotPending(status) => {
+            println!(
+                "{} Task {} is being worked on already ({status:?})",
+                "✗".red(),
+                task_id.cyan()
+            );
+            std::process::exit(EXIT_LEFT_TO_OTHERS);
+        }
+    };
 
     // Log start event
     event_logger.log(
@@ -98,20 +93,34 @@ pub async fn execute(project_root: &Path, task_id: &str, agent_name: &str) -> an
     sp.set_message(format!("Running {} on {}...", agent_name, task_id));
     sp.enable_steady_tick(std::time::Duration::from_millis(80));
 
-    let cmd = build_adapter_command(&task, project_root, &agent_type, &auth_mode, &permissions);
-    let result = execute_command_async(cmd).await?;
+    let mut cmd = build_adapter_command(&task, project_root, &agent_type, &auth_mode, &permissions);
+    running.hand_to(&mut cmd);
+    let result = match execute_command_async(cmd).await {
+        Ok(result) => result,
+        Err(e) => {
+            state_mgr.end(task_id, Some(&running), |t| t.status = TaskStatus::Failed)?;
+            return Err(e);
+        }
+    };
 
     // Save result
     let results_dir = forge_dir.join("results");
     std::fs::create_dir_all(&results_dir)?;
     std::fs::write(file_in(&results_dir, task_id, "txt")?, &result.output)?;
 
-    // Update task status based on result
+    // Update task status based on result, and unlock its files
+    let by = agent_type.clone();
+    state_mgr.end(task_id, Some(&running), |task| {
+        if result.success {
+            task.status = TaskStatus::Completed;
+            task.completed_at = Some(chrono::Utc::now());
+            task.completed_by = Some(by);
+            task.completed_by_source = Some(CompletedBySource::Engine);
+        } else {
+            task.status = TaskStatus::Failed;
+        }
+    })?;
     if result.success {
-        task.status = TaskStatus::Completed;
-        task.completed_at = Some(chrono::Utc::now());
-        task.completed_by = Some(agent_type.clone());
-        task.completed_by_source = Some(CompletedBySource::Engine);
         sp.finish_and_clear();
         println!("  {} {} completed", "✓".green(), task_id);
 
@@ -124,7 +133,6 @@ pub async fn execute(project_root: &Path, task_id: &str, agent_name: &str) -> an
             .with_agent(agent_type),
         )?;
     } else {
-        task.status = TaskStatus::Failed;
         sp.finish_and_clear();
         println!(
             "  {} {} failed (exit code: {})",
@@ -142,12 +150,6 @@ pub async fn execute(project_root: &Path, task_id: &str, agent_name: &str) -> an
             .with_agent(agent_type),
         )?;
     }
-
-    task.updated_at = chrono::Utc::now();
-    task_mgr.update_task(&task)?;
-
-    // Unlock files
-    state_mgr.unlock_files(task_id)?;
 
     // Show output preview
     println!();
@@ -292,8 +294,7 @@ pub async fn execute_all(
     let task_mgr = TaskManager::new(&forge_dir);
     let state_mgr = StateManager::new(&forge_dir);
 
-    let tasks = task_mgr.list_tasks()?;
-    if tasks.is_empty() {
+    if task_mgr.list_tasks()?.is_empty() {
         println!(
             "{} No tasks found. Run {} first.",
             "!".yellow(),
@@ -302,15 +303,10 @@ pub async fn execute_all(
         return Ok(());
     }
 
-    // Reset orphaned in-progress tasks (same as dashboard DX-021)
-    for task in &tasks {
-        if matches!(task.status, TaskStatus::InProgress | TaskStatus::Assigned) {
-            let mut updated = task.clone();
-            updated.status = TaskStatus::Pending;
-            updated.updated_at = chrono::Utc::now();
-            task_mgr.update_task(&updated)?;
-        }
-    }
+    let running_forge = Running::start(&forge_dir)?;
+    // Tasks that a forge left behind when it ended (same as dashboard DX-021)
+    state_mgr.free_left_behind()?;
+    let tasks = task_mgr.list_tasks()?;
 
     let total = tasks.len();
     let completed_count = tasks
@@ -328,6 +324,11 @@ pub async fn execute_all(
         total - completed_count
     );
     println!("  Parallel: {}", parallel_limit);
+    if parallel_limit > 1
+        && let Some(silent) = reserve::without_files(&tasks)
+    {
+        println!("  {} {silent}", "!".yellow());
+    }
     println!();
 
     if dry_run {
@@ -375,6 +376,10 @@ pub async fn execute_all(
     let start_time = Instant::now();
     let mut running: HashMap<String, tokio::task::JoinHandle<(String, AgentType, bool, i32)>> =
         HashMap::new();
+    // What each waiting task was last said to wait for, and since when only claims are in the way.
+    let mut said: HashMap<String, String> = HashMap::new();
+    let mut only_claims_since: Option<Instant> = None;
+    let mut left_to_others = false;
 
     loop {
         let tasks = task_mgr.list_tasks()?;
@@ -398,13 +403,13 @@ pub async fn execute_all(
             .filter(|t| t.status == TaskStatus::Pending && !t.is_blocked(&completed_ids))
             .collect();
 
-        // Spawn up to parallel_limit
-        let slots = parallel_limit.saturating_sub(running.len());
-        for task in ready.into_iter().take(slots) {
-            if running.contains_key(&task.id) {
-                continue;
+        // Spawn up to parallel_limit. A task whose files are held waits; the next one may start.
+        let mut held_by: Vec<FileLock> = Vec::new();
+        let mut started = false;
+        for task in ready {
+            if running.len() >= parallel_limit.max(1) {
+                break;
             }
-
             let agent = task.assigned_to.clone().unwrap_or(AgentType::Claude);
             let agent = if agent == AgentType::Any {
                 AgentType::Claude
@@ -414,27 +419,32 @@ pub async fn execute_all(
 
             let (auth_mode, permissions) = agent_settings(project_root, &agent.to_string())?;
 
-            // Mark as in-progress
-            let mut updated = task.clone();
-            updated.status = TaskStatus::InProgress;
-            updated.assigned_to = Some(agent.clone());
-            updated.updated_at = chrono::Utc::now();
-            task_mgr.update_task(&updated)?;
+            match state_mgr.reserve(&task.id, &agent, Some(&running_forge), false)? {
+                Reserved::Yes(_) => {}
+                Reserved::Held(held) => {
+                    let waits = reserve::waits_for(&held);
+                    if said.get(&task.id) != Some(&waits) {
+                        let id = reserve::shown(&task.id);
+                        println!("  {} {id} waits for {waits}", "⏳".yellow());
+                        said.insert(task.id.clone(), waits);
+                    }
+                    held_by.extend(held);
+                    continue;
+                }
+                // Another forge or an agent took it a moment ago.
+                Reserved::NotPending(_) => continue,
+            }
+            started = true;
 
             println!("  {} {} started on {}", "▶".cyan(), task.id, agent);
 
             let task_clone = task.clone();
-            let project_root = project_root.to_path_buf();
             let agent_clone = agent.clone();
+            let mut cmd =
+                build_adapter_command(task, project_root, &agent, &auth_mode, &permissions);
+            running_forge.hand_to(&mut cmd);
 
             let handle = tokio::spawn(async move {
-                let cmd = build_adapter_command(
-                    &task_clone,
-                    &project_root,
-                    &agent_clone,
-                    &auth_mode,
-                    &permissions,
-                );
                 let result = execute_command_async(cmd).await;
 
                 match result {
@@ -454,6 +464,7 @@ pub async fn execute_all(
             }
         }
 
+        let finished_one = !finished.is_empty();
         for task_id in finished {
             if let Some(handle) = running.remove(&task_id) {
                 match handle.await {
@@ -479,41 +490,99 @@ pub async fn execute_all(
                                 updated.status = TaskStatus::Failed;
                                 println!("  {} {} failed (exit {})", "✗".red(), tid, exit_code);
                             }
-                            updated.updated_at = chrono::Utc::now();
-                            task_mgr.update_task(&updated).ok();
-                            state_mgr.unlock_files(&tid).ok();
+                            let end = |t: &mut Task| {
+                                t.status = updated.status;
+                                t.completed_at = updated.completed_at.or(t.completed_at);
+                            };
+                            state_mgr.end(&tid, Some(&running_forge), end)?;
                         }
                     }
                     Err(e) => {
                         println!("  {} {} panicked: {}", "✗".red(), task_id, e);
+                        let fail = |t: &mut Task| t.status = TaskStatus::Failed;
+                        state_mgr.end(&task_id, Some(&running_forge), fail)?;
                     }
                 }
             }
         }
 
-        // If nothing is running and nothing is ready, we're stuck
-        if running.is_empty() {
+        // Nothing of ours works, and nothing could start: is anybody else in the way?
+        if running.is_empty() && !started && !finished_one {
+            // A forge that ended a moment ago leaves its tasks and files to us.
+            if !state_mgr.free_left_behind()?.is_empty() {
+                continue;
+            }
             let tasks = task_mgr.list_tasks()?;
+            let done: Vec<String> = tasks
+                .iter()
+                .filter(|t| t.status == TaskStatus::Completed)
+                .map(|t| t.id.clone())
+                .collect();
             let pending: Vec<_> = tasks
                 .iter()
                 .filter(|t| t.status == TaskStatus::Pending)
                 .collect();
-            if !pending.is_empty() {
-                println!();
-                println!(
-                    "  {} {} tasks blocked — dependencies failed or circular",
-                    "!".yellow(),
-                    pending.len()
-                );
-                for t in &pending {
+            if held_by.is_empty() && pending.iter().any(|t| !t.is_blocked(&done)) {
+                // It became ready since the start of this round.
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                continue;
+            }
+            let with_others: Vec<_> = tasks
+                .iter()
+                .filter(|t| matches!(t.status, TaskStatus::InProgress | TaskStatus::Assigned))
+                .collect();
+            if with_others.is_empty() && held_by.is_empty() {
+                if !pending.is_empty() {
+                    println!();
                     println!(
-                        "    {} blocked by: {}",
-                        t.id.dimmed(),
-                        t.depends_on.join(", ")
+                        "  {} {} tasks blocked — dependencies failed or circular",
+                        "!".yellow(),
+                        pending.len()
                     );
+                    for t in &pending {
+                        println!(
+                            "    {} blocked by: {}",
+                            t.id.dimmed(),
+                            t.depends_on.join(", ")
+                        );
+                    }
                 }
                 break;
             }
+
+            // A forge that runs will finish or end. A claim through MCP can stay for ever.
+            let locks = state_mgr.load()?.active_locks;
+            let by_a_forge = |id: &str| locks.get(id).is_some_and(|lock| lock.holder.is_some());
+            let forge_works = with_others.iter().any(|t| by_a_forge(&t.id))
+                || held_by.iter().any(|lock| lock.holder.is_some());
+            let since = *only_claims_since.get_or_insert_with(Instant::now);
+            if forge_works && !pending.is_empty() {
+                only_claims_since = None;
+            } else if pending.is_empty() || since.elapsed() >= claim_wait() {
+                left_to_others = true;
+                println!();
+                for t in &with_others {
+                    println!(
+                        "  {} {} is not finished, and not with this run ({})",
+                        "!".yellow(),
+                        t.id,
+                        if by_a_forge(&t.id) {
+                            "another forge works on it".to_string()
+                        } else {
+                            format!(
+                                "claimed through MCP; give it back with: forge sync --give-back {}",
+                                t.id
+                            )
+                        }
+                    );
+                }
+                for t in &pending {
+                    println!("  {} {} did not start", "!".yellow(), t.id);
+                }
+                break;
+            }
+        } else {
+            only_claims_since = None;
         }
 
         tokio::time::sleep(tokio::time::Duration::from_millis(500)).await;
@@ -547,7 +616,24 @@ pub async fn execute_all(
     );
     println!();
 
+    if left_to_others {
+        drop(running_forge);
+        std::process::exit(EXIT_LEFT_TO_OTHERS);
+    }
     Ok(())
+}
+
+/// `forge run` ended while a task was with somebody else: a claim through MCP, or another forge.
+pub(crate) const EXIT_LEFT_TO_OTHERS: i32 = 3;
+
+/// How long a run that has nothing else to do waits for a claim through MCP: ten minutes, or
+/// `FORGE_CLAIM_WAIT_SECS`.
+pub(crate) fn claim_wait() -> std::time::Duration {
+    let secs = std::env::var("FORGE_CLAIM_WAIT_SECS")
+        .ok()
+        .and_then(|secs| secs.parse().ok())
+        .unwrap_or(600);
+    std::time::Duration::from_secs(secs)
 }
 
 #[cfg(test)]
