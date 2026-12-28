@@ -204,6 +204,8 @@ pub fn clean_state(forge_dir: &Path) -> anyhow::Result<()> {
             state.current_phase = None;
             state.updated_at = Utc::now();
             state.active_locks.clear();
+            // The next cycle begins again at T-001, which is another task then.
+            state.given_back.clear();
             state_mgr.write(&state)?;
         }
 
@@ -371,6 +373,7 @@ mod tests {
         let state = crate::core::state::ForgeState {
             project_name: "test".into(),
             current_phase: Some("complete".into()),
+            given_back: [("T-001".into(), crate::core::task::AgentType::Claude)].into(),
             ..Default::default()
         };
         state_mgr.save(&state).unwrap();
@@ -379,6 +382,7 @@ mod tests {
 
         let cleaned = state_mgr.load().unwrap();
         assert!(cleaned.current_phase.is_none());
+        assert!(cleaned.given_back.is_empty());
         assert!(!forge_dir.join("tasks/T-001.json").exists());
         assert_eq!(tasks.get_task("T-002").unwrap().title, "New");
     }
