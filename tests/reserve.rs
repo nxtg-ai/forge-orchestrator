@@ -180,6 +180,11 @@ impl World {
 
     /// One call to a fresh MCP server; the text of the answer.
     fn mcp(&self, tool: &str, arguments: serde_json::Value) -> String {
+        self.mcp_calls(&[(tool, arguments)]).remove(0)
+    }
+
+    /// The answers of one server to these calls.
+    fn mcp_calls(&self, calls: &[(&str, serde_json::Value)]) -> Vec<String> {
         let mut child = self
             .command(&["mcp"])
             .stdin(Stdio::piped())
@@ -188,16 +193,21 @@ impl World {
             .spawn()
             .unwrap();
         let init = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#;
-        let call = serde_json::json!({
-            "jsonrpc": "2.0", "id": 2, "method": "tools/call",
-            "params": { "name": tool, "arguments": arguments }
-        });
         let mut stdin = child.stdin.take().unwrap();
-        writeln!(stdin, "{init}\n{call}").unwrap();
+        writeln!(stdin, "{init}").unwrap();
+        for (i, (tool, arguments)) in calls.iter().enumerate() {
+            let call = serde_json::json!({
+                "jsonrpc": "2.0", "id": i + 2, "method": "tools/call",
+                "params": { "name": tool, "arguments": arguments }
+            });
+            writeln!(stdin, "{call}").unwrap();
+        }
         drop(stdin);
         let output = child.wait_with_output().unwrap();
         let text = String::from_utf8_lossy(&output.stdout).into_owned();
-        text.lines().last().unwrap_or_default().to_string()
+        let answers: Vec<String> = text.lines().skip(1).map(String::from).collect();
+        assert_eq!(answers.len(), calls.len(), "{text}");
+        answers
     }
 
     fn claim(&self, id: &str) -> String {
@@ -558,7 +568,9 @@ fn the_mark_tells_two_sessions_of_the_same_agent_apart() {
             serde_json::json!({"claim": old[0]}),
             serde_json::json!({"claim": old[rounds - 1], "agent": "claude"}),
             serde_json::json!({"claim": "000000000000"}),
+            // A field that is filled in with nothing says nothing.
             serde_json::json!({"claim": ""}),
+            serde_json::json!({"claim": "  ", "agent": "claude"}),
         ] {
             let answer = done(late.clone());
             assert!(answer.contains("Nothing was changed"), "{late}: {answer}");
@@ -574,11 +586,11 @@ fn the_mark_tells_two_sessions_of_the_same_agent_apart() {
             said.push(std::fs::read_to_string(world.project.join(".forge").join(file)).unwrap());
         }
         assert!(said.iter().all(|text| !text.contains(&mark)), "{said:?}");
-        let state: serde_json::Value = serde_json::from_str(&said[9]).unwrap();
+        let state: serde_json::Value = serde_json::from_str(&said[10]).unwrap();
         let sum = state["active_locks"]["T-001"]["mark"].as_str().unwrap();
         let late = done(serde_json::json!({"claim": sum}));
         assert!(late.contains("Nothing was changed"), "{late}");
-        assert!(said[6].contains("active_locks") && said[6].contains("src/a.rs"));
+        assert!(said[7].contains("active_locks") && said[7].contains("src/a.rs"));
 
         let now = done(serde_json::json!({"claim": mark, "result_summary": "one"}));
         assert_eq!(world.status("T-001"), TaskStatus::Completed, "{now}");
@@ -605,6 +617,23 @@ fn a_report_without_a_mark_counts_as_long_as_nothing_was_given_back() {
     assert_eq!(world.status("T-001"), TaskStatus::Assigned);
     let now = done(serde_json::json!({"task_id": "T-001"}));
     assert_eq!(world.status("T-001"), TaskStatus::Completed, "{now}");
+}
+
+/// The connection that made the claim is known by itself, also after a give-back.
+#[test]
+fn the_connection_that_claimed_needs_no_mark() {
+    let world = World::new();
+    for (id, given_back) in [("T-001", false), ("T-002", true)] {
+        world.task(id, "key=a", AgentType::Claude, &[]);
+        if given_back {
+            world.claim(id);
+            assert!(world.run(&["sync", "--give-back", id]).status.success());
+        }
+        let claim = serde_json::json!({"task_id": id, "agent": "claude"});
+        let done = serde_json::json!({"task_id": id, "claim": ""});
+        let said = world.mcp_calls(&[("forge_claim_task", claim), ("forge_complete_task", done)]);
+        assert_eq!(world.status(id), TaskStatus::Completed, "{said:?}");
+    }
 }
 
 /// An agent that forge started reports through a server of its own. That one claimed nothing.
@@ -642,7 +671,7 @@ fn an_agent_of_forge_needs_no_mark_after_a_give_back() {
     assert!(late.contains("Nothing was changed"), "{late}");
     let now = world.mcp(
         "forge_complete_task",
-        serde_json::json!({"task_id": "T-001", "agent": "claude"}),
+        serde_json::json!({"task_id": "T-001", "agent": "claude", "claim": ""}),
     );
     assert_eq!(world.status("T-001"), TaskStatus::Completed, "{now}");
     std::fs::write(world.root.path().join("go"), "").unwrap();

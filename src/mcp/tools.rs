@@ -525,7 +525,8 @@ fn handle_complete_task(args: &Value, forge_dir: &Path) -> CallToolResult {
 
     let mark = match args.get("claim") {
         None | Some(Value::Null) => None,
-        Some(Value::String(s)) => Some(s.trim()),
+        // Some agents fill in every field they may leave out.
+        Some(Value::String(s)) => Some(s.trim()).filter(|mark| !mark.is_empty()),
         Some(other) => {
             return CallToolResult::error(format!(
                 "Invalid claim: expected the mark from forge_claim_task, got {other}"
