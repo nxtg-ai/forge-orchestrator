@@ -82,6 +82,7 @@ type ProviderTracker = Arc<Mutex<HashMap<AgentType, ProviderState>>>;
 pub async fn execute_loop(project_root: &Path, agent_filter: Option<&str>) -> anyhow::Result<i32> {
     let forge_dir = project_root.join(".forge");
     let mut pass = 0u32;
+    let mut asked = None;
     const MAX_PASSES: u32 = 5;
 
     loop {
@@ -97,7 +98,7 @@ pub async fn execute_loop(project_root: &Path, agent_filter: Option<&str>) -> an
             println!();
         }
 
-        let code = execute(project_root, agent_filter).await?;
+        let code = one_pass(project_root, agent_filter, &mut asked).await?;
         if code == EXIT_LEFT_TO_OTHERS {
             return Ok(code);
         }
@@ -105,9 +106,10 @@ pub async fn execute_loop(project_root: &Path, agent_filter: Option<&str>) -> an
         // Check remaining work
         let task_mgr = TaskManager::new(&forge_dir);
         let mut tasks = task_mgr.list_tasks()?;
-        if let Some(agent) = agent_filter {
-            let agent: AgentType = agent.parse()?;
-            tasks.retain(|t| t.assigned_to.as_ref() == Some(&agent));
+        if agent_filter.is_some()
+            && let Some(asked) = &asked
+        {
+            tasks.retain(|t| asked.contains(&t.id));
         }
         let pending = tasks
             .iter()
@@ -167,6 +169,16 @@ pub async fn execute_loop(project_root: &Path, agent_filter: Option<&str>) -> an
 /// one task per agent type, with retry, progress tracking, and auto-sync.
 /// Returns the exit code, see [`exit_code`].
 pub async fn execute(project_root: &Path, agent_filter: Option<&str>) -> anyhow::Result<i32> {
+    one_pass(project_root, agent_filter, &mut None).await
+}
+
+/// `asked` keeps the tasks it was asked for with `--agent`: those this agent has in the first pass, also
+/// when another agent takes one later.
+async fn one_pass(
+    project_root: &Path,
+    agent_filter: Option<&str>,
+    asked: &mut Option<HashSet<String>>,
+) -> anyhow::Result<i32> {
     let forge_dir = project_root.join(".forge");
 
     if !forge_dir.exists() {
@@ -273,16 +285,17 @@ pub async fn execute(project_root: &Path, agent_filter: Option<&str>) -> anyhow:
     state_mgr.free_left_behind()?;
     let task_mgr = TaskManager::new(&forge_dir);
     let tasks = task_mgr.list_tasks()?;
-    // With `--agent` it is asked for the tasks this one has now, also when another agent takes one.
-    let asked_ids: HashSet<String> = tasks
-        .iter()
-        .filter(|t| {
-            t.assigned_to
-                .as_ref()
-                .is_some_and(|a| target_agents.contains(a))
-        })
-        .map(|t| t.id.clone())
-        .collect();
+    let asked_ids = asked.get_or_insert_with(|| {
+        tasks
+            .iter()
+            .filter(|t| {
+                t.assigned_to
+                    .as_ref()
+                    .is_some_and(|a| target_agents.contains(a))
+            })
+            .map(|t| t.id.clone())
+            .collect()
+    });
     let total = tasks.len();
     let already_done = tasks
         .iter()
@@ -662,10 +675,11 @@ async fn run_agent_loop(
                 t
             }
             None => {
-                // A forge that ended a moment ago leaves its tasks and files to us.
-                StateManager::new(forge_dir).free_left_behind()?;
-                let task_mgr = TaskManager::new(forge_dir);
-                let tasks = task_mgr.list_tasks()?;
+                // One look, which also takes over what a forge that ended has left. Everything below
+                // goes by it: a task that ends in the meantime is for the next look.
+                let look = StateManager::new(forge_dir).look()?;
+                let tasks = &look.tasks;
+                let mine = |t: &Task| t.assigned_to.as_ref() == Some(agent);
                 let my_remaining = tasks
                     .iter()
                     .filter(|t| {
@@ -677,6 +691,11 @@ async fn run_agent_loop(
                 if my_remaining == 0 {
                     println!("  {tag} {} Nothing left for this agent.", "✓".green());
                     break;
+                }
+
+                if look.can_start(mine) {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    continue;
                 }
 
                 // Once a minute, to reduce noise
@@ -691,20 +710,11 @@ async fn run_agent_loop(
                 // Smart timeout: only give up if NO progress is being made globally.
                 let total_finished =
                     stats.completed.load(Ordering::Relaxed) + stats.failed.load(Ordering::Relaxed);
-                let locks = StateManager::new(forge_dir).load()?.active_locks;
                 // Another agent of this run comes to its end, and may then start what this one needs.
-                let we_work = locks.values().any(|lock| running.has(lock));
-                let way = StateManager::new(forge_dir)
-                    .in_the_way(&tasks, |t| t.assigned_to.as_ref() == Some(agent))?;
-                let done: Vec<String> = tasks
-                    .iter()
-                    .filter(|t| t.status == TaskStatus::Completed)
-                    .map(|t| t.id.clone())
-                    .collect();
+                let we_work = look.locks.values().any(|lock| running.has(lock));
+                let way = look.in_the_way(mine);
                 // Of any agent: what it finishes can free one of ours.
-                let can_start = tasks
-                    .iter()
-                    .any(|t| t.status == TaskStatus::Pending && !t.is_blocked(&done));
+                let can_start = look.can_start(|_| true);
                 let limit = if way.claims.is_empty() {
                     Duration::from_secs(300)
                 } else {

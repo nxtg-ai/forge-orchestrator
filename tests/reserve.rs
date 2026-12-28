@@ -20,7 +20,7 @@ const AGENT: &str = r#"#!/bin/sh
 [ "$1" = --version ] && { echo 1.0; exit; }
 trap '' HUP # it does not end only because its terminal does
 work() {
-  id=$(printf '%s' "$1" | grep -o 'T-[0-9]*' | head -1)
+  id=$(printf '%s' "$1" | grep -o '[A-Z]-[0-9][0-9]*' | head -1)
   key=$(printf '%s' "$1" | grep -o 'key=[a-z]*' | head -1)
   if mkdir "$ROOT/busy-$key" 2>/dev/null; then
     echo $$ > "$ROOT/pid-$id"
@@ -42,7 +42,7 @@ work() {
   fi
 }
 case "$*" in
-  *key=fail*) exit 7 ;;
+  *key=fail*) echo failed >> "$ROOT/marks"; exit 7 ;;
   *key=*) work "$*" ;;
   *)
     echo 'shift+tab to cycle'
@@ -99,6 +99,14 @@ impl World {
         task.assigned_to = Some(agent);
         task.locked_files = files.iter().map(|f| f.to_string()).collect();
         task.write_json(&self.project.join(".forge")).unwrap();
+    }
+
+    /// The first task can start only when the second is done.
+    fn needs(&self, id: &str, other: &str) {
+        let forge_dir = self.project.join(".forge");
+        let mut task = Task::read_from_json(&forge_dir, id).unwrap();
+        task.depends_on = vec![other.into()];
+        task.write_json(&forge_dir).unwrap();
     }
 
     fn status(&self, id: &str) -> TaskStatus {
@@ -571,16 +579,101 @@ fn a_loop_keeps_to_what_it_was_asked_for() {
     assert_eq!(output.status.code(), Some(1), "{}", said(&output));
 }
 
+/// While `run` looks at what is in its way, T-001 comes to its end. It has to start T-002 then.
+fn the_way_becomes_free_at_the_look(world: &World, run: &mut Command) {
+    let root = world.root.path();
+    let run = run
+        .env("FORGE_TEST_LOOK", root)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    wait_for(|| world.marks().contains("start T-001"));
+    std::fs::write(root.join("stop"), "").unwrap();
+    wait_for(|| root.join("looking").exists());
+    std::fs::write(root.join("go"), "").unwrap();
+    wait_for(|| world.marks().contains("end T-001"));
+    // Forge ends the task now, or as soon as the look is over: both are right.
+    let end = Instant::now() + Duration::from_secs(10);
+    let is_free = || {
+        let state = std::fs::read_to_string(world.project.join(".forge/state.json")).unwrap();
+        !state.contains("\"T-001\"") && world.status("T-001") == TaskStatus::Completed
+    };
+    while Instant::now() < end && !is_free() {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    std::fs::write(root.join("look-on"), "").unwrap();
+    let output = run.wait_with_output().unwrap();
+    assert_eq!(output.status.code(), Some(0), "{}", said(&output));
+    assert_eq!(world.status("T-002"), TaskStatus::Completed);
+}
+
+#[test]
+fn forge_start_goes_on_when_the_way_becomes_free_at_that_moment() {
+    let world = World::new();
+    world.task("T-001", "key=gate", AgentType::Codex, &[]);
+    world.task("T-002", "key=b", AgentType::Claude, &[]);
+    world.needs("T-002", "T-001");
+    let mut start = world.command(&["start", "--i-accept-subscription-risk"]);
+    the_way_becomes_free_at_the_look(&world, &mut start);
+}
+
+#[test]
+fn forge_run_goes_on_when_the_way_becomes_free_at_that_moment() {
+    for by_files in [true, false] {
+        let world = World::new();
+        let files: &[&str] = if by_files { &["src/a.rs"] } else { &[] };
+        world.task("T-001", "key=gate", AgentType::Codex, files);
+        world.task("T-002", "key=b", AgentType::Claude, files);
+        if !by_files {
+            world.needs("T-002", "T-001");
+        }
+        let mut other = world
+            .command(&["run", "--task", "T-001", "--agent", "codex"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        wait_for(|| world.marks().contains("start T-001"));
+        the_way_becomes_free_at_the_look(&world, &mut world.command(&["run"]));
+        assert!(other.wait().unwrap().success());
+    }
+}
+
+#[test]
+fn a_loop_keeps_the_tasks_of_its_first_pass() {
+    let world = World::new();
+    world.task("T-001", "key=fail", AgentType::Claude, &[]);
+    let start = world
+        .command(&[
+            "start",
+            "--i-accept-subscription-risk",
+            "--loop",
+            "--agent",
+            "claude",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // It failed and is pending again; the next pass is half a minute away.
+    wait_for(|| world.marks().contains("failed"));
+    wait_for(|| world.status("T-001") == TaskStatus::Pending);
+    let claim = serde_json::json!({"task_id": "T-001", "agent": "codex"});
+    let claim = world.mcp("forge_claim_task", claim);
+    assert!(claim.contains("claimed by codex"), "{claim}");
+    let output = start.wait_with_output().unwrap();
+    assert_eq!(output.status.code(), Some(3), "{}", said(&output));
+}
+
 #[test]
 fn the_exit_code_says_whether_everything_is_done() {
     // codex fails its task; T-002 waits for that one.
     let world = World::new();
     world.task("T-001", "key=fail", AgentType::Codex, &[]);
     world.task("T-002", "key=a", AgentType::Claude, &[]);
-    let forge_dir = world.project.join(".forge");
-    let mut task = Task::read_from_json(&forge_dir, "T-002").unwrap();
-    task.depends_on = vec!["T-001".into()];
-    task.write_json(&forge_dir).unwrap();
+    world.needs("T-002", "T-001");
     let start = &["start", "--i-accept-subscription-risk"][..];
     let code = |args: &[&str]| {
         let output = world.run(args);
