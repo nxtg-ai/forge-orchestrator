@@ -551,15 +551,14 @@ pub async fn execute_all(
                 break;
             }
 
-            // A forge that runs will finish or end. A claim through MCP can stay for ever.
             let locks = state_mgr.load()?.active_locks;
             let by_a_forge = |id: &str| locks.get(id).is_some_and(|lock| lock.holder.is_some());
-            let forge_works = with_others.iter().any(|t| by_a_forge(&t.id))
-                || held_by.iter().any(|lock| lock.holder.is_some());
-            let since = *only_claims_since.get_or_insert_with(Instant::now);
-            if forge_works && !pending.is_empty() {
+            let way = state_mgr.in_the_way(&tasks, |_| true)?;
+            if way.forge {
                 only_claims_since = None;
-            } else if pending.is_empty() || since.elapsed() >= claim_wait() {
+            } else if way.claims.is_empty()
+                || only_claims_since.get_or_insert_with(Instant::now).elapsed() >= claim_wait()
+            {
                 left_to_others = true;
                 println!();
                 for t in &with_others {

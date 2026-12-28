@@ -11,7 +11,7 @@ use crate::core::task::{AgentType, CompletedBySource, Task, TaskManager, TaskSta
 use crate::detect;
 use colored::Colorize;
 use rand::Rng;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -104,7 +104,11 @@ pub async fn execute_loop(project_root: &Path, agent_filter: Option<&str>) -> an
 
         // Check remaining work
         let task_mgr = TaskManager::new(&forge_dir);
-        let tasks = task_mgr.list_tasks()?;
+        let mut tasks = task_mgr.list_tasks()?;
+        if let Some(agent) = agent_filter {
+            let agent: AgentType = agent.parse()?;
+            tasks.retain(|t| t.assigned_to.as_ref() == Some(&agent));
+        }
         let pending = tasks
             .iter()
             .filter(|t| t.status == TaskStatus::Pending || t.status == TaskStatus::Blocked)
@@ -115,6 +119,9 @@ pub async fn execute_loop(project_root: &Path, agent_filter: Option<&str>) -> an
             .count();
         let total_remaining = pending + failed;
 
+        if total_remaining == 0 && code != 0 {
+            return Ok(code); // it could not even begin
+        }
         if total_remaining == 0 {
             println!(
                 "\n  {} CEO Mode: All tasks complete. Ship it.",
@@ -266,6 +273,16 @@ pub async fn execute(project_root: &Path, agent_filter: Option<&str>) -> anyhow:
     state_mgr.free_left_behind()?;
     let task_mgr = TaskManager::new(&forge_dir);
     let tasks = task_mgr.list_tasks()?;
+    // With `--agent` it is asked for the tasks this one has now, also when another agent takes one.
+    let asked_ids: HashSet<String> = tasks
+        .iter()
+        .filter(|t| {
+            t.assigned_to
+                .as_ref()
+                .is_some_and(|a| target_agents.contains(a))
+        })
+        .map(|t| t.id.clone())
+        .collect();
     let total = tasks.len();
     let already_done = tasks
         .iter()
@@ -470,13 +487,9 @@ pub async fn execute(project_root: &Path, agent_filter: Option<&str>) -> anyhow:
 
     println!();
 
-    // With `--agent` it was asked only for the tasks of that one.
-    let asked = tasks.iter().filter(|t| {
-        agent_filter.is_none()
-            || t.assigned_to
-                .as_ref()
-                .is_some_and(|a| target_agents.contains(a))
-    });
+    let asked = tasks
+        .iter()
+        .filter(|t| agent_filter.is_none() || asked_ids.contains(&t.id));
     // Also when this run had nothing to wait for: not everything is done.
     let with_others = asked
         .clone()
@@ -679,7 +692,10 @@ async fn run_agent_loop(
                 let total_finished =
                     stats.completed.load(Ordering::Relaxed) + stats.failed.load(Ordering::Relaxed);
                 let locks = StateManager::new(forge_dir).load()?.active_locks;
-                let forge_works = locks.values().any(|lock| lock.holder.is_some());
+                // Another agent of this run comes to its end, and may then start what this one needs.
+                let we_work = locks.values().any(|lock| running.has(lock));
+                let way = StateManager::new(forge_dir)
+                    .in_the_way(&tasks, |t| t.assigned_to.as_ref() == Some(agent))?;
                 let done: Vec<String> = tasks
                     .iter()
                     .filter(|t| t.status == TaskStatus::Completed)
@@ -689,21 +705,13 @@ async fn run_agent_loop(
                 let can_start = tasks
                     .iter()
                     .any(|t| t.status == TaskStatus::Pending && !t.is_blocked(&done));
-                let claimed: Vec<&Task> = tasks
-                    .iter()
-                    .filter(|t| t.status == TaskStatus::Assigned)
-                    .collect();
-                let limit = if claimed.is_empty() {
+                let limit = if way.claims.is_empty() {
                     Duration::from_secs(300)
                 } else {
                     claim_wait()
                 };
 
-                if tasks.iter().any(|t| t.status == TaskStatus::InProgress) {
-                    // Someone is actively working
-                    idle_since = None;
-                } else if forge_works {
-                    // An agent reported its task as done and works on: its files are not free yet.
+                if we_work || way.forge {
                     idle_since = None;
                 } else if total_finished >= stats.total {
                     // Everything is either done or failed — nothing left to unblock us
@@ -712,26 +720,24 @@ async fn run_agent_loop(
                         "!".yellow()
                     );
                     break;
-                } else if claimed.is_empty() && !can_start {
+                } else if way.claims.is_empty() && !can_start {
                     println!(
                         "  {tag} {} {my_remaining} tasks cannot start: a task they need failed.",
                         "!".yellow()
                     );
                     break;
                 } else if idle_since.get_or_insert_with(Instant::now).elapsed() >= limit {
-                    if claimed.is_empty() {
+                    if way.claims.is_empty() {
                         println!(
                             "  {tag} {} No progress detected for 5 minutes. Stopping.",
                             "!".yellow()
                         );
                     }
-                    for t in &claimed {
+                    for id in &way.claims {
                         stats.left_to_others.store(true, Ordering::Relaxed);
                         println!(
-                            "  {tag} {} {} is claimed through MCP and not finished. Stopping. Give it back with: forge sync --give-back {}",
+                            "  {tag} {} {id} is claimed through MCP and not finished. Stopping. Give it back with: forge sync --give-back {id}",
                             "!".yellow(),
-                            t.id,
-                            t.id
                         );
                     }
                     break;

@@ -30,7 +30,11 @@ work() {
       '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}' \
       '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"forge_complete_task","arguments":{"task_id":"'"$id"'"}}}' |
       "$FORGE" mcp >/dev/null 2>&1
-    sleep "${WORK:-0.5}"
+    # Until the test lets it go on, or for a time.
+    case "$key" in
+      key=gate) while [ -d "$ROOT" ] && [ ! -e "$ROOT/go" ]; do sleep 0.1; done ;;
+      *) sleep "${WORK:-0.5}" ;;
+    esac
     rmdir "$ROOT/busy-$key"
     echo "end $id" >> "$ROOT/marks"
   else
@@ -197,15 +201,11 @@ impl World {
     /// Runs the dashboard in a terminal until all three tasks are done.
     fn dashboard(&self, flags: &[&str]) -> String {
         let done = |id| self.status(id) == TaskStatus::Completed;
-        // Long enough for an agent program to be ready while the other task still works.
-        self.dashboard_until(flags, "4", || {
-            ["T-001", "T-002", "T-003"].into_iter().all(done)
-        })
+        self.dashboard_until(flags, || ["T-001", "T-002", "T-003"].into_iter().all(done))
     }
 
     /// Runs the dashboard in a terminal until `there`, then quits it with its own key.
-    /// An agent works for `work` seconds.
-    fn dashboard_until(&self, flags: &[&str], work: &str, there: impl Fn() -> bool) -> String {
+    fn dashboard_until(&self, flags: &[&str], there: impl Fn() -> bool) -> String {
         let size = PtySize {
             rows: 50,
             cols: 200,
@@ -221,7 +221,8 @@ impl World {
         cmd.env("PATH", self.path());
         cmd.env("ROOT", self.root.path());
         cmd.env("TERM", "xterm-256color");
-        cmd.env("WORK", work);
+        // Long enough for an agent program to be ready while the other task still works.
+        cmd.env("WORK", "4");
         cmd.cwd(&self.project);
         cmd.arg("dashboard");
         cmd.args(flags);
@@ -488,8 +489,9 @@ fn an_agent_that_says_done_and_works_on_keeps_its_files() {
 
 #[test]
 fn a_dashboard_that_is_closed_takes_its_agents_with_it() {
-    let world = World::with_overlap();
-    world.dashboard_until(&[], "300", || world.marks().contains("start T-001"));
+    let world = World::new();
+    world.task("T-001", "key=gate", AgentType::Claude, &["src/a.rs"]);
+    world.dashboard_until(&[], || world.marks().contains("start T-001"));
     assert_eq!(world.status("T-001"), TaskStatus::Pending);
     let pid = std::fs::read_to_string(world.root.path().join("pid-T-001")).unwrap();
     wait_for(|| {
@@ -500,6 +502,73 @@ fn a_dashboard_that_is_closed_takes_its_agents_with_it() {
     assert!(!world.marks().contains("end"), "{}", world.marks());
     let state = std::fs::read_to_string(world.project.join(".forge/state.json")).unwrap();
     assert!(!state.contains("\"holder\""), "{state}");
+}
+
+#[test]
+fn a_run_does_not_wait_for_work_that_frees_nothing() {
+    let world = World::new();
+    world.task("T-001", "key=a", AgentType::Claude, &["src/a.rs"]);
+    world.task("T-002", "key=a", AgentType::Claude, &["src/a.rs"]);
+    world.task("T-003", "key=gate", AgentType::Codex, &["src/b.rs"]);
+    world.claim("T-001");
+    let mut other = world
+        .command(&["run", "--task", "T-003", "--agent", "codex"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    wait_for(|| world.marks().contains("start T-003"));
+    for args in [
+        &["run"][..],
+        &["start", "--i-accept-subscription-risk", "--agent", "claude"],
+    ] {
+        let output = world.run(args);
+        let text = said(&output);
+        assert_eq!(output.status.code(), Some(3), "{args:?}: {text}");
+        assert!(text.contains("--give-back T-001"), "{args:?}: {text}");
+    }
+    assert_eq!(world.status("T-003"), TaskStatus::InProgress);
+    std::fs::write(world.root.path().join("go"), "").unwrap();
+    assert!(other.wait().unwrap().success());
+}
+
+#[test]
+fn a_task_that_another_agent_takes_is_not_done() {
+    let world = World::new();
+    world.task("T-001", "key=gate", AgentType::Claude, &[]);
+    world.task("T-002", "key=b", AgentType::Claude, &[]);
+    let start = world
+        .command(&["start", "--i-accept-subscription-risk", "--agent", "claude"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    wait_for(|| world.marks().contains("start T-001"));
+    let claim = serde_json::json!({"task_id": "T-002", "agent": "codex"});
+    let claim = world.mcp("forge_claim_task", claim);
+    assert!(claim.contains("claimed by codex"), "{claim}");
+    std::fs::write(world.root.path().join("go"), "").unwrap();
+    let output = start.wait_with_output().unwrap();
+    assert_eq!(output.status.code(), Some(3), "{}", said(&output));
+}
+
+#[test]
+fn a_loop_keeps_to_what_it_was_asked_for() {
+    let world = World::new();
+    let start = ["start", "--i-accept-subscription-risk", "--loop"];
+    world.task("T-001", "key=a", AgentType::Codex, &[]);
+    let forge_dir = world.project.join(".forge");
+    let mut task = Task::read_from_json(&forge_dir, "T-001").unwrap();
+    task.status = TaskStatus::Failed;
+    task.write_json(&forge_dir).unwrap();
+    world.task("T-002", "key=b", AgentType::Claude, &[]);
+    let output = world.run(&[&start[..], &["--agent", "claude"]].concat());
+    assert_eq!(output.status.code(), Some(0), "{}", said(&output));
+    assert_eq!(world.status("T-001"), TaskStatus::Failed, "not its task");
+
+    std::fs::remove_dir_all(&forge_dir).unwrap();
+    let output = world.run(&start);
+    assert_eq!(output.status.code(), Some(1), "{}", said(&output));
 }
 
 #[test]

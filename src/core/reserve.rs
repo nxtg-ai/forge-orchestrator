@@ -8,6 +8,7 @@
 use super::state::{FileLock, ForgeState, StateManager};
 use super::task::{AgentType, Task, TaskManager, TaskStatus};
 use chrono::Utc;
+use std::collections::BTreeSet;
 use std::fs::{File, OpenOptions, TryLockError};
 use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
@@ -153,6 +154,11 @@ impl Running {
         Ok(Self { name, path, file })
     }
 
+    /// Whether this reservation is one of this forge.
+    pub fn has(&self, lock: &FileLock) -> bool {
+        lock.holder.as_ref() == Some(&self.name)
+    }
+
     /// Let an agent hold the lock too. When forge alone dies, its files stay reserved until the agent
     /// is done. Not on Windows, and not for an agent in a terminal of the dashboard, which ends with it.
     pub fn hand_to(&self, agent: &mut Command) {
@@ -217,7 +223,66 @@ fn task_named(tasks: &TaskManager, task_id: &str) -> anyhow::Result<Task> {
     Ok(task)
 }
 
+/// What waiting tasks wait for, see [`StateManager::in_the_way`].
+#[derive(Debug, Default)]
+pub struct InTheWay {
+    /// A forge that runs works on one of them. It will finish, or be noticed as gone.
+    pub forge: bool,
+    /// Tasks claimed through MCP. Such a claim can stay for ever.
+    pub claims: Vec<String>,
+}
+
 impl StateManager {
+    fn root(&self) -> &Path {
+        match self.forge_dir.parent() {
+            Some(root) if !root.as_os_str().is_empty() => root,
+            _ => Path::new("."),
+        }
+    }
+
+    /// What keeps the pending tasks among `mine` from starting: a task they need, directly or through
+    /// others, or one that holds their files. Work that none of them waits for is not counted.
+    pub fn in_the_way(
+        &self,
+        tasks: &[Task],
+        mine: impl Fn(&Task) -> bool,
+    ) -> anyhow::Result<InTheWay> {
+        let locks = self.load()?.active_locks;
+        let root = self.root();
+        let waits = |t: &&Task| matches!(t.status, TaskStatus::Pending | TaskStatus::Blocked);
+        let mut todo: Vec<&Task> = tasks.iter().filter(|t| waits(t) && mine(t)).collect();
+        let mut seen: BTreeSet<&str> = BTreeSet::new();
+        while let Some(task) = todo.pop() {
+            let wanted = named(root, &task.locked_files);
+            for lock in locks.values() {
+                // Its own: another forge is about to try it again.
+                if lock.task_id == task.id || overlap(&named(root, &lock.files), &wanted) {
+                    seen.insert(&lock.task_id);
+                }
+            }
+            for id in &task.depends_on {
+                if seen.insert(id) {
+                    todo.extend(tasks.iter().filter(|t| t.id == *id).filter(waits));
+                }
+            }
+        }
+        let is_claimed = |id: &&&str| {
+            tasks
+                .iter()
+                .any(|t| t.id == **id && t.status == TaskStatus::Assigned)
+        };
+        Ok(InTheWay {
+            forge: seen
+                .iter()
+                .any(|id| locks.get(*id).is_some_and(|lock| lock.holder.is_some())),
+            claims: seen
+                .iter()
+                .filter(is_claimed)
+                .map(|id| id.to_string())
+                .collect(),
+        })
+    }
+
     fn drop_dead(&self, state: &mut ForgeState, tasks: &TaskManager) {
         let forge_dir = &self.forge_dir;
         state.active_locks.retain(|id, lock| {
@@ -260,10 +325,7 @@ impl StateManager {
             return Ok(Reserved::Held(vec![lock.clone()]));
         }
 
-        let root = match self.forge_dir.parent() {
-            Some(root) if !root.as_os_str().is_empty() => root,
-            _ => Path::new("."),
-        };
+        let root = self.root();
         let wanted = named(root, &task.locked_files);
         let mut held: Vec<FileLock> = state
             .active_locks
