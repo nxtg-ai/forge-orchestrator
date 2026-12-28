@@ -818,6 +818,8 @@ mod tests {
         std::fs::write(dir.join("a.txt"), "a\n").unwrap();
         assert_eq!(auto_commit(&dir, "chore: first"), AutoCommit::Committed);
         assert_eq!(commit_count(&dir), 1);
+        let files = project_git(&dir).arg("ls-files").output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&files.stdout), "a.txt\n");
 
         assert_eq!(
             auto_commit(&dir, "chore: second"),
