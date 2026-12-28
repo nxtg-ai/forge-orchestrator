@@ -21,7 +21,8 @@ impl World {
     /// A project with one task for each tool, which the user has allowed.
     fn new() -> Self {
         let root = tempfile::TempDir::new().unwrap();
-        let project = root.path().join("project");
+        // The real path: on macOS the folder for temporary files is behind a link.
+        let project = root.path().canonicalize().unwrap().join("project");
         for dir in ["project", "bin", "home"] {
             std::fs::create_dir(root.path().join(dir)).unwrap();
         }
@@ -129,15 +130,20 @@ fn a_file_of_a_person_stays_as_it_is_and_the_tasks_are_beside_it() {
             assert!(tasks.contains("### T-00"), "{way:?} {name}: {tasks}");
         }
         assert_eq!(world.names(), before, "{way:?}");
-        let line = "in CLAUDE.md: @.forge/context/CLAUDE.md";
-        assert_eq!(said.matches(line).count(), 1, "{said}");
-        assert_eq!(said.matches("Forge's list of tasks").count(), 1, "{said}");
+        for line in [
+            "in .forge/context/ instead of your CLAUDE.md, AGENTS.md, ANTIGRAVITY.md.",
+            "add to CLAUDE.md: @.forge/context/CLAUDE.md",
+            "add to AGENTS.md: Read .forge/context/AGENTS.md before you start.",
+        ] {
+            assert_eq!(said.matches(line).count(), 1, "{line}: {said}");
+        }
 
         // Who has taken up the lines is not told again.
         world.write("CLAUDE.md", "@.forge/context/CLAUDE.md\n");
         world.write("AGENTS.md", "Read .forge/context/AGENTS.md\n");
         let said = world.go(way);
-        assert!(!said.contains("Forge's list of tasks"), "{said}");
+        assert!(said.contains("instead of your ANTIGRAVITY.md."), "{said}");
+        assert!(!said.contains("add to "), "{said}");
         assert_eq!(world.read("CLAUDE.md"), "@.forge/context/CLAUDE.md\n");
     }
 }
@@ -236,6 +242,28 @@ fn a_link_inside_the_project_stays_a_link() {
     world.forge(&["sync"]);
     assert_eq!(world.read("CLAUDE.md"), "# Mine for both\n");
 
+    // The file behind the link is forge's: it gets the new text, and its copy lies beside it.
+    std::fs::remove_file(world.project.join("CLAUDE.md")).unwrap();
+    std::fs::create_dir(world.project.join("docs")).unwrap();
+    world.write("docs/rules.md", &of_v1_9_0("CLAUDE.md"));
+    symlink("docs/rules.md", world.project.join("CLAUDE.md")).unwrap();
+    let said = world.forge(&["sync"]);
+    let link = std::fs::symlink_metadata(world.project.join("CLAUDE.md")).unwrap();
+    assert!(link.is_symlink());
+    assert!(world.read("docs/rules.md").contains("<!-- forge:begin"));
+    assert_eq!(
+        world.read("docs/rules.md.before-forge"),
+        of_v1_9_0("CLAUDE.md")
+    );
+    assert!(said.contains(": docs/rules.md.before-forge"), "{said}");
+
+    // A link to a file that is not there yet.
+    std::fs::remove_file(world.project.join("docs/rules.md")).unwrap();
+    world.forge(&["sync"]);
+    let link = std::fs::symlink_metadata(world.project.join("CLAUDE.md")).unwrap();
+    assert!(link.is_symlink());
+    assert!(world.read("docs/rules.md").contains("<!-- forge:begin"));
+
     // One file of forge under two names holds the part for one of them.
     std::fs::remove_file(world.project.join("AGENTS.md")).unwrap();
     std::fs::remove_file(world.project.join("CLAUDE.md")).unwrap();
@@ -267,19 +295,27 @@ fn settings_of_agy_that_forge_cannot_read_stay() {
         for text in [
             "{\n  // my colours\n  \"theme\": \"dark\"\n}\n",
             "{\"theme\": \"dark\",",
+            &format!("{{ // not {}\n}}", world.project.display()),
             "[\"theme\"]",
             "{\"theme\": \"dark\", \"trustedWorkspaces\": \"all\"}",
         ] {
             std::fs::write(&settings, text).unwrap();
             let said = world.go(way);
             assert_eq!(std::fs::read_to_string(&settings).unwrap(), text);
-            assert!(said.contains("left it as it is"), "{way:?}: {said}");
+            let add = format!(
+                "Add \"{}\" to the list \"trustedWorkspaces\"",
+                world.project.display()
+            );
+            assert!(
+                said.contains("settings.json stays as it is: ") && said.contains(&add),
+                "{way:?}: {said}"
+            );
         }
         let project = world.project.display();
         let text = format!("{{ // mine\n\"trustedWorkspaces\": [\"{project}\"] }}");
         std::fs::write(&settings, &text).unwrap();
         let said = world.go(way);
-        assert!(!said.contains("left it as it is"), "{way:?}: {said}");
+        assert!(!said.contains("settings.json stays"), "{way:?}: {said}");
         assert_eq!(std::fs::read_to_string(&settings).unwrap(), text);
 
         // What it can read gets one entry more, also behind a link, and stays as closed as it was.
@@ -297,5 +333,89 @@ fn settings_of_agy_that_forge_cannot_read_stay() {
         assert_eq!(now["trustedWorkspaces"][1], world.project.to_str().unwrap());
         let mode = std::fs::metadata(&kept).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o600);
+    }
+}
+
+/// `.forge/context/` is forge's folder, and still nothing that somebody wrote there is lost.
+#[test]
+fn words_in_the_file_beside_are_kept_too() {
+    let world = World::new();
+    world.write("CLAUDE.md", "# Mine\n");
+    world.forge(&["sync"]);
+    let beside = ".forge/context/CLAUDE.md";
+    let text = world.read(beside);
+    world.write(beside, &format!("{text}MY OWN RULE\n"));
+    world.forge(&["sync"]);
+    assert!(world.read(beside).ends_with("-->\nMY OWN RULE\n"));
+
+    world.write(beside, "all my own\n");
+    let said = world.forge(&["sync"]);
+    let copy = ".forge/context/CLAUDE.md.before-forge";
+    assert!(said.contains(copy), "{said}");
+    assert_eq!(world.read(copy), "all my own\n");
+    assert!(world.read(beside).contains("### T-00"));
+
+    // Without a file of one's own it is not needed any more, but it goes only when all of it is forge's.
+    world.write(beside, &format!("{}MY OWN RULE\n", world.read(beside)));
+    std::fs::remove_file(world.project.join("CLAUDE.md")).unwrap();
+    world.forge(&["sync"]);
+    assert!(world.read(beside).ends_with("MY OWN RULE\n"));
+    let ours = world.read(beside).replace("MY OWN RULE\n", "");
+    world.write(beside, &ours);
+    world.forge(&["sync"]);
+    assert!(!world.project.join(beside).exists());
+
+    // A file of one's own that is a link to it needs it.
+    std::fs::remove_file(world.project.join("CLAUDE.md")).unwrap();
+    world.write(beside, &ours);
+    symlink(beside, world.project.join("CLAUDE.md")).unwrap();
+    world.forge(&["sync"]);
+    assert!(world.read("CLAUDE.md").contains("### T-00"));
+}
+
+/// Two projects that sync at the same moment share the settings of agy.
+#[test]
+fn two_projects_at_once_are_both_in_the_settings_of_agy() {
+    let world = World::new();
+    let others: Vec<PathBuf> = (0..8)
+        .map(|n| world.project.with_file_name(format!("other-{n}")))
+        .collect();
+    let forge = |project: &PathBuf, args: &[&str]| {
+        let mut forge = common::forge();
+        forge
+            .env(
+                "PATH",
+                format!("{}:/usr/bin:/bin", world.root.path().join("bin").display()),
+            )
+            .env("HOME", world.root.path().join("home"))
+            .args(["--project", project.to_str().unwrap()])
+            .args(args);
+        forge
+    };
+    for project in &others {
+        std::fs::create_dir(project).unwrap();
+        for args in [&["init"][..], &["allow"]] {
+            assert!(forge(project, args).output().unwrap().status.success());
+        }
+    }
+    let running: Vec<_> = others
+        .iter()
+        .map(|project| {
+            std::thread::spawn({
+                let mut forge = forge(project, &["sync"]);
+                move || forge.output().unwrap()
+            })
+        })
+        .collect();
+    for sync in running {
+        assert!(sync.join().unwrap().status.success());
+    }
+    let settings = world
+        .root
+        .path()
+        .join("home/.gemini/antigravity-cli/settings.json");
+    let text = std::fs::read_to_string(settings).unwrap();
+    for project in &others {
+        assert!(text.contains(project.to_str().unwrap()), "{text}");
     }
 }

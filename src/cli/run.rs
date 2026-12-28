@@ -8,6 +8,7 @@ use crate::core::file_name::file_in;
 use crate::core::reserve::{self, Reserved, Running};
 use crate::core::state::StateManager;
 use crate::core::task::{AgentType, CompletedBySource, Task, TaskManager, TaskStatus};
+use crate::core::whole_file::GIT_ADD_ALL;
 use crate::tui::app::commit_type_for_task;
 use colored::Colorize;
 use indicatif::{ProgressBar, ProgressStyle};
@@ -213,7 +214,7 @@ fn stderr_of(output: &std::process::Output) -> String {
 
 /// Stage everything in `project_root` and commit it with `message`.
 fn auto_commit(project_root: &Path, message: &str) -> AutoCommit {
-    match project_git(project_root).args(["add", "-A"]).output() {
+    match project_git(project_root).args(GIT_ADD_ALL).output() {
         Ok(o) if o.status.success() => {}
         Ok(o) => return AutoCommit::Failed(format!("git add: {}", stderr_of(&o))),
         Err(e) => return AutoCommit::Failed(format!("git add: {e}")),
@@ -812,6 +813,8 @@ mod tests {
     #[test]
     fn auto_commit_on_a_clean_tree_makes_no_commit() {
         let dir = scratch_repo("clean");
+        // A copy of a file that a person keeps out of git does not come in under its other name.
+        std::fs::write(dir.join("CLAUDE.md.before-forge"), "private\n").unwrap();
         std::fs::write(dir.join("a.txt"), "a\n").unwrap();
         assert_eq!(auto_commit(&dir, "chore: first"), AutoCommit::Committed);
         assert_eq!(commit_count(&dir), 1);

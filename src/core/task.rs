@@ -1,3 +1,4 @@
+use super::whole_file::write_atomic;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -319,31 +320,6 @@ impl Task {
         let content = serde_json::to_string_pretty(self)?;
         write_atomic(&path, content.as_bytes())
     }
-}
-
-/// Write `content` to `path` through a temp file in the same directory and a rename, so a reader
-/// never sees a partly written file, and a symlink at `path` is replaced instead of followed. The
-/// permissions of a file that is there stay.
-pub(crate) fn write_atomic(path: &Path, content: &[u8]) -> anyhow::Result<()> {
-    use std::io::Write;
-    let dir = path.parent().unwrap_or_else(|| Path::new("."));
-    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("task");
-    let tmp = dir.join(format!(".{name}.{}.tmp", uuid::Uuid::new_v4()));
-    let result = (|| {
-        let mut file = std::fs::File::create(&tmp)?;
-        file.write_all(content)?;
-        if let Ok(there) = std::fs::symlink_metadata(path)
-            && there.is_file()
-        {
-            file.set_permissions(there.permissions())?;
-        }
-        file.sync_all()?;
-        std::fs::rename(&tmp, path)
-    })();
-    if result.is_err() {
-        let _ = std::fs::remove_file(&tmp);
-    }
-    Ok(result?)
 }
 
 /// Manages the collection of tasks stored in `.forge/tasks/`.

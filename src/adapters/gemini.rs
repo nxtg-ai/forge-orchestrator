@@ -1,6 +1,7 @@
 use super::{ToolAdapter, context_file};
 use crate::core::state::ForgeState;
-use crate::core::task::{AgentType, Task, write_atomic};
+use crate::core::task::{AgentType, Task};
+use crate::core::whole_file::write_unless_changed;
 use std::path::Path;
 use std::process::Command;
 
@@ -159,41 +160,57 @@ impl ToolAdapter for GeminiAdapter {
 /// folder-trust dialog (`--dangerously-skip-permissions` does not skip it).
 pub fn trust(project_root: &Path) -> anyhow::Result<()> {
     let home = std::env::var("HOME").unwrap_or_else(|_| "/root".to_string());
-    let settings_path = Path::new(&home)
+    let home = Path::new(&home);
+    // The file is one for all projects, and each can have its own forge.
+    let _exclusive = crate::core::reserve::exclusive(&home.join(".forge"))?;
+    let settings_path = home
         .join(".gemini")
         .join("antigravity-cli")
         .join("settings.json");
     add_trusted_workspace(&settings_path, project_root)
 }
 
-/// Add `workspace` to agy's trusted workspaces at `settings_path`.
+/// Add `workspace` to agy's trusted workspaces at `settings_path`. A file that forge cannot read stays
+/// as it is, and the error says what to add by hand.
 /// Exposed as pub(crate) so tests can inject a tempdir path instead of ~/.gemini/...
 pub(crate) fn add_trusted_workspace(settings_path: &Path, workspace: &Path) -> anyhow::Result<()> {
-    let content = if settings_path.exists() {
-        std::fs::read_to_string(settings_path)?
-    } else {
-        "{}".to_string()
+    let workspace_str = workspace.to_string_lossy().into_owned();
+    let quoted = serde_json::Value::from(workspace_str.as_str()).to_string();
+    let by_hand = |why: &str| {
+        anyhow::anyhow!(
+            "{} stays as it is: {why}. Add {quoted} to the list \"trustedWorkspaces\" there yourself, or \
+             agy asks whether you trust the folder.",
+            settings_path.display()
+        )
     };
 
-    // What forge cannot read, such as a file with comments, it must not write anew either.
+    let before = match std::fs::metadata(settings_path) {
+        Ok(file) if !file.is_file() => return Err(by_hand("it is no file")),
+        Ok(_) => Some(
+            std::fs::read(settings_path)
+                .map_err(|e| by_hand(&format!("forge cannot read it ({e})")))?,
+        ),
+        Err(_) => None,
+    };
+    let content = std::str::from_utf8(before.as_deref().unwrap_or_default())
+        .map_err(|_| by_hand("it is no text"))?;
     let mut settings: serde_json::Value = match content.trim() {
         "" => serde_json::json!({}),
         text => serde_json::from_str(text).unwrap_or_default(),
     };
     let list = settings.get("trustedWorkspaces");
     if !settings.is_object() || list.is_some_and(|list| !list.is_array() && !list.is_null()) {
-        if content.contains(&*workspace.to_string_lossy()) {
-            return Ok(()); // the user has added it
+        let added = content
+            .split_once("\"trustedWorkspaces\"")
+            .is_some_and(|(_, after)| after.contains(&quoted));
+        if added {
+            return Ok(());
         }
-        anyhow::bail!(
-            "{} is not plain JSON, so forge left it as it is. Add \"{}\" to \"trustedWorkspaces\" there \
-             yourself, or agy asks whether you trust the folder.",
-            settings_path.display(),
-            workspace.display()
-        );
+        return Err(by_hand(match settings.is_object() {
+            true => "\"trustedWorkspaces\" is no list there",
+            false => "it is not plain JSON, for example because of a comment",
+        }));
     }
-
-    let workspace_str = workspace.to_string_lossy().into_owned();
 
     let already_trusted = settings["trustedWorkspaces"]
         .as_array()
@@ -209,11 +226,13 @@ pub(crate) fn add_trusted_workspace(settings_path: &Path, workspace: &Path) -> a
         if let Some(parent) = settings_path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        // The file may be a link to one that the user keeps elsewhere.
-        let path = settings_path
-            .canonicalize()
-            .unwrap_or_else(|_| settings_path.to_path_buf());
-        write_atomic(&path, serde_json::to_string_pretty(&settings)?.as_bytes())?;
+        let new = serde_json::to_string_pretty(&settings)?;
+        // The file may be a link to one that the user keeps elsewhere. The link stays.
+        match settings_path.canonicalize() {
+            Ok(path) => write_unless_changed(&path, new.as_bytes(), before.as_deref())?,
+            Err(_) if settings_path.is_symlink() => std::fs::write(settings_path, new)?,
+            Err(_) => write_unless_changed(settings_path, new.as_bytes(), None)?,
+        }
     }
 
     Ok(())

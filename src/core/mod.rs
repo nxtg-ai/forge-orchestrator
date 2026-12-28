@@ -42,3 +42,4 @@ pub mod state;
 /// Task lifecycle — creation, assignment, status transitions, and file locking.
 #[warn(missing_docs)]
 pub mod task;
+pub(crate) mod whole_file;

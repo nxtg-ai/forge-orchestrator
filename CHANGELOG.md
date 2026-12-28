@@ -13,6 +13,7 @@ Generated from the conventional-commit subjects merged since the last release ta
 
 <!-- changelog:generated unreleased -->
 ### Fixed
+- **sync:** what a person wrote in CLAUDE.md, AGENTS.md and agy's settings stays (#192)
 - **install:** install v1.9.0 by default (#191)
 <!-- changelog:end -->
 

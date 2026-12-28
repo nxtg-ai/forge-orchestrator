@@ -1586,7 +1586,7 @@ impl App {
         let task_id = task.id.clone();
         tokio::task::spawn_blocking(move || {
             let add_result = std::process::Command::new("git")
-                .args(["add", "-A"])
+                .args(crate::core::whole_file::GIT_ADD_ALL)
                 .current_dir(&project_root)
                 .output();
 
