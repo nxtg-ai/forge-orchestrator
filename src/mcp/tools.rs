@@ -152,7 +152,7 @@ pub fn list_tools() -> Vec<ToolDefinition> {
         },
         ToolDefinition {
             name: "forge_check_drift".into(),
-            description: "Check if work is drifting from the project vision — compares completed tasks against SPEC.md".into(),
+            description: "Check if work is drifting from the project vision — compares completed tasks against SPEC.md. The free check compares words and names the tasks that do not match (off_spec_tasks); a model gives a score and a text. vision_alignment: 0 = aligned, 1 = drifted, null = not measured (explanation says why)".into(),
             input_schema: json!({
                 "type": "object",
                 "properties": {}
@@ -779,12 +779,13 @@ fn handle_check_drift(project_root: &Path) -> CallToolResult {
         Some(drift) => json!({
             "vision_alignment": drift.vision_alignment,
             "explanation": drift.explanation,
+            "off_spec_tasks": drift.off_spec,
             "completed_tasks": drift.completed_tasks,
             "total_tasks": drift.total_tasks,
         }),
         None => json!({
             "vision_alignment": null,
-            "explanation": "No vision document (SPEC.md or plan.md) found — cannot evaluate drift",
+            "explanation": "Not measured: no SPEC.md in the project to compare the tasks with.",
         }),
     };
 
@@ -836,6 +837,7 @@ fn handle_get_health(project_root: &Path) -> CallToolResult {
         "drift": report.drift.map(|d| json!({
             "vision_alignment": d.vision_alignment,
             "explanation": d.explanation,
+            "off_spec_tasks": d.off_spec,
             "completed_tasks": d.completed_tasks,
             "total_tasks": d.total_tasks,
         })),

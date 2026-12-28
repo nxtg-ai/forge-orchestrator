@@ -21,9 +21,8 @@ pub const HEALTH_FAIL_THRESHOLD: f32 = 50.0;
 /// Health score below which the quality dimension warns.
 pub const HEALTH_WARN_THRESHOLD: f32 = 75.0;
 /// Vision-alignment drift above which the drift dimension warns (0.0 = aligned, 1.0 = drifted).
+/// It never fails: doctor compares words, and a task can say the same thing in other words.
 pub const DRIFT_WARN_THRESHOLD: f32 = 0.3;
-/// Vision-alignment drift above which the drift dimension fails.
-pub const DRIFT_FAIL_THRESHOLD: f32 = 0.6;
 
 /// One named dimension of the verdict.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -71,9 +70,6 @@ pub struct DoctorOptions {
     pub governance: Option<GovernanceReport>,
     /// Reason a sub-check was skipped, e.g. "not a git repository".
     pub skip_reason: Option<String>,
-    /// Whether the configured brain can actually measure drift. False ⇒ drift reports `SKIP`
-    /// rather than a neutral score that reads as a pass.
-    pub drift_evaluable: bool,
 }
 
 fn check(name: &str, status: &str, detail: impl Into<String>) -> DoctorCheck {
@@ -124,7 +120,11 @@ fn quality_check(report: &GovernanceReport) -> DoctorCheck {
     // A critical finding outranks the numeric score. The 5-dimension score is an average, so a
     // single critical defect can sit under a comfortable 80/100 and pass unnoticed — precisely
     // the silent-pass this gate exists to stop.
-    let status = if critical > 0 || report.health_score < HEALTH_FAIL_THRESHOLD {
+    // Drift lowers the score too, but only its own line and a warning here may come of it.
+    let measured = report.drift.as_ref().and_then(|d| d.vision_alignment);
+    let without_drift =
+        report.health_score + measured.unwrap_or(0.0) * super::governance::DRIFT_WEIGHT;
+    let status = if critical > 0 || without_drift < HEALTH_FAIL_THRESHOLD {
         "FAIL"
     } else if report.health_score < HEALTH_WARN_THRESHOLD {
         "WARN"
@@ -143,39 +143,25 @@ fn quality_check(report: &GovernanceReport) -> DoctorCheck {
     )
 }
 
-fn drift_check(report: &GovernanceReport, evaluable: bool) -> DoctorCheck {
-    if !evaluable {
-        // The rule-based brain returns a neutral 0.0 that is indistinguishable from "genuinely
-        // aligned". Reporting that as OK manufactures a green. SKIP states the truth: not checked.
-        return check(
-            "drift",
-            "SKIP",
-            "drift needs an LLM brain — the rule-based brain returns a neutral score, not a measurement",
-        );
-    }
-    match &report.drift {
-        Some(drift) => {
-            let status = if drift.vision_alignment > DRIFT_FAIL_THRESHOLD {
-                "FAIL"
-            } else if drift.vision_alignment > DRIFT_WARN_THRESHOLD {
-                "WARN"
-            } else {
-                "OK"
-            };
-            check(
-                "drift",
-                status,
-                format!(
-                    "vision_alignment={:.2} tasks={}/{} — {}",
-                    drift.vision_alignment,
-                    drift.completed_tasks,
-                    drift.total_tasks,
-                    drift.explanation
-                ),
-            )
-        }
-        None => check("drift", "SKIP", "no drift analysis available (no SPEC.md?)"),
-    }
+fn drift_check(report: &GovernanceReport) -> DoctorCheck {
+    let Some(drift) = &report.drift else {
+        return check("drift", "SKIP", "no SPEC.md to compare the tasks with");
+    };
+    let Some(score) = drift.vision_alignment else {
+        return check("drift", "SKIP", &drift.explanation);
+    };
+    check(
+        "drift",
+        if score > DRIFT_WARN_THRESHOLD {
+            "WARN"
+        } else {
+            "OK"
+        },
+        format!(
+            "vision_alignment={score:.2} tasks={}/{} — {}",
+            drift.completed_tasks, drift.total_tasks, drift.explanation
+        ),
+    )
 }
 
 /// Aggregate the injected sub-summaries into one verdict.
@@ -200,7 +186,7 @@ pub fn run_doctor(options: &DoctorOptions) -> DoctorReport {
     match &options.governance {
         Some(report) => {
             checks.push(quality_check(report));
-            checks.push(drift_check(report, options.drift_evaluable));
+            checks.push(drift_check(report));
         }
         None => {
             checks.push(check("quality", "SKIP", "governance check not run"));
@@ -245,8 +231,9 @@ mod tests {
             health_score: health,
             findings: Vec::new(),
             drift: drift.map(|alignment| DriftReport {
-                vision_alignment: alignment,
+                vision_alignment: Some(alignment),
                 explanation: "test".into(),
+                off_spec: Vec::new(),
                 completed_tasks: 1,
                 total_tasks: 2,
             }),
@@ -260,7 +247,6 @@ mod tests {
             release_debt: Some(debt("OK", vec![])),
             governance: Some(governance(90.0, Some(0.1))),
             skip_reason: None,
-            drift_evaluable: true,
         });
         assert_eq!(report.overall, "OK");
         assert_eq!(report.fail, 0);
@@ -282,7 +268,6 @@ mod tests {
             )),
             governance: Some(governance(90.0, Some(0.1))),
             skip_reason: None,
-            drift_evaluable: true,
         });
         assert_eq!(report.overall, "FAIL");
         assert_eq!(
@@ -306,7 +291,6 @@ mod tests {
             )),
             governance: Some(governance(90.0, Some(0.1))),
             skip_reason: None,
-            drift_evaluable: true,
         });
         assert_eq!(report.overall, "WARN");
         assert_eq!(report.exit_code(false), 0);
@@ -319,7 +303,6 @@ mod tests {
             release_debt: None,
             governance: None,
             skip_reason: Some("not a git repository".into()),
-            drift_evaluable: true,
         });
         assert_eq!(report.skip, 3, "every dimension must still be reported");
         assert_eq!(report.checks.len(), 3);
@@ -337,7 +320,6 @@ mod tests {
             release_debt: Some(debt("OK", vec![])),
             governance: Some(governance(40.0, Some(0.1))),
             skip_reason: None,
-            drift_evaluable: true,
         });
         assert_eq!(fail.overall, "FAIL");
 
@@ -345,7 +327,6 @@ mod tests {
             release_debt: Some(debt("OK", vec![])),
             governance: Some(governance(60.0, Some(0.1))),
             skip_reason: None,
-            drift_evaluable: true,
         });
         assert_eq!(warn.overall, "WARN");
     }
@@ -356,15 +337,13 @@ mod tests {
             release_debt: Some(debt("OK", vec![])),
             governance: Some(governance(90.0, Some(0.8))),
             skip_reason: None,
-            drift_evaluable: true,
         });
-        assert_eq!(drifted.overall, "FAIL");
+        assert_eq!(drifted.overall, "WARN", "a comparison of words never fails");
 
         let no_drift = run_doctor(&DoctorOptions {
             release_debt: Some(debt("OK", vec![])),
             governance: Some(governance(90.0, None)),
             skip_reason: None,
-            drift_evaluable: true,
         });
         assert_eq!(no_drift.overall, "OK");
         assert_eq!(no_drift.skip, 1);
@@ -384,7 +363,6 @@ mod tests {
             )),
             governance: Some(governance(10.0, Some(0.1))),
             skip_reason: None,
-            drift_evaluable: true,
         });
         assert_eq!(report.overall, "FAIL");
         assert_eq!(report.warn, 1);
@@ -404,7 +382,6 @@ mod tests {
             )),
             governance: Some(governance(90.0, Some(0.1))),
             skip_reason: None,
-            drift_evaluable: true,
         });
         let debt_check = &report.checks[0];
         assert!(debt_check.detail.contains("3.7.0"), "{}", debt_check.detail);
@@ -428,7 +405,6 @@ mod tests {
             release_debt: Some(debt("OK", vec![])),
             governance: Some(gov),
             skip_reason: None,
-            drift_evaluable: true,
         });
         let quality = report
             .checks
@@ -458,30 +434,38 @@ mod tests {
             release_debt: Some(debt("OK", vec![])),
             governance: Some(gov),
             skip_reason: None,
-            drift_evaluable: true,
         });
         assert_eq!(report.overall, "FAIL");
         assert_eq!(report.exit_code(false), 1, "must fail without --strict too");
     }
 
     #[test]
-    fn drift_skips_when_the_brain_cannot_measure_it() {
-        // The rule-based brain returns a neutral 0.0 that is indistinguishable from "aligned".
-        // Reporting that as OK would manufacture a green.
+    fn drift_that_was_not_measured_skips_and_says_why() {
+        let mut governance = governance(90.0, Some(0.0));
+        let drift = governance.drift.as_mut().unwrap();
+        drift.vision_alignment = None;
+        drift.explanation = "Not measured: no build task is completed yet.".into();
         let report = run_doctor(&DoctorOptions {
             release_debt: Some(debt("OK", vec![])),
-            governance: Some(governance(90.0, Some(0.0))),
+            governance: Some(governance),
             skip_reason: None,
-            drift_evaluable: false,
         });
-        let drift = report
-            .checks
-            .iter()
-            .find(|c| c.name == "drift")
-            .expect("drift dimension");
+        let drift = report.checks.iter().find(|c| c.name == "drift").unwrap();
         assert_eq!(drift.status, "SKIP");
-        assert!(drift.detail.contains("LLM brain"), "{}", drift.detail);
+        assert!(drift.detail.contains("no build task"), "{}", drift.detail);
         assert_eq!(report.overall, "OK", "an honest SKIP is not a failure");
+    }
+
+    #[test]
+    fn drift_alone_never_fails_the_quality_line() {
+        // 40 is under the line that fails, but 30 of the missing 60 points are drift.
+        let drifted = governance(40.0, Some(1.0));
+        let report = run_doctor(&DoctorOptions {
+            release_debt: Some(debt("OK", vec![])),
+            governance: Some(drifted),
+            skip_reason: None,
+        });
+        assert_eq!(report.overall, "WARN", "{:?}", report.checks);
     }
 
     #[test]

@@ -17,6 +17,7 @@ Generated from the conventional-commit subjects merged since the last release ta
 - **pod:** FORGE_POD_FLEET_DIR sets the folder with pods and heartbeat scripts (#185)
 
 ### Fixed
+- **brain:** the free brain measures drift against SPEC.md, and tests and docs go to the right tool (#187)
 - **install:** check the forge just installed, and name another one that starts first (#177)
 - **install:** install v1.8.9 by default (#181)
 

@@ -328,6 +328,91 @@ fn test_mcp_check_drift() {
     assert!(resp.contains("vision_alignment"));
 }
 
+/// The free brain, through the program: work of the spec is no drift, other work is, and it is
+/// named. Before anything is done there is no score.
+#[test]
+fn drift_is_measured_without_a_model_and_names_the_task() {
+    let dir = TempDir::new().unwrap();
+    setup_project_with_tasks(&dir);
+    let project = dir.path().to_str().unwrap();
+    std::fs::write(
+        dir.path().join("SPEC.md"),
+        "# Todo list\nA command line tool for a todo list.\n\n## Auth\nUsers log in with a password.\n\n\
+         ## API\nEntries have a title and a due date.\n\n## Export\nWrite the list as CSV.\n",
+    )
+    .unwrap();
+    let call = |name: &str, arguments: serde_json::Value| -> serde_json::Value {
+        let output = mcp_call(&dir, &tool_call(name, arguments));
+        let response: serde_json::Value = serde_json::from_str(&last_response(&output)).unwrap();
+        let text = response["result"]["content"][0]["text"].as_str().unwrap();
+        serde_json::from_str(text).unwrap_or_else(|_| text.into())
+    };
+    let finish = |id: &str| {
+        call(
+            "forge_claim_task",
+            serde_json::json!({"task_id": id, "agent": "claude"}),
+        );
+        call(
+            "forge_complete_task",
+            serde_json::json!({"task_id": id, "agent": "claude"}),
+        );
+    };
+    let drift = || call("forge_check_drift", serde_json::json!({}))["drift"].clone();
+    let doctor = || {
+        let output = forge_cmd()
+            .args(["--project", project, "doctor", "--json"])
+            .output()
+            .unwrap();
+        let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        let checks = report["checks"].as_array().unwrap().clone();
+        checks.into_iter().find(|c| c["name"] == "drift").unwrap()
+    };
+
+    let before = drift();
+    let score = before.get("vision_alignment");
+    assert_eq!(score, Some(&serde_json::Value::Null), "{before}");
+    assert_eq!(doctor()["status"], "SKIP");
+
+    finish("T-001");
+    let on_spec = drift();
+    assert_eq!(on_spec["vision_alignment"], 0.0, "{on_spec}");
+    assert_eq!(on_spec["off_spec_tasks"], serde_json::json!([]));
+    assert_eq!(doctor()["status"], "OK");
+
+    let created = call(
+        "forge_create_task",
+        serde_json::json!({"title": "Bitcoin wallet", "description": "Pay with coins"}),
+    );
+    let id = created["task_id"].as_str().unwrap().to_string();
+    finish(&id);
+    let off_spec = drift();
+    assert_eq!(off_spec["vision_alignment"], 0.5, "{off_spec}");
+    assert_eq!(off_spec["off_spec_tasks"][0]["id"], id.as_str());
+    let health = call("forge_get_health", serde_json::json!({}));
+    assert_eq!(health["drift"]["vision_alignment"], 0.5);
+    assert_eq!(health["drift"]["off_spec_tasks"][0]["id"], id.as_str());
+    let line = doctor();
+    assert_eq!(line["status"], "WARN", "{line}");
+    assert!(line["detail"].as_str().unwrap().contains("Bitcoin wallet"));
+
+    // With a model that cannot be reached there is no score, and the server still answers.
+    forge_cmd()
+        .args(["--project", project, "config", "brain", "openai"])
+        .assert()
+        .success();
+    let output = forge_cmd()
+        .args(["--project", project, "mcp"])
+        .env("OPENAI_API_KEY", "not-a-key")
+        .env("HTTPS_PROXY", "http://127.0.0.1:9")
+        .write_stdin(tool_call("forge_check_drift", serde_json::json!({})))
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&output.stdout).into_owned();
+    let said = last_response(&said);
+    assert!(said.contains("Not measured"), "{said}");
+    assert!(!said.contains("not-a-key"), "{said}");
+}
+
 fn tool_call(name: &str, arguments: serde_json::Value) -> String {
     let init = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#;
     let call = serde_json::json!({
