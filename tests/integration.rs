@@ -793,3 +793,59 @@ fn test_init_detects_context_files() {
         .success()
         .stdout(predicate::str::contains("SPEC.md").and(predicate::str::contains("package.json")));
 }
+
+/// The system stops the program in the middle of a write, as a power cut or `kill -9` can. CHANGELOG.md
+/// is what it was, and the tasks are still there for the next try.
+#[cfg(unix)]
+#[test]
+fn a_ship_that_is_stopped_while_it_writes_leaves_the_changelog_whole() {
+    use std::os::unix::process::{CommandExt, ExitStatusExt};
+    let world = Planned::new("# App\n\n## Login\n");
+    world.change("T-001", |task| task["status"] = "completed".into());
+    let changelog = world.0.path().join("CHANGELOG.md");
+    let text = format!(
+        "# Changelog\n\n## [1.0.0]\n\n{}",
+        "- a line of history\n".repeat(20_000)
+    );
+    std::fs::write(&changelog, &text).unwrap();
+    let before = world.files();
+    let mut ship = common::forge_std();
+    ship.args(["--project", world.0.path().to_str().unwrap(), "ship"]);
+    // SAFETY: `setrlimit` may be called between fork and exec, and only reads what it is given.
+    unsafe {
+        ship.pre_exec(|| {
+            // No file above 64 KiB, and the text has 400: the system ends the program there.
+            for (what, most) in [(libc::RLIMIT_FSIZE, 64 * 1024), (libc::RLIMIT_CORE, 0)] {
+                let limit = libc::rlimit {
+                    rlim_cur: most,
+                    rlim_max: most,
+                };
+                if libc::setrlimit(what, &limit) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+            }
+            Ok(())
+        });
+    }
+    let output = ship.output().unwrap();
+    assert_eq!(output.status.signal(), Some(libc::SIGXFSZ));
+    let said = String::from_utf8_lossy(&output.stdout);
+    assert!(said.contains("Login"), "{said}");
+    assert!(std::fs::read_to_string(&changelog).unwrap() == text);
+    assert!(world.files() == before);
+    // The half file stays behind, and forge's own `git add` leaves it out.
+    let left = std::fs::read_dir(world.0.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .filter(|name| name.starts_with(".CHANGELOG.md."))
+        .collect::<Vec<_>>();
+    assert!(
+        left.len() == 1 && left[0].ends_with(".forge-tmp"),
+        "{left:?}"
+    );
+
+    let (works, said) = world.forge(&["ship"]);
+    assert!(works, "{said}");
+    let now = std::fs::read_to_string(&changelog).unwrap();
+    assert!(now.contains("Login") && now.ends_with(&text["# Changelog\n".len()..]));
+}

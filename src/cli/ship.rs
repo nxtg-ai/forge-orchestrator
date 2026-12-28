@@ -53,24 +53,9 @@ pub fn execute(project_root: &Path, auto: bool, dry_run: bool) -> anyhow::Result
     println!("{changelog}");
 
     if !dry_run {
-        // Append to project CHANGELOG.md if it exists
         if changelog_path.exists() {
-            let existing = std::fs::read_to_string(&changelog_path)?;
-            // Insert after the first heading line
-            if let Some(pos) = existing.find("\n## ") {
-                let mut new_content = existing[..pos].to_string();
-                new_content.push('\n');
-                new_content.push_str(&changelog);
-                new_content.push_str(&existing[pos..]);
-                std::fs::write(&changelog_path, new_content)?;
-                println!("  {} Appended to CHANGELOG.md", "✓".green());
-            } else {
-                let mut new_content = existing;
-                new_content.push('\n');
-                new_content.push_str(&changelog);
-                std::fs::write(&changelog_path, new_content)?;
-                println!("  {} Appended to CHANGELOG.md", "✓".green());
-            }
+            ship::add_to_changelog(&changelog_path, &changelog)?;
+            println!("  {} Added to CHANGELOG.md", "✓".green());
         } else {
             println!(
                 "  {} No CHANGELOG.md found — changelog printed above",

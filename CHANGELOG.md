@@ -17,6 +17,7 @@ Generated from the conventional-commit subjects merged since the last release ta
 
 ### Fixed
 - **drift:** the report says how many tasks it judged (#200)
+- **ship:** a stopped write leaves CHANGELOG.md whole (#198)
 - **start:** a run ends with its last task (#197)
 - **plan:** a second plan adds only what is new (#195)
 - **install:** install v1.9.1 by default (#194)

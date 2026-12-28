@@ -59,14 +59,18 @@ pub(crate) fn keep_copy(path: &Path, content: &[u8]) -> anyhow::Result<PathBuf> 
 /// The end of the name of a copy.
 const COPY: &str = ".before-forge";
 
-/// `git add` for everything but these copies: what a person keeps out of git by its name must not come
-/// in under another one.
-pub(crate) const GIT_ADD_ALL: [&str; 5] = [
+/// The end of the name of a new file until it takes its place. One stays behind when forge is stopped.
+const UNFINISHED: &str = ".forge-tmp";
+
+/// `git add` for everything but these two: what a person keeps out of git by its name must not come in
+/// under another one.
+pub(crate) const GIT_ADD_ALL: [&str; 6] = [
     "add",
     "-A",
     "--",
     ":/",
     ":(top,exclude,glob)**/*.before-forge*",
+    ":(top,exclude,glob)**/.*.forge-tmp",
 ];
 
 /// A whole new file in the folder of `path`, which only its owner can read until it has the permissions
@@ -74,7 +78,7 @@ pub(crate) const GIT_ADD_ALL: [&str; 5] = [
 fn beside(path: &Path, content: &[u8]) -> io::Result<PathBuf> {
     let dir = path.parent().unwrap_or_else(|| Path::new("."));
     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("task");
-    let new = dir.join(format!(".{name}.{}.tmp", uuid::Uuid::new_v4()));
+    let new = dir.join(format!(".{name}.{}{UNFINISHED}", uuid::Uuid::new_v4()));
     let like = std::fs::symlink_metadata(path)
         .ok()
         .filter(|file| file.is_file());
