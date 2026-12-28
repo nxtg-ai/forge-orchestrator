@@ -10,7 +10,8 @@
 //!    `adopting` **before any surface is touched**, so authority refuses from the first instant.
 //! 2. **Shim** — install a `cosmux` → `forge pod` shim, so any lingering `cosmux` CLI invocation
 //!    reaches forge (which refuses production writes until terminal). From here there are zero CLI
-//!    writers: a brief write-freeze, never a dual-writer.
+//!    writers: a brief write-freeze, never a dual-writer. A program or link that stands there is
+//!    moved aside to `cosmux.before-forge`.
 //! 3. **Hook rebind** — enumerate every live session, rewrite cosmux-exe hooks → forge, verify the
 //!    readback per session. A pane-died hook firing mid-rebind that reaches forge's `_pane-recover`
 //!    appends a durable recovery intent rather than acting (it has no authority yet).
@@ -20,7 +21,7 @@
 //! # Rollback
 //!
 //! `unadopt` (and `--abort`, `--repair`) mirror the machine in reverse: restore every hook from the
-//! backup captured at rebind, remove the shim, remove the journal. All three are also reachable from
+//! backup captured at rebind, remove the shim (and put back what stood there), remove the journal. All three are also reachable from
 //! the **standalone shell script**, which takes the same `flock` and so blocks against a live locked
 //! operation instead of racing it — the script is why rollback never depends on the forge binary.
 //!
@@ -32,12 +33,14 @@
 //! (`FORGE_POD_JOURNAL_DIR`). Failure injection ([`FAIL_AT_ENV`]) is reachable **only** when the
 //! journal dir is redirected, so it can never fire against the live journal.
 
+use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
 
 use super::config::expand_path;
 use super::error::{PodError, Result};
 use super::journal::{self, Authority, CommitOutcome, StepState, TransitionState};
 use super::tmux::{SessionHook, Tmux, current_exe, forge_hook};
+use crate::core::whole_file::write_unless_changed;
 
 /// Redirects the installed shim path. Test isolation only — unset in production.
 pub const SHIM_PATH_ENV: &str = "FORGE_POD_SHIM_PATH";
@@ -121,7 +124,15 @@ fn crash_if(marker: &str) -> Result<()> {
     if !injection_enabled() {
         return Ok(());
     }
-    if std::env::var(FAIL_AT_ENV).ok().as_deref() == Some(marker) {
+    let at = std::env::var(FAIL_AT_ENV).unwrap_or_default();
+    // `<marker>:wait` stops there until the file `go` lies beside the journal.
+    if at.strip_suffix(":wait") == Some(marker) {
+        std::fs::write(journal::journal_dir().join("waits"), "")?;
+        while !journal::journal_dir().join("go").exists() {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+    if at == marker {
         return Err(PodError::Other(anyhow::anyhow!(
             "injected crash at {marker}"
         )));
@@ -149,7 +160,7 @@ pub fn shim_path() -> PathBuf {
 fn shim_contents(exe: &Path) -> String {
     format!(
         "#!/usr/bin/env bash\n\
-         # forge pod adoption shim — installed by `forge pod adopt` (consolidation RFC §1.5).\n\
+         {SHIM_MARK} — installed by `forge pod adopt` (consolidation RFC §1.5).\n\
          # Redirects `cosmux <args>` to `forge pod <args>` so exactly one binary writes the store.\n\
          # Removed by `forge pod unadopt` / the standalone rollback script.\n\
          exec '{}' pod \"$@\"\n",
@@ -171,35 +182,161 @@ fn assert_shim_write_allowed(path: &Path) {
 #[cfg(not(test))]
 fn assert_shim_write_allowed(_path: &Path) {}
 
+/// The words that make a file our shim, for this binary and for the standalone script.
+const SHIM_MARK: &str = "# forge pod adoption shim";
+
+/// What stands at the place of the shim. Only our own is ever written over or removed.
+#[derive(Debug, PartialEq, Eq)]
+enum AtShim {
+    Nothing,
+    Ours,
+    /// A link to our shim: up to v1.9.1 it was written through a link of the user's.
+    LinkToOurs,
+    /// A program, a link or a folder that forge did not make, such as cosmux itself.
+    Other,
+    /// A file that this user cannot read, so it can be either.
+    Unreadable,
+}
+
+fn at_shim() -> Result<AtShim> {
+    let path = shim_path();
+    let link = match std::fs::symlink_metadata(&path) {
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(AtShim::Nothing),
+        Err(e) => return Err(e.into()),
+        Ok(meta) => meta.is_symlink(),
+    };
+    if !std::fs::metadata(&path).is_ok_and(|meta| meta.is_file()) {
+        return Ok(AtShim::Other);
+    }
+    // The script is short, and a program can be large.
+    let mut start = Vec::new();
+    match std::fs::File::open(&path) {
+        Ok(file) => file.take(4096).read_to_end(&mut start)?,
+        Err(e) if e.kind() == ErrorKind::PermissionDenied && !link => {
+            return Ok(AtShim::Unreadable);
+        }
+        Err(e) if e.kind() == ErrorKind::PermissionDenied => return Ok(AtShim::Other),
+        Err(e) => return Err(e.into()),
+    };
+    let second = start.split(|b| *b == b'\n').nth(1);
+    let ours = second.is_some_and(|line| line.starts_with(SHIM_MARK.as_bytes()));
+    Ok(match (ours, link) {
+        (true, false) => AtShim::Ours,
+        (true, true) => AtShim::LinkToOurs,
+        (false, _) => AtShim::Other,
+    })
+}
+
+/// Where the program that was there waits until `unadopt` puts it back.
+fn kept_path() -> PathBuf {
+    let mut kept = shim_path().into_os_string();
+    kept.push(".before-forge");
+    PathBuf::from(kept)
+}
+
+/// Is there while this adoption has put something aside. Without it, a file at [`kept_path`] is left
+/// from an earlier one and none of this one's business.
+fn kept_record_path() -> PathBuf {
+    journal::journal_dir().join("pod-adoption.kept")
+}
+
+fn is_there(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok()
+}
+
+fn remove_if_there(path: &Path) -> Result<()> {
+    match std::fs::remove_file(path) {
+        Err(e) if e.kind() != ErrorKind::NotFound => Err(e.into()),
+        _ => Ok(()),
+    }
+}
+
+/// Removes our own shim, or an old link to it.
+fn remove_ours(at: &AtShim) -> Result<()> {
+    let path = shim_path();
+    if *at == AtShim::LinkToOurs {
+        println!(
+            "! {} was a link to {}. An older forge wrote its script into that file; the link goes, the \
+             file stays.",
+            path.display(),
+            path.canonicalize()?.display()
+        );
+    }
+    remove_if_there(&path)
+}
+
+/// Runs under the lock of the journal, like [`remove_shim`]: the two never meet halfway.
 fn install_shim(exe: &Path) -> Result<()> {
     let path = shim_path();
     assert_shim_write_allowed(&path);
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    std::fs::write(&path, shim_contents(exe))?;
+    match at_shim()? {
+        AtShim::Nothing => {}
+        at @ (AtShim::Ours | AtShim::LinkToOurs) => remove_ours(&at)?,
+        AtShim::Other | AtShim::Unreadable => {
+            let kept = kept_path();
+            if is_there(&kept) {
+                return Err(PodError::Other(anyhow::anyhow!(
+                    "{} is not forge's, and {} is taken too. Move one of them away, then run \
+                     `forge pod adopt` again.",
+                    path.display(),
+                    kept.display()
+                )));
+            }
+            let record = kept_record_path();
+            assert_shim_write_allowed_journal(&record);
+            std::fs::write(&record, format!("{}\n", kept.display()))?;
+            std::fs::rename(&path, &kept)?;
+            println!(
+                "→ {} was there already. It waits as {}; `forge pod unadopt` puts it back.",
+                path.display(),
+                kept.display()
+            );
+            crash_if("shim/after-kept")?;
+        }
+    }
+    // Not over a file that has come in this moment.
+    write_unless_changed(&path, shim_contents(exe).as_bytes(), None)?;
     set_executable(&path)?;
     Ok(())
 }
 
+/// Removes our shim and puts back what this adoption had put aside. A program that somebody has put
+/// there since then stays.
 fn remove_shim() -> Result<()> {
     let path = shim_path();
     assert_shim_write_allowed(&path);
-    match std::fs::remove_file(&path) {
-        Ok(()) => Ok(()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(e.into()),
+    match at_shim()? {
+        AtShim::Nothing => {}
+        at @ (AtShim::Ours | AtShim::LinkToOurs) => remove_ours(&at)?,
+        AtShim::Other => println!("! {} is not forge's, so it stays", path.display()),
+        AtShim::Unreadable => {
+            return Err(PodError::Other(anyhow::anyhow!(
+                "{} cannot be read, so forge cannot tell whether it is its own script. Make it readable \
+                 or move it away, then run this command again.",
+                path.display()
+            )));
+        }
     }
+    let (kept, record) = (kept_path(), kept_record_path());
+    if is_there(&record) && is_there(&kept) {
+        if is_there(&path) {
+            println!("! {} stays beside it", kept.display());
+        } else {
+            std::fs::rename(&kept, &path)?;
+        }
+    }
+    assert_shim_write_allowed_journal(&record);
+    remove_if_there(&record)
 }
 
-/// The shim's side-effect is verified, not assumed: present **and** executable.
-fn shim_installed() -> bool {
+/// The shim's side-effect is verified, not assumed: present, our own **and** executable.
+fn shim_installed() -> Result<bool> {
     use std::os::unix::fs::PermissionsExt;
-    let path = shim_path();
-    match std::fs::metadata(&path) {
-        Ok(meta) => meta.is_file() && meta.permissions().mode() & 0o111 != 0,
-        Err(_) => false,
-    }
+    Ok(at_shim()? == AtShim::Ours
+        && std::fs::metadata(shim_path())?.permissions().mode() & 0o111 != 0)
 }
 
 fn set_executable(path: &Path) -> Result<()> {
@@ -449,15 +586,24 @@ fn reconcile_shim_step(exe: &Path) -> Result<()> {
     set_shim_state(StepState::Pending)?;
     crash_if("shim/after-pending")?;
 
-    if !shim_installed() {
-        install_shim(exe)?;
-    }
-    if !shim_installed() {
-        return Err(PodError::Other(anyhow::anyhow!(
-            "shim install did not produce an executable at {}",
-            shim_path().display()
-        )));
-    }
+    journal::with_lock(|lock| {
+        // A rollback, also that of the script, can have come in between.
+        if lock.read()?.map(|journal| journal.state) != Some(TransitionState::Adopting) {
+            return Err(PodError::Other(anyhow::anyhow!(
+                "this adoption was rolled back in the meantime, so it stops here"
+            )));
+        }
+        if !shim_installed()? {
+            install_shim(exe)?;
+        }
+        if !shim_installed()? {
+            return Err(PodError::Other(anyhow::anyhow!(
+                "shim install did not produce an executable at {}",
+                shim_path().display()
+            )));
+        }
+        Ok(())
+    })?;
     crash_if("shim/after-side-effect")?;
 
     set_shim_state(StepState::Complete)?;
@@ -626,7 +772,7 @@ fn rollback_surfaces() -> Result<()> {
         }
     }
 
-    remove_shim()?;
+    journal::with_lock(|_| remove_shim())?;
     remove_hook_backup()?;
     // Journal removal is last: while it exists, authority stays frozen; once gone, `unadopted`.
     journal::with_lock(|lock| lock.remove())?;
