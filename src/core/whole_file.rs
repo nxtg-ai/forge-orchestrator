@@ -56,6 +56,16 @@ pub(crate) fn keep_copy(path: &Path, content: &[u8]) -> anyhow::Result<PathBuf> 
     anyhow::bail!("there are 999 copies of {name} already")
 }
 
+/// Shows whether somebody changed forge's part. Git can change the line ends, and that is no change.
+pub(crate) fn checksum(text: &str) -> String {
+    // FNV-1a: against a mistake, not against somebody who wants to deceive.
+    let text = text.replace("\r\n", "\n");
+    let sum = text.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |sum, b| {
+        (sum ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
+    });
+    format!("{sum:016x}")
+}
+
 /// The end of the name of a copy.
 const COPY: &str = ".before-forge";
 
