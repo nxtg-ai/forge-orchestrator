@@ -12,6 +12,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 Generated from the conventional-commit subjects merged since the last release tag (`.github/scripts/changelog.py`); CI fails if this block drifts from them.
 
 <!-- changelog:generated unreleased -->
+<!-- changelog:end -->
+
+## [1.9.1] - 2026-12-28
+
+**Please upgrade if you have your own `CLAUDE.md`, `AGENTS.md` or `ANTIGRAVITY.md`, or settings with comments in agy.** Up to v1.9.0 `forge sync`, and `forge start` when it ends, replaced these three files, also when you had written them yourself. From this version on, what you wrote stays.
+
+**If you miss one of your files:** when it was committed, `git log -- CLAUDE.md` shows the commits, and `git checkout <commit> -- CLAUDE.md` brings that state back. Forge kept no copy.
+
+**Settings of agy:** `forge sync`, `forge start` and `forge dashboard --pty` read `~/.gemini/antigravity-cli/settings.json` as empty when it held a comment or was not plain JSON for another reason, and then wrote it with forge's own entry alone. This file is in your home folder, so no project's git has it. Look whether your settings are still there. Now such a file stays as it is, and forge says what to add by hand.
+
+**What you notice:**
+- **A file of your own:** forge does not touch it. Its list of tasks is in `.forge/context/`, and forge says once how to include it.
+- **A file that forge made:** its part stands between the lines `<!-- forge:begin ... -->` and `<!-- forge:end -->`. Your own lines above and below stay in place.
+- **Changes in forge's part, or a file from an older version:** forge first keeps the file as it was, for example as `CLAUDE.md.before-forge`, and says so. After the upgrade this happens once for each file that forge made. Forge's automatic commits leave these copies out. When you need none of them, delete them.
+
+**Update every forge that works in the same project.** An older one still replaces these files.
+
+**How to upgrade:** install 1.9.1, check that `forge --version` prints it, then restart your AI tool, so that it starts the new server.
+
+<!-- changelog:generated v1.9.1 -->
 ### Fixed
 - **sync:** what a person wrote in CLAUDE.md, AGENTS.md and agy's settings stays (#192)
 - **install:** install v1.9.0 by default (#191)
@@ -829,7 +849,8 @@ Forge 1.0 is the first release where you can type `forge init && forge plan --ge
 - Animated SVG banner for README
 - 51 tests (30 unit + 9 CLI + 12 MCP integration)
 
-[Unreleased]: https://github.com/nxtg-ai/forge-orchestrator/compare/v1.9.0...HEAD
+[Unreleased]: https://github.com/nxtg-ai/forge-orchestrator/compare/v1.9.1...HEAD
+[1.9.1]: https://github.com/nxtg-ai/forge-orchestrator/compare/v1.9.0...v1.9.1
 [1.9.0]: https://github.com/nxtg-ai/forge-orchestrator/compare/v1.8.9...v1.9.0
 [1.8.9]: https://github.com/nxtg-ai/forge-orchestrator/compare/v1.8.8...v1.8.9
 [1.8.8]: https://github.com/nxtg-ai/forge-orchestrator/compare/v1.8.7...v1.8.8
