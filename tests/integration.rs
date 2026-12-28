@@ -244,6 +244,28 @@ fn a_second_plan_adds_and_changes_only_what_the_spec_changed() {
     assert_eq!(now["task_summary"]["completed"], 1);
 }
 
+#[test]
+fn files_that_somebody_added_by_hand_do_not_go_without_a_word() {
+    let spec = "# App\n\n## Login\nFiles: src/a.rs\n";
+    let world = Planned::new(spec);
+    world.change("T-001", |task| {
+        task["locked_files"] = serde_json::json!(["src/a.rs", "src/by_hand.rs"]);
+    });
+    let before = world.files();
+    let (works, said) = world.plan(spec);
+    let line = "T-001 keeps files that SPEC.md does not name: src/by_hand.rs";
+    assert!(works && said.contains(line), "{said}");
+    assert!(world.files() == before, "{said}");
+
+    let (works, said) = world.plan("# App\n\n## Login\nFiles: src/b.rs\n");
+    let line = "T-001 has the files src/b.rs (before: src/a.rs, src/by_hand.rs)";
+    assert!(works && said.contains(line), "{said}");
+    assert_eq!(
+        world.task("T-001")["locked_files"],
+        serde_json::json!(["src/b.rs"])
+    );
+}
+
 /// The openai brain finds other words each time. No request leaves the machine: the proxy is a closed
 /// port, so a plan that turns to OpenAI fails with another text.
 #[test]

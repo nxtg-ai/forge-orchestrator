@@ -1,4 +1,4 @@
-use super::plan_again::{self, Again};
+use super::plan_again::{self, Again, Change};
 use crate::adapters::context_file::without_forge;
 use crate::brain::ForgeBrain;
 use crate::brain::openai::OpenAIBrain;
@@ -8,6 +8,7 @@ use crate::core::event::{EventLogger, EventType, ForgeEvent};
 use crate::core::file_name::project_file;
 use crate::core::finding::{FindingManager, FindingSeverity, FindingType};
 use crate::core::plan::PlanManager;
+use crate::core::reserve::shown;
 use crate::core::state::StateManager;
 use crate::core::task::{AgentType, Task, TaskManager, TaskPhase};
 use colored::Colorize;
@@ -370,35 +371,48 @@ fn may_add(existing: &[Task], why: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Gives open tasks the files and the text that the spec has for them now. One that somebody works on
-/// stays as it is. Returns whether any task changed.
-fn take_over(state_mgr: &StateManager, changed: &[Task]) -> anyhow::Result<bool> {
+/// Gives open tasks the files and the text that the spec has for them now. Nothing else of the task is
+/// written, and it is looked at again: it can have changed since it was compared. One that somebody works
+/// on stays as it is. Returns whether any task changed.
+fn take_over(state_mgr: &StateManager, changed: &[Change]) -> anyhow::Result<bool> {
     let mut any = false;
-    for task in changed {
-        let done = state_mgr.change_free(&task.id, |now| {
-            let open = !plan_again::is_finished(now);
-            if open {
-                now.locked_files = task.locked_files.clone();
-                now.description = task.description.clone();
+    for Change { id, files, text } in changed {
+        let (mut free, mut before) = (false, None);
+        let done = state_mgr.change_free(id, |now| {
+            free = true;
+            if plan_again::is_finished(now) {
+                return false;
             }
-            open
+            if let Some(files) = files
+                && plan_again::lacks_one_of(now, files)
+            {
+                before = Some(std::mem::replace(&mut now.locked_files, files.clone()));
+            }
+            if let Some(text) = text {
+                now.description = text.clone();
+            }
+            before.is_some() || text.is_some()
         })?;
         any |= done;
-        if done && task.locked_files.is_empty() {
-            println!("  {} {} has the new text", "✓".green(), task.id);
-        } else if done {
+        if !free {
             println!(
-                "  {} {} has the files {}",
-                "✓".green(),
-                task.id,
-                task.locked_files.join(", ")
-            );
-        } else {
-            println!(
-                "  {} {} changed in the spec, but somebody works on it, so it stays as it is",
+                "  {} {id} changed in the spec, but somebody works on it, so it stays as it is",
                 "!".yellow(),
-                task.id
             );
+        }
+        if let (Some(files), Some(before)) = (files, before) {
+            let before = match before.is_empty() {
+                true => String::new(),
+                false => format!(" (before: {})", names(&before)),
+            };
+            println!(
+                "  {} {id} has the files {}{before}",
+                "✓".green(),
+                names(files)
+            );
+        }
+        if done && text.is_some() {
+            println!("  {} {id} has the new text", "✓".green());
         }
     }
     Ok(any)
@@ -411,6 +425,13 @@ fn say_what_is_there(again: &Again, source_label: &str) {
         again.new.len(),
         again.known
     );
+    for (id, files) in &again.more {
+        println!(
+            "  {} {id} keeps files that {source_label} does not name: {}",
+            "→".cyan(),
+            names(files)
+        );
+    }
     if !again.gone.is_empty() {
         println!(
             "  {} No longer in {source_label}, left as they are: {}",
@@ -418,6 +439,11 @@ fn say_what_is_there(again: &Again, source_label: &str) {
             again.gone.join(", ")
         );
     }
+}
+
+fn names(files: &[String]) -> String {
+    let files: Vec<String> = files.iter().map(|file| shown(file)).collect();
+    files.join(", ")
 }
 
 /// `plan.md` with every task of the plan, not only those of the last pass.
@@ -940,7 +966,46 @@ mod tests {
         assert_eq!(files, 1);
         assert!(inventory.contains("export const label"));
     }
+
+    /// The question before a plan is added can stand for minutes. What somebody writes into a task in
+    /// that time stays, as far as the spec says nothing else about it.
+    #[test]
+    fn what_somebody_wrote_while_forge_asked_stays() {
+        let tmp = tempfile::tempdir().unwrap();
+        let forge_dir = tmp.path().join(".forge");
+        let state_mgr = StateManager::new(&forge_dir);
+        state_mgr.save(&Default::default()).unwrap();
+        let task_mgr = TaskManager::new(&forge_dir);
+        let plan = |spec: &str| RuleBasedBrain.decompose_plan(spec, &[], 1).unwrap();
+        for task in plan("## Login\n## Search\n## Print\n") {
+            task_mgr.create_task(&task).unwrap();
+        }
+        let spec =
+            "## Login\nFiles: src/a.rs\n## Search\nFiles: src/b.rs\n## Print\nFiles: src/c.rs\n";
+        let again = plan_again::compare(&task_mgr.list_tasks().unwrap(), plan(spec), 4, true);
+        assert_eq!(again.changed.len(), 3);
+
+        let write = |id: &str, change: fn(&mut Task)| {
+            let mut task = task_mgr.get_task(id).unwrap();
+            change(&mut task);
+            task_mgr.update_task(&task).unwrap();
+        };
+        write("T-001", |t| t.description = "Login with a passkey".into());
+        write("T-002", |t| {
+            t.locked_files = vec!["src/b.rs".into(), "src/by_hand.rs".into()]
+        });
+        write("T-003", |t| t.status = TaskStatus::Completed);
+        assert!(take_over(&state_mgr, &again.changed).unwrap());
+        let task = task_mgr.get_task("T-001").unwrap();
+        assert_eq!(task.description, "Login with a passkey");
+        assert_eq!(task.locked_files, ["src/a.rs"]);
+        let task = task_mgr.get_task("T-002").unwrap();
+        assert_eq!(task.locked_files, ["src/b.rs", "src/by_hand.rs"]);
+        assert!(task_mgr.get_task("T-003").unwrap().locked_files.is_empty());
+    }
+
     use crate::core::finding::{Finding, FindingSeverity, FindingType};
+    use crate::core::task::TaskStatus;
 
     fn setup_forge_project(tmp: &std::path::Path) {
         let forge_dir = tmp.join(".forge");

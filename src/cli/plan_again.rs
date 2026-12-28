@@ -13,12 +13,27 @@ const WHOLE_SPEC: &str = "Implement specification";
 pub struct Again {
     /// Tasks that are not there yet, with ids that follow the last one.
     pub new: Vec<Task>,
-    /// Open tasks that say something else now. Only the files and the description are to be taken over.
-    pub changed: Vec<Task>,
+    /// Open tasks for which the spec says something else now.
+    pub changed: Vec<Change>,
+    /// Open tasks with files that the spec does not name, such as those somebody added by hand.
+    pub more: Vec<(String, Vec<String>)>,
     /// How many of the planned tasks are there already.
     pub known: usize,
     /// Open tasks of the plan that the spec no longer names.
     pub gone: Vec<String>,
+}
+
+/// What an open task takes over from the spec: only what differs.
+#[derive(Debug)]
+pub struct Change {
+    pub id: String,
+    pub files: Option<Vec<String>>,
+    pub text: Option<String>,
+}
+
+/// Whether one of these files is missing in the task. A task may name more than the spec.
+pub fn lacks_one_of(task: &Task, files: &[String]) -> bool {
+    files.iter().any(|file| !task.locked_files.contains(file))
 }
 
 pub fn is_finished(task: &Task) -> bool {
@@ -102,18 +117,20 @@ pub fn compare(existing: &[Task], wanted: Vec<Task>, next: u32, same_words: bool
         ids.insert(task.id.clone(), first.id.clone());
         again.known += 1;
         for old in same.into_iter().filter(|old| !is_finished(old)) {
-            let other_files = same_words
-                && !task.locked_files.is_empty()
-                && task.locked_files != old.locked_files;
+            let files = &task.locked_files;
+            let named = same_words && !files.is_empty();
+            let other_files = named && lacks_one_of(old, files);
             if other_files || other_text {
-                let mut changed = old.clone();
-                if other_files {
-                    changed.locked_files = task.locked_files.clone();
-                }
-                if other_text {
-                    changed.description = task.description.clone();
-                }
-                again.changed.push(changed);
+                again.changed.push(Change {
+                    id: old.id.clone(),
+                    files: other_files.then(|| files.clone()),
+                    text: other_text.then(|| task.description.clone()),
+                });
+            }
+            let mut more = old.locked_files.clone();
+            more.retain(|file| !files.contains(file));
+            if named && !other_files && !more.is_empty() {
+                again.more.push((old.id.clone(), more));
             }
         }
     }
@@ -156,6 +173,10 @@ mod tests {
         tasks.iter().map(|t| t.id.as_str()).collect()
     }
 
+    fn changes(again: &Again) -> Vec<&str> {
+        again.changed.iter().map(|c| c.id.as_str()).collect()
+    }
+
     #[test]
     fn an_unchanged_spec_changes_nothing() {
         let spec = "# S\n## Login\nFiles: a.rs\n## Search\n## Search\n";
@@ -180,9 +201,25 @@ mod tests {
         let result = again(&there, spec);
         assert_eq!(ids(&result.new), ["T-005"]);
         assert_eq!(result.new[0].title, "Export");
-        assert_eq!(ids(&result.changed), ["T-001"]);
-        assert_eq!(result.changed[0].locked_files, ["b.rs"]);
+        assert_eq!(changes(&result), ["T-001"]);
+        assert_eq!(result.changed[0].files, Some(vec!["b.rs".into()]));
+        assert_eq!(result.changed[0].text, None);
         assert_eq!(result.gone, ["T-003"]);
+    }
+
+    #[test]
+    fn a_task_may_name_more_files_than_the_spec() {
+        let mut there = plan("## Login\nFiles: a.rs, b.rs\n## Search\n", 1);
+        there[0].locked_files = ["b.rs", "by_hand.rs", "a.rs"].map(String::from).into();
+        there[1].locked_files = vec!["by_hand.rs".into()];
+        let result = again(&there, "## Login\nFiles: a.rs, b.rs\n## Search\n");
+        assert!(result.changed.is_empty(), "{:?}", result.changed);
+        let more = vec!["by_hand.rs".to_string()];
+        assert_eq!(result.more, [("T-001".into(), more)]);
+
+        let result = again(&there, "## Login\nFiles: a.rs, c.rs\n");
+        assert_eq!(changes(&result), ["T-001"]);
+        assert!(result.more.is_empty());
     }
 
     #[test]
@@ -200,7 +237,7 @@ mod tests {
         there.extend(plan("## Login\n", 2));
         let result = again(&there, "## Login\nFiles: a.rs\n");
         assert!(result.new.is_empty());
-        assert_eq!(ids(&result.changed), ["T-001", "T-002"]);
+        assert_eq!(changes(&result), ["T-001", "T-002"]);
     }
 
     #[test]
@@ -235,8 +272,9 @@ mod tests {
             );
 
             let result = again(&there, "Build a bakery.");
-            assert_eq!(ids(&result.changed), ["T-001"]);
-            assert_eq!(result.changed[0].description, "Build a bakery.");
+            assert_eq!(changes(&result), ["T-001"]);
+            assert_eq!(result.changed[0].text, Some("Build a bakery.".into()));
+            assert_eq!(result.changed[0].files, None);
             there[0].status = TaskStatus::Completed;
             assert_eq!(ids(&again(&there, "Build a bakery.").new), ["T-002"]);
         }
