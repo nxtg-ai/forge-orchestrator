@@ -29,6 +29,7 @@ Generated from the conventional-commit subjects merged since the last release ta
 - Closing the dashboard ends its agents. What they reported as done stays done.
 - `forge ship` refuses while somebody still works on a task. The dashboard ships by itself when the last one has ended.
 - The default brain measures drift: it compares the words of the completed tasks with SPEC.md and names those that do not match. Where nothing was measured, `vision_alignment` is `null` now and no longer 0. In `forge doctor`, drift is a warning at most.
+- **The health score can go down although nothing in your project changed.** Drift lowers it by up to 30 points, and up to 1.8.9 the default brain always reported a drift of 0. The number is in `forge doctor`, in the MCP tool `forge_get_health` and in the dashboards that show it.
 - `forge plan --generate` gives tests and documentation to the tool meant for them; it looked at the wrong text before.
 - The installer tries the new forge beside the old one first. If it does not start, the old one stays.
 
@@ -39,6 +40,8 @@ Generated from the conventional-commit subjects merged since the last release ta
 - Between two computers on one network drive forge cannot check anything. Where forge notices that a folder has no file locks, it says so.
 
 **How to upgrade:** install 1.9.0, check that `forge --version` prints it, then restart your AI tool, so that it starts the new server.
+
+Thanks to Poorab (@poorab2309) for #182, which clears an unused-variable warning on Rust 1.91.
 
 <!-- changelog:generated v1.9.0 -->
 ### Added
