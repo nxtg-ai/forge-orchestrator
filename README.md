@@ -135,6 +135,7 @@ Usage: forge [OPTIONS] <COMMAND>
 Commands:
   init       Initialize Forge in a project — scaffold .forge/, detect AI tools
   plan       Show or generate the master plan
+  task       Change one task
   status     Show orchestration status — task board, agent activity, governance
   run        Execute tasks headlessly. Omit --task/--agent for autonomous parallel mode
   start      Start autonomous orchestration — run all tasks with auto-claim/complete

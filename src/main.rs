@@ -74,6 +74,11 @@ async fn main() -> anyhow::Result<()> {
         } => {
             cli::plan::execute(&project_root, generate, spec, from_findings, add)?;
         }
+        Commands::Task {
+            verb: cli::TaskVerb::Files { task, files },
+        } => {
+            cli::task::files(&project_root, &task, files)?;
+        }
         Commands::Status {
             events,
             budget,

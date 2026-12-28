@@ -12,6 +12,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 Generated from the conventional-commit subjects merged since the last release tag (`.github/scripts/changelog.py`); CI fails if this block drifts from them.
 
 <!-- changelog:generated unreleased -->
+### Added
+- **task:** forge task files names the files of a task that is there (#196)
+
 ### Fixed
 - **plan:** a second plan adds only what is new (#195)
 - **install:** install v1.9.1 by default (#194)

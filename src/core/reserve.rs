@@ -648,6 +648,38 @@ impl StateManager {
         Ok(freed)
     }
 
+    /// Name the files of a task, or with an empty list only return it. Not while somebody works on it:
+    /// what is reserved is what counts then.
+    pub fn files_of(&self, task_id: &str, files: Vec<String>) -> anyhow::Result<Task> {
+        let _exclusive = exclusive(&self.forge_dir)?;
+        let tasks = TaskManager::new(&self.forge_dir);
+        let Some((mut task, before)) = tasks.with_text(task_id)? else {
+            anyhow::bail!("there is no task {}", shown(task_id));
+        };
+        if files.is_empty() {
+            return Ok(task);
+        }
+        anyhow::ensure!(
+            task.status != TaskStatus::Completed,
+            "{task_id} is finished, so it needs no files"
+        );
+        let taken = matches!(task.status, TaskStatus::Assigned | TaskStatus::InProgress);
+        let reserved = self
+            .load()?
+            .active_locks
+            .get(task_id)
+            .is_some_and(|lock| is_live(&self.forge_dir, lock, Some(&task.status)));
+        anyhow::ensure!(
+            !taken && !reserved,
+            "somebody works on {task_id}. Name its files when it is free again; `forge sync --give-back \
+             {task_id}` gives back one that an agent claimed and will not finish"
+        );
+        task.locked_files = files;
+        task.updated_at = Utc::now();
+        tasks.update_unless_changed(&task, &before)?;
+        Ok(task)
+    }
+
     /// Give a claimed task back, because the user said so: pending again, its files free.
     pub fn give_back(&self, task_id: &str) -> anyhow::Result<()> {
         let _exclusive = exclusive(&self.forge_dir)?;
@@ -775,9 +807,8 @@ pub fn without_files(tasks: &[Task]) -> Option<String> {
     };
     Some(format!(
         "{} of {} open tasks name no files, so forge cannot see whether they overlap: {}{more}. \
-         For tasks you already have, write \"locked_files\": [\"src/a.rs\"] in .forge/tasks/<TASK>.json. \
-         For a new plan, put a line \"Files: src/a.rs\" under the heading in SPEC.md. \
-         Or run one task at a time.",
+         Name them one by one with `forge task files {} src/a.rs`, or put a line \"Files: src/a.rs\" under \
+         each heading in SPEC.md and run `forge plan --generate` again. Or run one task at a time.",
         silent.len(),
         open.len(),
         silent
@@ -786,6 +817,7 @@ pub fn without_files(tasks: &[Task]) -> Option<String> {
             .map(|id| shown(id))
             .collect::<Vec<_>>()
             .join(", "),
+        shown(silent[0]),
     ))
 }
 
@@ -989,6 +1021,7 @@ mod tests {
         tasks.update_task(&task).unwrap();
 
         assert!(state.free_left_behind().unwrap().is_empty());
+        assert!(state.files_of("T-001", vec!["src/b.rs".into()]).is_err());
         for id in ["T-001", "T-002"] {
             assert!(matches!(ask(id, Some(&theirs)), Reserved::Held(_)), "{id}");
             assert!(matches!(ask(id, None), Reserved::Held(_)), "{id}");
@@ -1047,6 +1080,7 @@ mod tests {
             .unwrap();
         assert!(matches!(got, Reserved::NotPending(_)), "{got:?}");
         assert!(state.free_left_behind().unwrap().is_empty());
+        assert!(state.files_of("T-001", vec!["src/b.rs".into()]).is_err());
         state.give_back("T-001").unwrap();
         assert_eq!(tasks.get_task("T-001").unwrap().status, TaskStatus::Pending);
     }
