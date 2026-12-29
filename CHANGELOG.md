@@ -50,6 +50,7 @@ Generated from the conventional-commit subjects merged since the last release ta
 - **task:** forge task files names the files of a task that is there (#196)
 
 ### Fixed
+- **plan:** a task that somebody worded anew is still known (#204)
 - **mcp:** a late done does not end the claim of another session (#201)
 - **pod:** a cosmux that was there comes back (#199)
 - **drift:** the report says how many tasks it judged (#200)
