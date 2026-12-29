@@ -31,6 +31,7 @@ Generated from the conventional-commit subjects merged since the last release ta
 **What changes for scripts:**
 - **With the `openai` brain, a second `forge plan --generate` in a script adds nothing and ends with 1,** because forge cannot compare its tasks with yours. The same goes for new tasks in a plan that came from it. `--add` adds them all.
 - **The drift line of `forge doctor`** now reads `judged=1 completed=3 of 5 tasks`. It was `tasks=3/5`.
+- **MCP clients:** the answer of `forge_claim_task` now has a claim mark, and `forge_complete_task` takes it as the optional field `claim`. Agents read this in the descriptions of the tools. It is needed only for a task that was given back.
 - **Rust library:** `FileLock`, `ForgeState` and `DriftReport` have new public fields. Code that builds them by hand has to name these.
 
 **Fixed:**
