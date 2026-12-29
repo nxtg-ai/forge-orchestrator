@@ -303,9 +303,42 @@ fn where_forge_cannot_compare_it_adds_nothing_without_a_yes() {
     let before = world.files();
     let (works, said) = world.plan(spec);
     assert!(!works && said.contains("Nothing was added"), "{said}");
+    assert!(said.contains("No heading fits T-001"), "{said}");
     assert!(world.files() == before);
     let (works, said) = world.forge(&["plan", "--generate", "--add"]);
     assert!(works && said.contains("1 new"), "{said}");
+}
+
+#[test]
+fn a_task_that_somebody_worded_anew_does_not_stop_a_second_plan() {
+    let spec = "# App\n\n## Login\n\n## Search\n";
+    for (title, description) in [
+        ("Search", "My own words"),
+        ("My search", "Implement: Search"),
+    ] {
+        let world = Planned::new(spec);
+        world.change("T-002", |task| {
+            task["title"] = title.into();
+            task["description"] = description.into();
+        });
+        let before = world.task("T-002");
+        let (works, said) = world.plan(&format!("{spec}\n## Export\n"));
+        assert!(works && said.contains("1 new, 2 already there"), "{said}");
+        assert_eq!(world.task("T-002"), before);
+        assert_eq!(world.task("T-003")["title"], "Export");
+        assert!(!world.0.path().join(".forge/tasks/T-004.json").exists());
+    }
+
+    // Its heading is gone too: the other task of that plan shows which brain made it.
+    let world = Planned::new(spec);
+    world.change("T-002", |task| task["description"] = "My own words".into());
+    let before = world.task("T-002");
+    let (works, said) = world.plan("# App\n\n## Login\n\n## Export\n");
+    assert!(works && said.contains("1 new, 1 already there"), "{said}");
+    assert!(said.contains("left as they are: T-002"), "{said}");
+    assert_eq!(world.task("T-002"), before);
+    assert_eq!(world.task("T-003")["title"], "Export");
+    assert!(!world.0.path().join(".forge/tasks/T-004.json").exists());
 }
 
 #[test]

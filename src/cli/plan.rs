@@ -219,16 +219,15 @@ fn generate_plan(
 
     // A second plan adds what is new, and nothing twice.
     let again = plan_again::compare(&existing, tasks, start_id, brain.repeats_itself());
-    let others = |t: &Task| {
-        plan_again::is_planned(t)
-            && !plan_again::is_finished(t)
-            && t.plan_version.is_some()
-            && !plan_again::by_default_brain(t)
-    };
-    if brain.repeats_itself() && !add && !again.new.is_empty() && existing.iter().any(others) {
+    if !add && !again.new.is_empty() && !again.unknown.is_empty() {
+        let first: Vec<&str> = again.unknown.iter().take(5).map(String::as_str).collect();
+        let more = if again.unknown.len() > 5 { ", ..." } else { "" };
         may_add(
             &existing,
-            "The plan that is there comes from another brain, with its own titles",
+            &format!(
+                "No heading fits {}{more}, as in a plan of the openai brain",
+                first.join(", ")
+            ),
         )?;
     }
     let changed = take_over(&state_mgr, &again.changed)?;

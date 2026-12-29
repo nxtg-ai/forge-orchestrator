@@ -1,12 +1,14 @@
 //! `forge plan --generate` in a project that has a plan: what is new, what changed, what is there already.
 
 use crate::core::task::{Task, TaskPhase, TaskStatus};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// What the default brain puts between the spec and the list of source files.
 const AFTER_SPEC: &str = "\n\n---\n\nEXISTING CODEBASE INVENTORY:";
 /// The title of the one task for a spec without headings.
 const WHOLE_SPEC: &str = "Implement specification";
+/// What the default brain puts before the heading, as the description of a task.
+const WORDS: [&str; 2] = ["Implement: ", "Review existing implementation of: "];
 
 /// A plan that is made again, compared with the tasks that are there.
 #[derive(Debug, Default)]
@@ -21,6 +23,8 @@ pub struct Again {
     pub known: usize,
     /// Open tasks of the plan that the spec no longer names.
     pub gone: Vec<String>,
+    /// Open tasks of a plan that the default brain cannot have made: no heading fits them.
+    pub unknown: Vec<String>,
 }
 
 /// What an open task takes over from the spec: only what differs.
@@ -47,20 +51,30 @@ pub fn is_planned(task: &Task) -> bool {
         && !matches!(task.phase, Some(TaskPhase::Verify | TaskPhase::Fix))
 }
 
-/// Whether the default brain worded this task. It takes the title from the heading and always puts the
-/// same words before it, so its tasks can be compared with the headings of a spec.
-pub fn by_default_brain(task: &Task) -> bool {
-    task.title == WHOLE_SPEC
-        || [
-            format!("Implement: {}", task.title),
-            format!("Review existing implementation of: {}", task.title),
-        ]
-        .contains(&task.description)
+/// The heading in the description, when it is worded as the default brain does it.
+fn heading(task: &Task) -> Option<&str> {
+    WORDS.iter().find_map(|w| task.description.strip_prefix(w))
 }
 
-fn key(task: &Task) -> String {
-    let words: Vec<&str> = task.title.split_whitespace().collect();
+/// Whether this task is as the default brain made it. It takes the title from the heading and always
+/// puts the same words before it, so its tasks can be compared with the headings of a spec.
+fn by_default_brain(task: &Task) -> bool {
+    task.title == WHOLE_SPEC || heading(task) == Some(task.title.as_str())
+}
+
+fn key(title: &str) -> String {
+    let words: Vec<&str> = title.split_whitespace().collect();
     words.join(" ").to_lowercase()
+}
+
+/// The heading that a task which is there stands for. Somebody can have changed its title or its
+/// description by hand; the other one still says it.
+fn key_of(task: &Task, asked: &HashMap<String, usize>) -> String {
+    let title = key(&task.title);
+    match heading(task).map(key) {
+        Some(heading) if !asked.contains_key(&title) && asked.contains_key(&heading) => heading,
+        _ => title,
+    }
 }
 
 /// The same text of a spec without headings. Up to v1.9.0 the list of source files could follow it.
@@ -74,20 +88,20 @@ fn same_spec(old: &str, new: &str) -> bool {
 /// their titles are. `same_words`: the brain takes titles and files from the spec, so another list of
 /// files means that the spec changed.
 pub fn compare(existing: &[Task], wanted: Vec<Task>, next: u32, same_words: bool) -> Again {
-    let mut there: HashMap<String, Vec<&Task>> = HashMap::new();
-    for task in existing.iter().filter(|t| is_planned(t)) {
-        there.entry(key(task)).or_default().push(task);
-    }
     let mut asked: HashMap<String, usize> = HashMap::new();
     for task in &wanted {
-        *asked.entry(key(task)).or_default() += 1;
+        *asked.entry(key(&task.title)).or_default() += 1;
+    }
+    let mut there: HashMap<String, Vec<&Task>> = HashMap::new();
+    for task in existing.iter().filter(|t| is_planned(t)) {
+        there.entry(key_of(task, &asked)).or_default().push(task);
     }
 
     let mut again = Again::default();
     let mut ids: HashMap<String, String> = HashMap::new();
     let mut nth: HashMap<String, usize> = HashMap::new();
     for mut task in wanted {
-        let name = key(&task);
+        let name = key(&task.title);
         let n = nth.entry(name.clone()).or_default();
         let olds: &[&Task] = there.get(&name).map_or(&[], Vec::as_slice);
         // A heading that stands in the spec once can be there as several tasks: an older forge added
@@ -142,12 +156,25 @@ pub fn compare(existing: &[Task], wanted: Vec<Task>, next: u32, same_words: bool
         }
     }
     if same_words {
-        again.gone = existing
+        // One pass has one brain. So a task that somebody worded anew is the default brain's when
+        // another one of its pass still is as that brain made it.
+        let passes: HashSet<u32> = existing
             .iter()
-            .filter(|t| is_planned(t) && !is_finished(t) && t.plan_version.is_some())
-            .filter(|t| by_default_brain(t) && !asked.contains_key(&key(t)))
-            .map(|t| t.id.clone())
+            .filter(|t| is_planned(t) && by_default_brain(t))
+            .filter_map(|t| t.plan_version)
             .collect();
+        for task in existing.iter().filter(|t| is_planned(t) && !is_finished(t)) {
+            let Some(pass) = task.plan_version else {
+                continue;
+            };
+            if asked.contains_key(&key_of(task, &asked)) {
+                continue;
+            }
+            match passes.contains(&pass) {
+                true => again.gone.push(task.id.clone()),
+                false => again.unknown.push(task.id.clone()),
+            }
+        }
     }
     again
 }
@@ -295,10 +322,53 @@ mod tests {
     }
 
     #[test]
-    fn the_default_brain_knows_its_own_words() {
-        let mut task = plan("## Login\n", 1).remove(0);
-        assert!(by_default_brain(&task));
-        task.description = "Build the login page with a form".into();
-        assert!(!by_default_brain(&task));
+    fn a_task_that_somebody_worded_anew_is_still_known() {
+        let there = plan("## Login\n## Search\n", 1);
+        for (title, description) in [
+            ("Search", "My own words"),
+            ("The search page", "Implement: Search"),
+            (
+                "The search page",
+                "Review existing implementation of: Search",
+            ),
+        ] {
+            let mut there = there.clone();
+            there[1].title = title.into();
+            there[1].description = description.into();
+            let result = again(&there, "## Login\n## Search\nFiles: s.rs\n## Export\n");
+            assert_eq!(ids(&result.new), ["T-003"], "{title}: {description}");
+            assert_eq!(changes(&result), ["T-002"], "{title}: {description}");
+            assert_eq!(result.changed[0].text, None);
+            assert!(result.gone.is_empty() && result.unknown.is_empty());
+        }
+        // A title of its own that is a heading too says what the task is, not the old description.
+        let mut there = there.clone();
+        there[1].title = "Export".into();
+        let result = again(&there, "## Login\n## Search\n## Export\n");
+        assert_eq!(result.new[0].title, "Search");
+        assert_eq!(result.new.len(), 1);
+    }
+
+    #[test]
+    fn a_task_without_a_heading_is_told_by_the_others_of_its_pass() {
+        let mut there = plan("## Login\n## Search\n", 1);
+        there[1].description = "My own words".into();
+        let result = again(&there, "## Login\n## Export\n");
+        assert_eq!(ids(&result.new), ["T-003"]);
+        assert_eq!(result.gone, ["T-002"]);
+        assert!(result.unknown.is_empty());
+
+        // Of another pass, so another brain can have made it.
+        there[1].plan_version = Some(2);
+        let result = again(&there, "## Login\n## Export\n");
+        assert_eq!(result.unknown, ["T-002"]);
+        assert!(result.gone.is_empty());
+
+        // Finished, or never part of a plan: no question to anybody.
+        there[1].status = TaskStatus::Completed;
+        assert!(again(&there, "## Login\n").unknown.is_empty());
+        there[1].status = TaskStatus::Pending;
+        there[1].plan_version = None;
+        assert!(again(&there, "## Login\n").unknown.is_empty());
     }
 }
