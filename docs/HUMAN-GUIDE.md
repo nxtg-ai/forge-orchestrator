@@ -89,8 +89,10 @@ echo "OPENAI_API_KEY=sk-..." >> .env
 
 # Switch to the OpenAI brain
 forge config brain openai
-forge config brain.model gpt-4.1    # fast and cheap
+forge config brain.model gpt-6-luna    # the default, low price; gpt-6.2-sol is stronger
 ```
+
+Without `brain.model` forge takes gpt-6-luna. Any model works that OpenAI offers on `/v1/chat/completions`. OpenAI switches old ones off a few times a year: forge names the day when it knows it, and the command to choose another.
 
 From a project's `.env`, forge reads only `OPENAI_API_KEY`, and uses it only for its own requests to OpenAI: Codex and the other tools that forge starts do not get it. Your own key wins, from the shell first, then from `~/.forge/.env`. Forge ignores the rest of a project's `.env` and says so, by name where a name is safe to show; put those in your shell, or in `~/.forge/.env` if they are for the tools that forge starts.
 
@@ -120,7 +122,7 @@ Task Board:
   ...
 ```
 
-Review the plan: `forge status` shows the full task board.
+Review the plan: `forge status` shows the full task board. With the `openai` brain read it once against your SPEC.md before you start: a model can leave out a detail, such as a number.
 
 ## Step 6: Authenticate Your AI Tools
 
@@ -284,7 +286,7 @@ Check dependencies. If T-001 failed and everything depends on it, nothing else c
 
 ### Brain timeout on plan generation
 
-Large specs can take 2+ minutes with reasoning models. The default timeout is 120 seconds. For very large specs, consider splitting into sections or using `gpt-4.1` instead of `gpt-5`.
+The models think before they answer, so a large spec can take minutes. `forge plan` waits up to 5 minutes. For a very large spec, split it into sections.
 
 ---
 

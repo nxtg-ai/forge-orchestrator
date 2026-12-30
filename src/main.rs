@@ -323,7 +323,7 @@ async fn main() -> anyhow::Result<()> {
                     cli::config::execute(&project_root, &key, &value)?;
                 } else {
                     anyhow::bail!(
-                        "Missing value.\n\nUsage: forge config <key> <value>\n\nExamples:\n  forge config brain openai\n  forge config brain.model gpt-4.1"
+                        "Missing value.\n\nUsage: forge config <key> <value>\n\nExamples:\n  forge config brain openai\n  forge config brain.model gpt-6.2-sol"
                     );
                 }
             } else {

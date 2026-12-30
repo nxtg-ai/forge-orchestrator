@@ -1,5 +1,5 @@
 use crate::brain::ForgeBrain;
-use crate::brain::openai::OpenAIBrain;
+use crate::brain::openai::{DEFAULT_MODEL, OpenAIBrain};
 use crate::brain::project_env::openai_key;
 use crate::brain::rule_based::RuleBasedBrain;
 use crate::core::event::{EventLogger, EventType, ForgeEvent};
@@ -819,7 +819,7 @@ fn get_configured_brain(project_root: &Path) -> Box<dyn crate::brain::ForgeBrain
     if let Ok(state) = state_mgr.load() {
         match state.brain.provider.as_str() {
             "openai" => {
-                let model = state.brain.model.as_deref().unwrap_or("gpt-4.1");
+                let model = state.brain.model.as_deref().unwrap_or(DEFAULT_MODEL);
                 Box::new(OpenAIBrain::new(model, openai_key(project_root)))
             }
             _ => Box::new(RuleBasedBrain),

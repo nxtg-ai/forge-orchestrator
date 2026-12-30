@@ -77,7 +77,7 @@ pub struct DetectedTool {
 pub struct BrainConfig {
     /// Provider name: `"rule-based"` (free heuristic) or `"openai"` (API-powered).
     pub provider: String,
-    /// Optional model identifier (e.g., `"gpt-4o"`, `"o3"`).
+    /// Optional model identifier (e.g., `"gpt-6.2-sol"`).
     pub model: Option<String>,
 }
 
@@ -484,7 +484,7 @@ mod tests {
             },
             brain: BrainConfig {
                 provider: "openai".to_string(),
-                model: Some("gpt-5".to_string()),
+                model: Some("gpt-6.2-sol".to_string()),
             },
             git: GitConfig {
                 auto_commit: false,
@@ -517,7 +517,7 @@ mod tests {
         assert_eq!(loaded.task_summary.failed, 1);
         assert_eq!(loaded.task_summary.blocked, 0);
         assert_eq!(loaded.brain.provider, "openai");
-        assert_eq!(loaded.brain.model.as_deref(), Some("gpt-5"));
+        assert_eq!(loaded.brain.model.as_deref(), Some("gpt-6.2-sol"));
         assert!(!loaded.git.auto_commit);
         assert_eq!(loaded.git.strategy, "worktree");
         assert!(loaded.scheduler.rotation);

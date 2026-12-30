@@ -1,7 +1,7 @@
 use super::plan_again::{self, Again, Change};
 use crate::adapters::context_file::without_forge;
 use crate::brain::ForgeBrain;
-use crate::brain::openai::OpenAIBrain;
+use crate::brain::openai::{self, OpenAIBrain};
 use crate::brain::project_env::openai_key;
 use crate::brain::rule_based::RuleBasedBrain;
 use crate::brain::spec::{circle, is_order};
@@ -182,9 +182,17 @@ fn generate_plan(
     // Select brain based on config
     let brain: Box<dyn ForgeBrain> = match state.brain.provider.as_str() {
         "openai" => {
-            let model = state.brain.model.as_deref().unwrap_or("gpt-4.1");
+            let model = state
+                .brain
+                .model
+                .as_deref()
+                .unwrap_or(openai::DEFAULT_MODEL);
             println!("  {} Using OpenAI brain (model: {model})", "→".cyan());
-            Box::new(OpenAIBrain::new(model, openai_key(project_root)))
+            // What is switched off already says OpenAI itself, in its answer.
+            if let Some((false, ends)) = openai::end_of(model, &openai::today()) {
+                println!("  {} {ends}", "!".yellow());
+            }
+            Box::new(OpenAIBrain::new(model, openai_key(project_root)).wait(300))
         }
         _ => {
             println!("  {} Using rule-based brain", "→".cyan());

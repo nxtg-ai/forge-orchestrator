@@ -16,7 +16,7 @@ use crate::core::task::{AgentType, Task};
 ///
 /// Implementations:
 /// - RuleBasedBrain: heuristics only, no LLM (free tier)
-/// - OpenAIBrain: OpenAI API — GPT-4o, o3, o4-mini (available now)
+/// - OpenAIBrain: OpenAI API, every model on `/v1/chat/completions` (default: [`openai::DEFAULT_MODEL`])
 /// - ClaudeOpusBrain: Claude API (future)
 /// - GeminiBrain: Gemini API (future)
 /// - LocalBrain: fine-tuned local model (future)

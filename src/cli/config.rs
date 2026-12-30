@@ -1,5 +1,6 @@
 use std::path::Path;
 
+use crate::brain::openai;
 use crate::brain::project_env::openai_key;
 use crate::consent::follow_config;
 use crate::core::state::StateManager;
@@ -43,6 +44,9 @@ pub fn execute(project_root: &Path, key: &str, value: &str) -> anyhow::Result<()
             state.updated_at = chrono::Utc::now();
             state_mgr.save(&state)?;
             println!("✓ Brain model set to: {value}");
+            if let Some((_, ends)) = openai::end_of(value, &openai::today()) {
+                println!("! {ends}");
+            }
         }
         "claude.auth" | "codex.auth" | "gemini.auth" => {
             let agent = key.split('.').next().unwrap();
@@ -226,7 +230,7 @@ pub fn execute(project_root: &Path, key: &str, value: &str) -> anyhow::Result<()
         },
         _ => {
             anyhow::bail!(
-                "Unknown config key: {key}\n\nAvailable keys:\n  brain                — Brain provider (rule-based, openai)\n  brain.model          — Model name (gpt-4o, gpt-4.1, gpt-5, gpt-5-mini)\n  claude.auth          — Claude auth mode (subscription, api)\n  codex.auth           — Codex auth mode (subscription, api)\n  gemini.auth          — Antigravity CLI (agy) auth mode (subscription, api)\n  claude.permissions   — Claude permission mode (safe, yolo)\n  codex.permissions    — Codex permission mode (safe, yolo)\n  gemini.permissions   — Antigravity CLI (agy) permission mode (safe, yolo)\n  scheduler.rotation   — Rotate tasks on rate limit (enabled, disabled)\n  scheduler.pacing     — Subscription delay range (e.g. 64-179)\n  git.auto_commit      — Auto-commit after task completion (true, false)\n  dashboard.mode       — Dashboard rendering mode (pty, piped)"
+                "Unknown config key: {key}\n\nAvailable keys:\n  brain                — Brain provider (rule-based, openai)\n  brain.model          — Model name (gpt-6-luna, gpt-6.2-sol, or another one of OpenAI)\n  claude.auth          — Claude auth mode (subscription, api)\n  codex.auth           — Codex auth mode (subscription, api)\n  gemini.auth          — Antigravity CLI (agy) auth mode (subscription, api)\n  claude.permissions   — Claude permission mode (safe, yolo)\n  codex.permissions    — Codex permission mode (safe, yolo)\n  gemini.permissions   — Antigravity CLI (agy) permission mode (safe, yolo)\n  scheduler.rotation   — Rotate tasks on rate limit (enabled, disabled)\n  scheduler.pacing     — Subscription delay range (e.g. 64-179)\n  git.auto_commit      — Auto-commit after task completion (true, false)\n  dashboard.mode       — Dashboard rendering mode (pty, piped)"
             );
         }
     }
@@ -248,10 +252,12 @@ pub fn show(project_root: &Path) -> anyhow::Result<()> {
     println!("========================================");
     println!();
     println!("  brain          = {}", state.brain.provider);
-    println!(
-        "  brain.model    = {}",
-        state.brain.model.as_deref().unwrap_or("(default)")
-    );
+    let default = format!("(default, {} with the openai brain)", openai::DEFAULT_MODEL);
+    let model = state.brain.model.as_deref();
+    println!("  brain.model    = {}", model.unwrap_or(&default));
+    if let Some((_, ends)) = model.and_then(|model| openai::end_of(model, &openai::today())) {
+        println!("  ! {ends}");
+    }
     println!("  project        = {}", state.project_name);
     println!(
         "  tools          = {}",
@@ -330,7 +336,7 @@ pub fn show(project_root: &Path) -> anyhow::Result<()> {
     println!("To change settings:");
     println!("  forge config brain openai          # Switch to OpenAI brain");
     println!("  forge config brain rule-based       # Switch to rule-based brain");
-    println!("  forge config brain.model gpt-4.1    # Set model (gpt-4.1, gpt-5, gpt-5-mini)");
+    println!("  forge config brain.model gpt-6.2-sol  # Set model (default: gpt-6-luna)");
     println!("  forge config claude.auth api        # Use API key for Claude");
     println!("  forge config claude.auth subscription  # Use Pro/Max subscription");
     println!("  forge config claude.permissions yolo   # Full autonomy for Claude");

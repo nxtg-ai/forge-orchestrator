@@ -1,8 +1,57 @@
 use super::{DriftScore, ForgeBrain, KnowledgeCategory};
 use crate::core::task::{AgentType, Task};
 use serde::{Deserialize, Serialize};
+use std::time::Duration;
 
-/// OpenAI-powered brain — uses GPT-4o, o3, o4-mini, or future models.
+/// The model when the settings name none. OpenAI names it as the follower of gpt-4.1 and gpt-4o.
+pub const DEFAULT_MODEL: &str = "gpt-6-luna";
+
+/// The stronger choice, for the texts.
+pub const STRONGER_MODEL: &str = "gpt-6.2-sol";
+
+/// The models that OpenAI has said it switches off, with the day, and those that forge has named up to
+/// v1.11.0 (<https://developers.openai.com/api/docs/deprecations>, read on 2026-12-30). It is there to warn
+/// in time; a model that is gone is known by OpenAI's answer, whatever its name.
+const ENDS: [(&str, &str); 10] = [
+    ("gpt-4.1", "2027-01-14"),
+    ("gpt-4.1-mini", "2027-01-14"),
+    ("gpt-4o", "2027-01-14"),
+    ("gpt-4o-mini", "2027-01-14"),
+    ("gpt-5", "2026-12-11"),
+    ("gpt-5-mini", "2026-12-11"),
+    ("gpt-5.1", "2027-04-01"),
+    ("gpt-5.4-nano", "2027-04-01"),
+    ("o3", "2026-12-11"),
+    ("o4-mini", "2026-10-23"),
+];
+
+/// For a model with an announced end: whether that day has come by `today` (`2026-12-30`), and a sentence
+/// for the user.
+pub fn end_of(model: &str, today: &str) -> Option<(bool, String)> {
+    // `gpt-4.1-2025-04-14` is one version of gpt-4.1; `gpt-5.1-codex` is another model.
+    let is = |name: &str| {
+        let rest = model.strip_prefix(name);
+        rest.is_some_and(|rest| rest.is_empty() || rest.starts_with("-20"))
+    };
+    let (_, day) = ENDS.iter().find(|(name, _)| is(name))?;
+    let gone = *day <= today;
+    let when = if gone { "switched off" } else { "switches off" };
+    Some((
+        gone,
+        format!(
+            "OpenAI {when} {model} on {day}. Choose another model: `forge config brain.model {DEFAULT_MODEL}`"
+        ),
+    ))
+}
+
+/// Today as [`end_of`] wants it.
+pub fn today() -> String {
+    chrono::Utc::now().format("%Y-%m-%d").to_string()
+}
+
+const API: &str = "https://api.openai.com/v1/chat/completions";
+
+/// OpenAI-powered brain: every model that answers on `/v1/chat/completions`.
 ///
 /// Requires OPENAI_API_KEY environment variable (loaded from .env or shell).
 ///
@@ -13,11 +62,14 @@ use serde::{Deserialize, Serialize};
 /// - Knowledge classification
 ///
 /// Configuration:
-///   forge config set brain openai
-///   forge config set brain.model gpt-4.1  # or gpt-5, gpt-5-mini, gpt-5.3-codex
+///   forge config brain openai
+///   forge config brain.model gpt-6.2-sol
 pub struct OpenAIBrain {
     model: String,
     api_key: Option<String>,
+    /// Only the tests set another one. It is no setting: the key goes there.
+    url: String,
+    wait: Duration,
 }
 
 #[derive(Serialize)]
@@ -26,18 +78,13 @@ struct ChatMessage {
     content: String,
 }
 
+/// The model and the messages, and nothing else. Each further setting is refused by some model: the newer
+/// ones take no `temperature`, gpt-4.1 takes no `reasoning_effort`, and its values differ from one to the
+/// next. A list of names that decides about that is wrong with the next name.
 #[derive(Serialize)]
 struct ChatRequest {
     model: String,
     messages: Vec<ChatMessage>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    temperature: Option<f32>,
-    /// For reasoning models (gpt-5, o3, o4): controls reasoning token budget.
-    /// Chat Completions API uses top-level string, NOT nested object.
-    /// gpt-5: "minimal", "low", "medium" (default), "high"
-    /// gpt-5.1+: "none", "low", "medium", "high"
-    #[serde(skip_serializing_if = "Option::is_none")]
-    reasoning_effort: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -61,7 +108,16 @@ impl OpenAIBrain {
         Self {
             model: model.into(),
             api_key,
+            url: API.into(),
+            wait: Duration::from_secs(120),
         }
+    }
+
+    /// How long one answer may take. The models think before they answer, and a plan is a long answer. An
+    /// MCP client can give up earlier than a user in front of `forge plan`, so that stays with less.
+    pub fn wait(mut self, seconds: u64) -> Self {
+        self.wait = Duration::from_secs(seconds);
+        self
     }
 
     fn get_api_key(&self) -> anyhow::Result<String> {
@@ -70,26 +126,18 @@ impl OpenAIBrain {
         })
     }
 
-    /// Reasoning models (gpt-5*, o3*, o4*) don't support custom temperature.
-    fn is_reasoning_model(&self) -> bool {
-        self.model.starts_with("gpt-5")
-            || self.model.starts_with("o3")
-            || self.model.starts_with("o4")
-    }
-
     /// The blocking client must not be made on a thread that runs async code, and `main` is one.
-    fn chat(&self, system: &str, user: &str, temperature: f32) -> anyhow::Result<String> {
+    fn chat(&self, system: &str, user: &str) -> anyhow::Result<String> {
         std::thread::scope(|scope| {
             scope
-                .spawn(|| self.chat_blocking(system, user, temperature))
+                .spawn(|| self.chat_blocking(system, user))
                 .join()
                 .unwrap_or_else(|_| Err(anyhow::anyhow!("the request to OpenAI stopped")))
         })
     }
 
-    fn chat_blocking(&self, system: &str, user: &str, temperature: f32) -> anyhow::Result<String> {
+    fn chat_blocking(&self, system: &str, user: &str) -> anyhow::Result<String> {
         let api_key = self.get_api_key()?;
-        let is_reasoning = self.is_reasoning_model();
 
         let request = ChatRequest {
             model: self.model.clone(),
@@ -103,40 +151,29 @@ impl OpenAIBrain {
                     content: user.into(),
                 },
             ],
-            temperature: if is_reasoning {
-                None
-            } else {
-                Some(temperature)
-            },
-            // For reasoning models, minimize reasoning to get fast structured output.
-            // Plan decomposition needs JSON generation, not deep thinking.
-            // gpt-5 supports "minimal" as lowest; gpt-5.1+ supports "none".
-            reasoning_effort: if is_reasoning {
-                Some("minimal".into())
-            } else {
-                None
-            },
         };
 
         let client = reqwest::blocking::Client::builder()
-            .timeout(std::time::Duration::from_secs(120))
+            .timeout(self.wait)
             .build()?;
         let response = client
-            .post("https://api.openai.com/v1/chat/completions")
+            .post(&self.url)
             .header("Authorization", format!("Bearer {api_key}"))
             .json(&request)
-            .send()?;
+            .send()
+            .map_err(|e| self.late(e))?;
 
         if !response.status().is_success() {
             let status = response.status();
             let body = response.text().unwrap_or_default();
-            return Err(anyhow::anyhow!(
-                "OpenAI API error ({status}{})",
-                error_code(&body)
-            ));
+            let code = error_code(&body);
+            if status == reqwest::StatusCode::NOT_FOUND {
+                return Err(self.no_such_model(&code));
+            }
+            return Err(anyhow::anyhow!("OpenAI API error ({status}{code})"));
         }
 
-        let chat_response: ChatResponse = response.json()?;
+        let chat_response: ChatResponse = response.json().map_err(|e| self.late(e))?;
         let content = chat_response
             .choices
             .first()
@@ -144,6 +181,31 @@ impl OpenAIBrain {
             .unwrap_or_default();
 
         Ok(content)
+    }
+
+    fn late(&self, error: reqwest::Error) -> anyhow::Error {
+        if !error.is_timeout() {
+            return error.into();
+        }
+        anyhow::anyhow!(
+            "the model {} did not answer within {} seconds. Try it again, or split a long spec",
+            self.model,
+            self.wait.as_secs()
+        )
+    }
+
+    /// Old models are switched off a few times a year, so this names the way on.
+    fn no_such_model(&self, code: &str) -> anyhow::Error {
+        let model = &self.model;
+        let other = if model == DEFAULT_MODEL {
+            STRONGER_MODEL
+        } else {
+            DEFAULT_MODEL
+        };
+        anyhow::anyhow!(
+            "OpenAI has no model {model} for your key that makes plans (404{code}). It may be switched off, \
+             or your key may not use it. Choose another model: `forge config brain.model {other}`"
+        )
     }
 
     fn has_api_key(&self) -> bool {
@@ -203,7 +265,7 @@ impl ForgeBrain for OpenAIBrain {
 
         let user = format!("Available AI tools: {tools_str}\n\nProject specification:\n\n{spec}");
 
-        let response = self.chat(system, &user, 0.3)?;
+        let response = self.chat(system, &user)?;
 
         // Parse the JSON response
         let parsed: Vec<serde_json::Value> = serde_json::from_str(response.trim())
@@ -221,7 +283,7 @@ impl ForgeBrain for OpenAIBrain {
             .map_err(|e| {
                 anyhow::anyhow!(
                     "Failed to parse OpenAI response as JSON: {e}\nResponse: {}",
-                    &response[..response.len().min(500)]
+                    response.chars().take(500).collect::<String>()
                 )
             })?;
 
@@ -297,6 +359,14 @@ impl ForgeBrain for OpenAIBrain {
             let fallback = super::rule_based::RuleBasedBrain;
             return fallback.assign_task(task, available_tools);
         }
+        // The plan has said it. One request for each task would only ask the same again. A tool that is
+        // not on this computer can do nothing, so then the rule of the free brain decides.
+        if let Some(agent) = &task.assigned_to {
+            if available_tools.contains(agent) {
+                return Ok(agent.clone());
+            }
+            return super::rule_based::RuleBasedBrain.assign_task(task, available_tools);
+        }
 
         let tools_str = available_tools
             .iter()
@@ -316,7 +386,7 @@ impl ForgeBrain for OpenAIBrain {
             task.title, task.description
         );
 
-        let response = self.chat(system, &user, 0.1)?;
+        let response = self.chat(system, &user)?;
         let tool_name = response.trim().to_lowercase();
 
         tool_name.parse().or_else(|_| {
@@ -352,7 +422,7 @@ impl ForgeBrain for OpenAIBrain {
             completed.join("\n")
         );
 
-        let answer = self.chat(system, &user, 0.2)?;
+        let answer = self.chat(system, &user)?;
         Ok(read_drift_answer(&answer, done.len()))
     }
 
@@ -368,7 +438,7 @@ impl ForgeBrain for OpenAIBrain {
             - learning: lessons learned, mistakes, debugging insights\n\
             - pattern: best practices, conventions, reusable approaches";
 
-        let response = self.chat(system, content, 0.1)?;
+        let response = self.chat(system, content)?;
         let category = response.trim().to_lowercase();
 
         Ok(match category.as_str() {
@@ -385,19 +455,22 @@ impl ForgeBrain for OpenAIBrain {
     }
 }
 
-/// The code of an API error, like ", insufficient_quota". Its message can show part of the key, so
-/// it stays out.
+/// The code of an API error, like ", insufficient_quota", and the setting it is about, like
+/// ", unsupported_value: temperature". Its message can show part of the key, so it stays out.
 fn error_code(body: &str) -> String {
     let body: serde_json::Value = serde_json::from_str(body).unwrap_or_default();
-    ["code", "type"]
-        .iter()
-        .filter_map(|name| body["error"][name].as_str())
-        .find(|code| {
-            (1..=60).contains(&code.len())
-                && code.chars().all(|c| c.is_ascii_lowercase() || c == '_')
-        })
-        .map(|code| format!(", {code}"))
-        .unwrap_or_default()
+    let plain = |name: &str| {
+        let text = body["error"][name].as_str()?;
+        let word = |c: char| c.is_ascii_lowercase() || c == '_';
+        ((1..=60).contains(&text.len()) && text.chars().all(word)).then_some(text)
+    };
+    let code = plain("code").or_else(|| plain("type"));
+    let about = plain("param").filter(|param| *param != "model");
+    match (code, about) {
+        (Some(code), Some(about)) => format!(", {code}: {about}"),
+        (Some(word), None) | (None, Some(word)) => format!(", {word}"),
+        (None, None) => String::new(),
+    }
 }
 
 /// The model's answer about `asked` tasks as a score. An answer that cannot be read is not a score of 0.
@@ -439,10 +512,7 @@ mod tests {
     #[test]
     fn test_openai_brain_fallback_without_key() {
         // Without API key, should fall back to rule-based
-        let brain = OpenAIBrain {
-            model: "gpt-4o".into(),
-            api_key: None,
-        };
+        let brain = OpenAIBrain::new(DEFAULT_MODEL, None);
         let spec = "## Auth\n## Database\n";
         let tasks = brain.decompose_plan(spec, &[AgentType::Claude], 1).unwrap();
         assert_eq!(tasks.len(), 2);
@@ -450,16 +520,14 @@ mod tests {
 
     #[test]
     fn test_openai_brain_model_config() {
-        let brain = OpenAIBrain::new("o3", None);
-        assert_eq!(brain.model, "o3");
+        let brain = OpenAIBrain::new("a-model", None);
+        assert_eq!(brain.model, "a-model");
+        assert!(brain.url.starts_with("https://api.openai.com/"));
     }
 
     #[test]
     fn drift_without_a_key_is_measured_by_words() {
-        let brain = OpenAIBrain {
-            model: "gpt-4o".into(),
-            api_key: None,
-        };
+        let brain = OpenAIBrain::new(DEFAULT_MODEL, None);
         let mut task = Task::new("T-001", "Bitcoin wallet", "");
         task.status = crate::core::task::TaskStatus::Completed;
         let spec = "Keep a todo list with entries, a title, a due date, search and CSV export.";
@@ -482,6 +550,13 @@ mod tests {
         assert_eq!(error_code(&body("null")), ", bad");
         assert_eq!(error_code(&body(r#""sk-ab***yz""#)), ", bad");
         assert_eq!(error_code("<html>"), "");
+        let about = |param: &str| {
+            let body = r#"{"error": {"code": "unsupported_value", "param": "#;
+            error_code(&format!(r#"{body}"{param}"}}}}"#))
+        };
+        assert_eq!(about("temperature"), ", unsupported_value: temperature");
+        assert_eq!(about("model"), ", unsupported_value");
+        assert_eq!(about("sk-ab***yz"), ", unsupported_value");
     }
 
     #[test]
@@ -513,10 +588,7 @@ mod tests {
 
     #[test]
     fn test_knowledge_routing_without_key() {
-        let brain = OpenAIBrain {
-            model: "gpt-4o".into(),
-            api_key: None,
-        };
+        let brain = OpenAIBrain::new(DEFAULT_MODEL, None);
         // Should fall back to rule-based
         let cat = brain
             .route_knowledge("Research finding: Rust is fast")
@@ -526,14 +598,204 @@ mod tests {
 
     #[test]
     fn test_openai_fallback_respects_start_id() {
-        let brain = OpenAIBrain {
-            model: "gpt-4o".into(),
-            api_key: None,
-        };
+        let brain = OpenAIBrain::new(DEFAULT_MODEL, None);
         let spec = "## Caching\n## Monitoring\n";
         let tasks = brain.decompose_plan(spec, &[AgentType::Claude], 7).unwrap();
         assert_eq!(tasks.len(), 2);
         assert_eq!(tasks[0].id, "T-007");
         assert_eq!(tasks[1].id, "T-008");
+    }
+
+    /// A stand-in for OpenAI: gives the answers in turn and hands back what it was asked. Like the models it
+    /// refuses a setting that it does not know, and here that is each one besides the model and the messages.
+    fn stand_in(answers: Vec<(u16, String)>) -> (OpenAIBrain, Asked) {
+        use std::io::{BufRead, BufReader, Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!(
+            "http://{}/v1/chat/completions",
+            listener.local_addr().unwrap()
+        );
+        let asked = std::thread::spawn(move || {
+            let mut asked = Vec::new();
+            for (status, answer) in answers {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut length = 0;
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    if let Some(value) = line.to_lowercase().strip_prefix("content-length:") {
+                        length = value.trim().parse().unwrap();
+                    }
+                    if line.trim().is_empty() {
+                        break;
+                    }
+                }
+                let mut body = vec![0; length];
+                reader.read_exact(&mut body).unwrap();
+                let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                let known = |name: &&String| *name != "model" && *name != "messages";
+                let (status, answer) = match body.as_object().unwrap().keys().find(known) {
+                    Some(name) => (
+                        400,
+                        format!(r#"{{"error":{{"code":"unsupported_value","param":"{name}"}}}}"#),
+                    ),
+                    None => (status, answer),
+                };
+                write!(
+                    stream,
+                    "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\
+                     connection: close\r\n\r\n{answer}",
+                    answer.len()
+                )
+                .unwrap();
+                asked.push(body);
+            }
+            asked
+        });
+        let mut brain = OpenAIBrain::new("a-model-of-2030", Some("no-key".into()));
+        brain.url = url;
+        (brain, asked)
+    }
+
+    type Asked = std::thread::JoinHandle<Vec<serde_json::Value>>;
+
+    fn says(text: &str) -> (u16, String) {
+        let answer = serde_json::json!({"choices": [{"message": {"content": text}}]});
+        (200, answer.to_string())
+    }
+
+    #[test]
+    fn a_plan_is_one_request_with_the_model_and_the_messages_alone() {
+        let plan = r#"[{"title": "Login", "description": "d", "agent": "codex", "depends_on": []},
+                       {"title": "Cart", "description": "d", "agent": "gemini", "depends_on": [0]}]"#;
+        let (brain, asked) = stand_in(vec![says(plan), says("codex")]);
+        let tools = [AgentType::Claude, AgentType::Codex];
+        let tasks = brain
+            .decompose_plan("## Login\n## Cart\n", &tools, 1)
+            .unwrap();
+        assert_eq!(tasks.len(), 2);
+        // The plan has given Login to codex. It gives Cart to a tool that is not on this computer.
+        let agent = |at: usize, tools: &[AgentType]| brain.assign_task(&tasks[at], tools).unwrap();
+        assert_eq!(agent(0, &tools), AgentType::Codex);
+        assert!(tools.contains(&agent(1, &tools)));
+        assert_eq!(agent(1, &[AgentType::Any]), AgentType::Any);
+        // A task without an agent is asked about, as before.
+        let free = Task::new("T-009", "Cart", "");
+        assert_eq!(brain.assign_task(&free, &tools).unwrap(), AgentType::Codex);
+        let asked = asked.join().unwrap();
+        assert_eq!(asked.len(), 2);
+        for request in &asked {
+            assert_eq!(request["model"], "a-model-of-2030");
+            assert_eq!(request.as_object().unwrap().len(), 2, "{request}");
+        }
+        assert!(
+            asked[1]["messages"][1]["content"]
+                .as_str()
+                .unwrap()
+                .contains("Cart")
+        );
+    }
+
+    #[test]
+    fn the_other_requests_carry_no_setting_either() {
+        let (brain, asked) = stand_in(vec![says("pattern"), says(r#"{"score": 0.2}"#)]);
+        assert_eq!(
+            brain.route_knowledge("x").unwrap(),
+            KnowledgeCategory::Pattern
+        );
+        let mut task = Task::new("T-001", "Bitcoin wallet", "");
+        task.status = crate::core::task::TaskStatus::Completed;
+        let spec = "Keep a todo list with entries, a title, a due date, search and CSV export.";
+        assert_eq!(
+            brain.evaluate_drift(&[task], spec).unwrap().score,
+            Some(0.2)
+        );
+        assert_eq!(asked.join().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn a_model_that_is_gone_names_the_way_on() {
+        let gone =
+            r#"{"error": {"message": "sk-ab***yz", "code": "model_not_found", "param": "model"}}"#;
+        let ask = |model: &str| {
+            let (mut brain, _asked) = stand_in(vec![(404, gone.into())]);
+            brain.model = model.into();
+            let error = brain.decompose_plan("## A\n", &[AgentType::Claude], 1);
+            error.unwrap_err().to_string()
+        };
+        let said = ask("gpt-5");
+        assert!(
+            said.contains("no model gpt-5 ") && said.contains("model_not_found"),
+            "{said}"
+        );
+        assert!(
+            said.contains("forge config brain.model gpt-6-luna"),
+            "{said}"
+        );
+        assert!(!said.contains("sk-ab"), "{said}");
+        assert!(ask(DEFAULT_MODEL).contains(&format!("brain.model {STRONGER_MODEL}")));
+
+        // Another refusal is not about the model.
+        let refused = r#"{"error": {"code": "unsupported_value", "param": "messages"}}"#;
+        let (brain, _asked) = stand_in(vec![(400, refused.into())]);
+        let said = brain
+            .decompose_plan("## A\n", &[AgentType::Claude], 1)
+            .unwrap_err();
+        let said = said.to_string();
+        assert!(said.contains("unsupported_value: messages"), "{said}");
+        assert!(!said.contains("brain.model"), "{said}");
+    }
+
+    #[test]
+    fn a_model_that_takes_too_long_is_given_up_with_a_sentence() {
+        // It takes the request and never answers.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut brain = OpenAIBrain::new("slow", Some("no-key".into()));
+        assert_eq!(brain.wait.as_secs(), 120);
+        brain = brain.wait(1);
+        brain.url = format!("http://{}/", listener.local_addr().unwrap());
+        let said = brain.route_knowledge("x").unwrap_err().to_string();
+        assert!(
+            said.contains("slow did not answer within 1 seconds"),
+            "{said}"
+        );
+    }
+
+    #[test]
+    fn an_answer_that_is_no_plan_is_shown_up_to_a_whole_letter() {
+        let long = format!("{}{}", "x".repeat(499), "é".repeat(9));
+        let (brain, _asked) = stand_in(vec![says(&long)]);
+        let said = brain
+            .decompose_plan("## A\n", &[AgentType::Claude], 1)
+            .unwrap_err();
+        assert!(said.to_string().ends_with("xé"), "{said}");
+    }
+
+    #[test]
+    fn a_model_with_an_announced_end_says_so_before_it() {
+        let end = |model, today| end_of(model, today);
+        let (gone, said) = end("gpt-4.1", "2027-01-13").unwrap();
+        assert!(
+            !gone && said.contains("switches off gpt-4.1 on 2027-01-14"),
+            "{said}"
+        );
+        assert!(said.contains(&format!("forge config brain.model {DEFAULT_MODEL}")));
+        let (gone, said) = end("gpt-4.1-2025-04-14", "2027-01-14").unwrap();
+        assert!(
+            gone && said.contains("switched off gpt-4.1-2025-04-14"),
+            "{said}"
+        );
+        assert!(end("gpt-5", "2026-12-30").unwrap().0);
+        assert!(!end("gpt-5.1", "2026-12-30").unwrap().0);
+        for model in [
+            DEFAULT_MODEL,
+            STRONGER_MODEL,
+            "gpt-5.1-codex",
+            "gpt-5.6-sol",
+            "o3-pro",
+        ] {
+            assert_eq!(end(model, "2027-12-31"), None, "{model}");
+        }
     }
 }

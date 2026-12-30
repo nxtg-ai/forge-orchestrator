@@ -219,7 +219,7 @@ Deliverables:
 
 Deliverables:
 - [x] ForgeBrain trait definition
-- [x] OpenAIBrain implementation (real API calls, gpt-4.1 default)
+- [x] OpenAIBrain implementation (real API calls, gpt-6-luna default)
 - [x] RuleBasedBrain implementation (no LLM, free tier)
 - [x] `forge config set brain <provider>` command
 - [x] Brain-powered plan decomposition from SPEC.md

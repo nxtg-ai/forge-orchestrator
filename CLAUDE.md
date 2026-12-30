@@ -57,7 +57,7 @@ src/
 ├── brain/               # Pluggable LLM backends
 │   ├── mod.rs           #   ForgeBrain trait
 │   ├── rule_based.rs    #   Free tier (heuristics, no LLM)
-│   └── openai.rs        #   GPT-4o/o3/o4-mini via OpenAI API
+│   └── openai.rs        #   OpenAI API, any model on /v1/chat/completions
 └── detect/              # Tool detection (scan PATH for claude, codex, agy)
 ```
 
