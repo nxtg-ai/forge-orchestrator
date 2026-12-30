@@ -239,7 +239,10 @@ fn cut(text: &str) -> String {
         return text.to_string();
     };
     let start = &text[..at];
-    let start = start.rfind('\n').map_or(start, |line| &start[..line]);
+    // Whole lines, but a long paragraph without a line end is cut between two words.
+    let near = |end: Option<usize>| end.filter(|end| start.len() - end < start.len() / 10);
+    let end = near(start.rfind('\n')).or_else(|| start.rfind([' ', '\n']));
+    let start = end.map_or(start, |end| &start[..end]);
     // A code block that is cut open would take the note into it.
     let lines: Vec<&str> = start.lines().chain(["```"]).collect();
     let open = in_code(&lines).last() == Some(&true);
@@ -301,7 +304,8 @@ pub(crate) fn order(sections: &[Section]) -> anyhow::Result<Vec<Vec<usize>>> {
                     }
                     None => anyhow::bail!(
                         "\"Depends on: {line}\" under \"{}\": no heading of the spec is called \"{part}\". \
-                         Write the name as it stands behind the ##",
+                         Write the name as it stands behind the ##. If it is no part of this spec, use other \
+                         words, such as \"Needs: {part}\"",
                         section.title
                     ),
                 }
@@ -464,6 +468,17 @@ mod tests {
         ));
         assert_ne!(other.text.unwrap().seen, only(&long).text.unwrap().seen);
 
+        // One paragraph without a line end, as assistants write it.
+        let one_line = text_of_first(&format!("## One\nshort\n{}", "ä words ".repeat(900)));
+        let kept = one_line.split("\n\n(Cut").next().unwrap();
+        assert!(kept.chars().count() > MOST - 10, "{}", kept.len());
+        assert!(
+            kept.ends_with("words") || kept.ends_with(" ä"),
+            "between two words"
+        );
+        let no_space = text_of_first(&format!("## One\n{}", "x".repeat(MOST + 9)));
+        assert_eq!(no_space.split('\n').next().unwrap().len(), MOST);
+
         let code = only(&format!("```\n{long}```\nafter\n")).text.unwrap().text;
         assert!(code.contains("\n```\n\n(Cut here."), "the block is closed");
         assert_eq!(whole("short"), None);
@@ -500,6 +515,7 @@ mod tests {
             error.contains("\"Logn\"") && error.contains("\"Cart\""),
             "{error}"
         );
+        assert!(error.contains("\"Needs: Logn\""), "{error}");
         let error = waits("## A\nDepends on: B\n## B\n## b\n").unwrap_err();
         assert!(error.contains("more than one heading"), "{error}");
         let error = waits("## A\nDepends on: C\n## B\nDepends on: A\n## C\nDepends on: B\n");
