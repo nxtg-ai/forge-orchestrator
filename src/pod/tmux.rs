@@ -40,9 +40,47 @@ pub enum Existence {
     Error(String),
 }
 
+/// What tmux says it has: the socket it answered on, or would have, and the names of its sessions.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Asked {
+    pub socket: Option<String>,
+    pub sessions: Vec<String>,
+}
+
+/// The answer of tmux when no server runs: no session is left, on this socket. `None` for any other
+/// failure, which says nothing about the sessions.
+fn no_server(stderr: &str) -> Option<Asked> {
+    let line = stderr.trim();
+    let socket = line.strip_prefix("no server running on ").or_else(|| {
+        line.strip_prefix("error connecting to ")?
+            .strip_suffix(" (No such file or directory)")
+    })?;
+    Some(Asked {
+        socket: Some(socket.to_string()),
+        sessions: Vec::new(),
+    })
+}
+
 pub struct Tmux;
 
 impl Tmux {
+    /// All sessions, and which tmux that is. A server that does not run has none; one that does not
+    /// answer is an error.
+    pub fn ask() -> Result<Asked> {
+        let out = match Self::run(&["list-sessions", "-F", "#{session_name}"]) {
+            Err(PodError::TmuxFailed { cmd, code, stderr }) => {
+                return no_server(&stderr).ok_or(PodError::TmuxFailed { cmd, code, stderr });
+            }
+            other => other?,
+        };
+        let sessions = String::from_utf8_lossy(&out.stdout);
+        let sessions = sessions.lines().map(String::from).collect();
+        let out = Self::run(&["display-message", "-p", "#{socket_path}"])?;
+        let socket = String::from_utf8_lossy(&out.stdout).trim_end().to_string();
+        let socket = (!socket.is_empty()).then_some(socket);
+        Ok(Asked { socket, sessions })
+    }
+
     /// Probe for tmux. A missing binary is a *clear degradation*, not a panic — the Lego Snap
     /// rule: forge's other commands keep working when tmux is absent.
     pub fn ensure_installed() -> Result<()> {
@@ -396,13 +434,20 @@ impl SessionHook {
 /// A session name is free text: it is quoted as an argument, and only its plain characters go into
 /// the name of the log file.
 pub fn forge_hook(exe: &Path, kind: SessionHook, session: &str) -> String {
-    let log_name = session.replace(|c| !is_plain(c), "_");
     format!(
-        "run-shell '{} pod {} {} >> /tmp/forge-pod-{log_name}.log 2>&1'",
+        "run-shell '{} pod {} {} >> {} 2>&1'",
         hook_word(&exe.to_string_lossy()),
         kind.subcommand(),
         hook_word(session),
+        hook_log(session),
     )
+}
+
+/// The log file that a forge hook of this session writes. It stands in the hook as it is, however tmux
+/// quotes the rest, and stays there when the session gets another name.
+pub fn hook_log(session: &str) -> String {
+    let name = session.replace(|c| !is_plain(c), "_");
+    format!("/tmp/forge-pod-{name}.log")
 }
 
 /// Letters, digits, `-` and `_`: no meaning to tmux, to a shell or in a path.
@@ -474,6 +519,26 @@ mod tests {
 
     fn pod(yaml: &str) -> PodConfig {
         PodConfig::parse(yaml, "test").expect("valid pod")
+    }
+
+    #[test]
+    fn only_a_server_that_does_not_run_has_no_sessions() {
+        for (said, socket) in [
+            (
+                "no server running on /tmp/tmux-1/default\n",
+                Some("/tmp/tmux-1/default"),
+            ),
+            (
+                "error connecting to /tmp/my dir/x (No such file or directory)\n",
+                Some("/tmp/my dir/x"),
+            ),
+            ("error connecting to /tmp/x (Permission denied)\n", None),
+            ("server exited unexpectedly\n", None),
+            ("", None),
+        ] {
+            let asked = no_server(said);
+            assert_eq!(asked.and_then(|a| a.socket).as_deref(), socket, "{said}");
+        }
     }
 
     #[test]

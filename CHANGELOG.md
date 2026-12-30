@@ -12,7 +12,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 Generated from the conventional-commit subjects merged since the last release tag (`.github/scripts/changelog.py`); CI fails if this block drifts from them.
 
 <!-- changelog:generated unreleased -->
+### Added
+- **plan:** a task carries what the spec says under its heading (#207)
+
 ### Fixed
+- **pod:** an adoption can be undone after sessions have ended (#209)
 - **dashboard:** files stay reserved until the agent in the terminal has stopped (#202)
 - **install:** install v1.10.0 by default (#206)
 <!-- changelog:end -->

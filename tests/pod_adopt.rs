@@ -1060,8 +1060,8 @@ fn repair_freezes_authority_before_restoring_hooks() {
     // regate-15 P1-1: `--repair` on an `adopted` journal must write `unadopting` (freeze) BEFORE
     // restoring cosmux hooks — otherwise, since store-write authority is a lock-free journal read,
     // there is a window where cosmux hooks are back while forge is still authorized (dual-writer).
-    // Observed via a repair whose restore fails (dead socket): the journal must already be
-    // `unadopting`, not still `adopted`.
+    // Observed via a repair whose restore fails (another tmux than the adopted one): the journal must
+    // already be `unadopting`, not still `adopted`.
     if !tmux_available() {
         eprintln!("SKIP: tmux unavailable");
         return;
@@ -1071,10 +1071,9 @@ fn repair_freezes_authority_before_restoring_hooks() {
     assert_eq!(w.forge(&["adopt"]).0, 0);
     assert_eq!(w.journal_state().as_deref(), Some("adopted"));
 
-    // Kill the private server so the hook restore inside repair fails.
-    w.kill_server();
-    let (code, _out, _err) = w.forge(&["adopt", "--repair"]);
-    assert_ne!(code, 0, "repair with an unreachable server must fail");
+    let other = [("FORGE_POD_TMUX_SOCKET", "forge-no-such-server")];
+    let (code, _out, _err) = w.forge_env(&["adopt", "--repair"], &other);
+    assert_ne!(code, 0, "repair with another tmux must fail");
     assert_eq!(
         w.journal_state().as_deref(),
         Some("unadopting"),
@@ -1195,6 +1194,97 @@ fn sessions_that_tmux_cannot_look_up_by_name_are_adopted_and_rolled_back() {
             assert_eq!(cosmux, *name != "pl", "{name}: {}", owner(id));
         }
         assert!(!w.journal_exists());
+    }
+}
+
+/// Sessions end every day, and a restart of the computer ends them all. Their hooks went with them, so the
+/// adoption can be undone. It was impossible up to v1.10.0.
+#[test]
+fn an_adoption_can_be_undone_after_sessions_have_ended() {
+    if !tmux_available() {
+        eprintln!("SKIP: tmux unavailable");
+        return;
+    }
+    // Which sessions end, and whether an older forge adopted: it did not write down which tmux it was.
+    for (tag, all, old) in [
+        ("one", false, false),
+        ("all", true, false),
+        ("old", true, true),
+    ] {
+        for by_script in [false, true] {
+            let w = World::new(&format!("ended-{tag}-{by_script}"));
+            w.make_session_with_cosmux_hooks("my solo", true);
+            w.make_session_with_cosmux_hooks("stays", false);
+            w.put_own(OWN, 0o755);
+            let (code, out, err) = w.forge(&["adopt"]);
+            assert_eq!(code, 0, "{out}{err}");
+            if old {
+                std::fs::remove_file(w.journal_dir.join("pod-adoption.tmux")).unwrap();
+            }
+            if all {
+                w.kill_server();
+            } else {
+                w.tmux(&["kill-session", "-t", "=my solo"]);
+            }
+
+            let (works, said) = w.roll_back(by_script);
+            assert!(works, "{tag}: {said}");
+            assert!(said.contains("'my solo' has ended since"), "{tag}: {said}");
+            assert_eq!(
+                said.contains("'stays' has ended since"),
+                all,
+                "{tag}: {said}"
+            );
+            assert_eq!(
+                said.contains("has no session any more"),
+                all,
+                "{tag}: {said}"
+            );
+            assert_eq!(text_of(&w.shim), OWN, "{tag}: {said}");
+            assert!(!w.journal_exists() && !w.backup_exists(), "{tag}");
+            assert!(!w.journal_dir.join("pod-adoption.tmux").exists(), "{tag}");
+            if !all {
+                assert!(w.hook("stays", "pane-died").contains("/usr/bin/cosmux"));
+            }
+        }
+    }
+}
+
+/// Gone is only what the adopted tmux does not have any more. In any other case the hooks can be alive and
+/// call forge, so nothing is cleared.
+#[test]
+fn a_session_with_another_name_and_another_tmux_stop_the_rollback() {
+    if !tmux_available() {
+        eprintln!("SKIP: tmux unavailable");
+        return;
+    }
+    for by_script in [false, true] {
+        let w = World::new(&format!("renamed-{by_script}"));
+        w.make_session_with_cosmux_hooks("solo", false);
+        assert_eq!(w.forge(&["adopt"]).0, 0);
+        w.tmux(&["rename-session", "-t", "=solo", "duo"]);
+        let (works, said) = w.roll_back(by_script);
+        assert!(!works && said.contains("'duo' was called 'solo'"), "{said}");
+        assert!(w.journal_exists() && w.backup_exists() && w.shim.exists());
+
+        // Another tmux that runs, and has no session of that name.
+        let real = w.socket.clone();
+        let mut w = w;
+        w.socket = format!("{real}-other");
+        w.tmux(&["new-session", "-d", "-s", "other"]);
+        let (works, said) = w.roll_back(by_script);
+        assert!(
+            !works && said.contains("were adopted in the tmux on"),
+            "{said}"
+        );
+        assert!(w.journal_exists() && w.backup_exists() && w.shim.exists());
+        w.kill_server();
+        w.socket = real;
+
+        w.tmux(&["rename-session", "-t", "=duo", "solo"]);
+        let (works, said) = w.roll_back(by_script);
+        assert!(works && !said.contains("has ended"), "{said}");
+        assert!(w.hook("solo", "pane-died").contains("/usr/bin/cosmux"));
     }
 }
 
