@@ -549,10 +549,12 @@ mod tests {
     /// Env vars are process-global; cargo runs tests in parallel threads. Shared with the store
     /// tests so the two seams cannot race each other — see `pod::ENV_LOCK`.
     use crate::pod::ENV_LOCK;
+    use crate::pod::adopt::SHIM_PATH_ENV;
 
     struct JournalGuard {
         dir: PathBuf,
         previous: Option<std::ffi::OsString>,
+        previous_shim: Option<std::ffi::OsString>,
         _lock: std::sync::MutexGuard<'static, ()>,
     }
 
@@ -568,9 +570,13 @@ mod tests {
             std::fs::create_dir_all(&dir).expect("temp journal dir");
             let previous = std::env::var_os(JOURNAL_DIR_ENV);
             unsafe { std::env::set_var(JOURNAL_DIR_ENV, &dir) };
+            // Whoever runs these tests can have a cosmux of their own.
+            let previous_shim = std::env::var_os(SHIM_PATH_ENV);
+            unsafe { std::env::set_var(SHIM_PATH_ENV, dir.join("cosmux")) };
             Self {
                 dir,
                 previous,
+                previous_shim,
                 _lock: lock,
             }
         }
@@ -590,6 +596,10 @@ mod tests {
             match &self.previous {
                 Some(value) => unsafe { std::env::set_var(JOURNAL_DIR_ENV, value) },
                 None => unsafe { std::env::remove_var(JOURNAL_DIR_ENV) },
+            }
+            match &self.previous_shim {
+                Some(value) => unsafe { std::env::set_var(SHIM_PATH_ENV, value) },
+                None => unsafe { std::env::remove_var(SHIM_PATH_ENV) },
             }
             let _ = std::fs::remove_dir_all(&self.dir);
         }
@@ -714,7 +724,12 @@ mod tests {
     fn authority_reads_the_journal_at_the_configured_path() {
         let guard = JournalGuard::new("authority");
         assert_eq!(authority(), Authority::Unadopted);
+        let cosmux = guard.dir.join("cosmux");
+        std::fs::write(&cosmux, "#!/bin/sh\n").unwrap();
+        let runs = std::os::unix::fs::PermissionsExt::from_mode(0o755);
+        std::fs::set_permissions(&cosmux, runs).unwrap();
         assert!(require_production_write().is_err());
+        std::fs::remove_file(&cosmux).unwrap();
 
         guard.seed(&adopted());
         assert_eq!(authority(), Authority::Authorized);
