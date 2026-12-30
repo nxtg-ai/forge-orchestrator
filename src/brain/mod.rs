@@ -61,7 +61,8 @@ impl DriftScore {
     pub fn not_measured(why: impl std::fmt::Display) -> Self {
         DriftScore {
             score: None,
-            explanation: format!("Not measured: {why}."),
+            // The words of a model can end with a full stop of their own.
+            explanation: format!("Not measured: {}.", why.to_string().trim_end_matches('.')),
             off_spec: Vec::new(),
             judged: 0,
         }

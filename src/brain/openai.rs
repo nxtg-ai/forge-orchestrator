@@ -155,13 +155,15 @@ impl OpenAIBrain {
 
         let client = reqwest::blocking::Client::builder()
             .timeout(self.wait)
+            // Without a way to OpenAI the long wait is for nothing.
+            .connect_timeout((self.wait / 6).min(Duration::from_secs(20)))
             .build()?;
         let response = client
             .post(&self.url)
             .header("Authorization", format!("Bearer {api_key}"))
             .json(&request)
             .send()
-            .map_err(|e| self.late(e))?;
+            .map_err(|e| self.no_answer(e))?;
 
         if !response.status().is_success() {
             let status = response.status();
@@ -173,7 +175,7 @@ impl OpenAIBrain {
             return Err(anyhow::anyhow!("OpenAI API error ({status}{code})"));
         }
 
-        let chat_response: ChatResponse = response.json().map_err(|e| self.late(e))?;
+        let chat_response: ChatResponse = response.json().map_err(|e| self.no_answer(e))?;
         let content = chat_response
             .choices
             .first()
@@ -183,14 +185,30 @@ impl OpenAIBrain {
         Ok(content)
     }
 
-    fn late(&self, error: reqwest::Error) -> anyhow::Error {
-        if !error.is_timeout() {
-            return error.into();
+    /// Why no answer came, in words, with the cause below. There is no second try by itself: the first one
+    /// can have cost money.
+    fn no_answer(&self, error: reqwest::Error) -> anyhow::Error {
+        if error.is_timeout() && !error.is_connect() {
+            return anyhow::anyhow!(
+                "the model {} did not answer within {} seconds. Try it again, or split a long spec",
+                self.model,
+                self.wait.as_secs()
+            );
         }
+        let first: &dyn std::error::Error = &error;
+        let below: Vec<&dyn std::error::Error> =
+            std::iter::successors(first.source(), |cause| cause.source()).collect();
+        let what = if below.iter().any(|cause| cause.is::<serde_json::Error>()) {
+            "OpenAI sent an answer that forge cannot read"
+        } else if error.is_connect() {
+            "forge cannot reach OpenAI"
+        } else {
+            "the connection to OpenAI broke before the answer came"
+        };
+        let causes: Vec<String> = below.iter().map(|cause| cause.to_string()).collect();
         anyhow::anyhow!(
-            "the model {} did not answer within {} seconds. Try it again, or split a long spec",
-            self.model,
-            self.wait.as_secs()
+            "{what}. Nothing was changed, so try it again\nCause: {}",
+            causes.join(": ")
         )
     }
 
@@ -568,6 +586,12 @@ mod tests {
         assert_eq!(read(r#"{"score": 0}"#).score, Some(0.0));
         let unsure = read(r#"{"score": null, "explanation": "no vision"}"#);
         assert_eq!(unsure.score, None);
+        let stop = read(r#"{"score": null, "explanation": "It says too little."}"#);
+        assert!(
+            stop.explanation.ends_with("says too little."),
+            "{}",
+            stop.explanation
+        );
         assert!(unsure.explanation.contains("no vision"));
 
         // The long one has a character of three bytes on the old cut at byte 200.
@@ -760,6 +784,55 @@ mod tests {
             said.contains("slow did not answer within 1 seconds"),
             "{said}"
         );
+    }
+
+    #[test]
+    fn a_connection_that_breaks_is_said_in_words_with_the_cause_below() {
+        use std::io::{Read, Write};
+        // What it sends before it hangs up: nothing, half an answer, a whole one that is no JSON.
+        let half = "HTTP/1.1 200 OK\r\ncontent-length: 900\r\n\r\n{\"choices\": [";
+        let page = "HTTP/1.1 200 OK\r\ncontent-length: 6\r\n\r\n<html>";
+        for (sends, what) in [
+            ("", "broke before the answer came"),
+            (half, "broke before the answer came"),
+            (page, "sent an answer that forge cannot read"),
+        ] {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let mut brain = OpenAIBrain::new("cut", Some("no-key".into()));
+            brain.url = format!("http://{}/", listener.local_addr().unwrap());
+            let server = std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut seen = Vec::new();
+                while !seen.ends_with(b"}") {
+                    let mut part = [0; 4096];
+                    let read = stream.read(&mut part).unwrap();
+                    seen.extend_from_slice(&part[..read]);
+                }
+                stream.write_all(sends.as_bytes()).unwrap();
+            });
+            let plan = brain.decompose_plan("## A\n", &[AgentType::Claude], 1);
+            let said = plan.unwrap_err().to_string();
+            assert!(
+                said.contains(what) && said.contains("try it again"),
+                "{said}"
+            );
+            let cause = said.split_once("\nCause: ").map(|(_, cause)| cause);
+            assert!(cause.is_some_and(|cause| !cause.is_empty()), "{said}");
+            assert!(!said.contains("http://"), "{said}");
+            // It asked once: nobody listens for a second time.
+            server.join().unwrap();
+        }
+        let nobody = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut brain = OpenAIBrain::new("cut", Some("no-key".into()));
+        brain.url = format!("http://{}/", nobody.local_addr().unwrap());
+        drop(nobody);
+        let said = brain.route_knowledge("x").unwrap_err().to_string();
+        assert!(said.contains("cannot reach OpenAI"), "{said}");
+        // An address for examples: nobody answers there, or the network says at once that it is none.
+        let mut brain = brain.wait(6);
+        brain.url = "http://192.0.2.1/".into();
+        let said = brain.route_knowledge("x").unwrap_err().to_string();
+        assert!(said.contains("cannot reach OpenAI"), "{said}");
     }
 
     #[test]
