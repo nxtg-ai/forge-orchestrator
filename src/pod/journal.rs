@@ -255,11 +255,20 @@ pub fn authority() -> Authority {
     }
 }
 
+/// An error when forge has the store and another program could write it too. For a command that starts or
+/// stops something: it asks before it does so.
+pub fn no_other_writer() -> Result<()> {
+    match authority().permits_production_write() {
+        true => super::adopt::only_writer(),
+        false => Ok(()),
+    }
+}
+
 /// The single choke point every pod-store write passes through.
 pub fn require_production_write() -> Result<()> {
     let verdict = authority();
     if verdict.permits_production_write() {
-        return Ok(());
+        return super::adopt::only_writer();
     }
     Err(PodError::Other(anyhow::anyhow!(
         "refusing pod-store write: {}",

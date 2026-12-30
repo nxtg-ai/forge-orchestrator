@@ -227,6 +227,33 @@ fn at_shim() -> Result<AtShim> {
     })
 }
 
+/// After an adoption every call of cosmux goes to forge, so forge is the only one that writes the store.
+/// When another program stands in place of our script, cosmux itself installed anew, both would write it.
+/// It cannot know that; so forge leaves the store to it, and says how to go on.
+pub(super) fn only_writer() -> Result<()> {
+    let at = at_shim()?;
+    if !matches!(at, AtShim::Other | AtShim::Unreadable) {
+        return Ok(());
+    }
+    let (path, kept) = (shim_path(), kept_path());
+    let first = match at {
+        AtShim::Unreadable => format!("make {} readable, or move it away. Then ", path.display()),
+        _ => String::new(),
+    };
+    let between = match is_there(&kept) {
+        true => format!(", move {} away,", kept.display()),
+        false => String::new(),
+    };
+    Err(PodError::Other(anyhow::anyhow!(
+        "nothing was changed: {} is not forge's script any more, so another program can write {} too.\n\
+         To go on with that program: {first}`forge pod unadopt`. It stays where it is.\n\
+         To go on with forge: {first}`forge pod unadopt`{between} and `forge pod adopt`. The program waits \
+         beside it then.",
+        path.display(),
+        super::state::state_path().display()
+    )))
+}
+
 /// Where the program that was there waits until `unadopt` puts it back.
 fn kept_path() -> PathBuf {
     let mut kept = shim_path().into_os_string();
@@ -497,6 +524,7 @@ pub fn adopt() -> Result<i32> {
     Tmux::ensure_installed()?;
     match journal::authority() {
         Authority::Authorized => {
+            only_writer()?;
             println!("already adopted — forge is the production writer");
             return Ok(0);
         }

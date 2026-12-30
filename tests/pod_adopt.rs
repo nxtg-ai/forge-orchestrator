@@ -1288,6 +1288,88 @@ fn a_session_with_another_name_and_another_tmux_stop_the_rollback() {
     }
 }
 
+/// cosmux is installed anew over the script of forge. Both could write the list of pods now, and cosmux
+/// asks nobody. So forge changes nothing, says how to go on with either, and both files stay.
+#[test]
+fn two_programs_never_write_the_store() {
+    if !tmux_available() {
+        eprintln!("SKIP: tmux unavailable");
+        return;
+    }
+    // One that writes the store as cosmux does, and one that can be started and not read.
+    for (tag, mode, had_own) in [("run", 0o755, true), ("unread", 0o111, false)] {
+        let w = World::new(&format!("two-{tag}"));
+        w.make_session_with_cosmux_hooks("solo", false);
+        if had_own {
+            w.put_own(OWN, 0o755);
+        }
+        assert_eq!(w.forge(&["adopt"]).0, 0);
+        let yaml = w.root.join("mypod.yaml");
+        std::fs::write(
+            &yaml,
+            "name: mypod\nroot: /tmp\nwindows:\n  - name: w\n    panes:\n      - command: cat\n",
+        )
+        .unwrap();
+        let pod = yaml.to_str().unwrap();
+        let (code, out, err) = w.forge(&["start", pod]);
+        assert_eq!(code, 0, "forge is the only one: {out}{err}");
+        let store = w.store_dir.join("state.json");
+        assert!(text_of(&store).contains("mypod"));
+
+        let cosmux = format!("#!/bin/sh\necho cosmux > '{}'\n", store.display());
+        w.put_own(&cosmux, mode);
+        let before = text_of(&store);
+        for args in [
+            &["start", pod, "--force"][..],
+            &["stop", "mypod"],
+            &["reload", pod],
+            &["adopt"],
+        ] {
+            let (code, out, err) = w.forge(args);
+            assert_ne!(code, 0, "{args:?}: {out}");
+            let ways = [
+                "nothing was changed",
+                "forge pod unadopt",
+                "forge pod adopt",
+            ];
+            assert!(ways.iter().all(|way| err.contains(way)), "{args:?}: {err}");
+            assert_eq!(err.contains("before-forge"), had_own, "{args:?}: {err}");
+            assert_eq!(err.contains("readable"), mode == 0o111, "{args:?}: {err}");
+        }
+        assert_eq!(text_of(&store), before);
+        let there = w.tmux(&["has-session", "-t", "=mypod"]);
+        assert!(there.status.success(), "a refused command ends nothing");
+        // `gc` writes only when it has something to drop.
+        w.tmux(&["new-session", "-d", "-s", "other"]);
+        w.tmux(&["kill-session", "-t", "=mypod"]);
+        let (code, out, _) = w.forge(&["gc"]);
+        assert_ne!(code, 0, "{out}");
+        assert!(!out.contains("dropped"), "{out}");
+        assert_eq!(text_of(&store), before);
+        if mode == 0o755 {
+            assert!(Command::new(&w.shim).status().unwrap().success());
+            assert_eq!(text_of(&store), "cosmux\n", "the other one writes");
+        }
+        assert_eq!(text_of(&w.shim), cosmux);
+        assert_eq!(had_own, w.kept().exists());
+
+        // On with forge, in the way it says.
+        std::fs::write(&store, before).unwrap();
+        w.put_own(&cosmux, 0o755);
+        let (code, out, err) = w.forge(&["unadopt"]);
+        assert_eq!(code, 0, "{out}{err}");
+        assert_eq!(text_of(&w.shim), cosmux);
+        if had_own {
+            std::fs::rename(w.kept(), w.root.join("old-cosmux")).unwrap();
+        }
+        assert_eq!(w.forge(&["adopt"]).0, 0);
+        assert_eq!(text_of(&w.kept()), cosmux);
+        let (code, out, err) = w.forge(&["gc"]);
+        assert!(code == 0 && out.contains("dropped 'mypod'"), "{out}{err}");
+        assert!(!text_of(&store).contains("mypod"));
+    }
+}
+
 /// `stop pl` must not end a session called `plain`.
 #[test]
 fn a_name_that_starts_another_ones_name_is_not_that_one() {

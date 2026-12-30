@@ -205,6 +205,7 @@ mod tests {
     /// is precisely the outcome it exists for, but the race itself is a test bug, fixed here.
     /// Shared with the journal tests, which redirect a different variable in the same process.
     use crate::pod::ENV_LOCK;
+    use crate::pod::adopt::SHIM_PATH_ENV;
 
     /// Redirect the store **and** the adoption journal for the duration of a test.
     ///
@@ -216,6 +217,7 @@ mod tests {
         _journal_dir: tempdir::TempDir,
         previous: Option<std::ffi::OsString>,
         previous_journal: Option<std::ffi::OsString>,
+        previous_shim: Option<std::ffi::OsString>,
         _lock: std::sync::MutexGuard<'static, ()>,
     }
 
@@ -273,6 +275,10 @@ mod tests {
                 std::env::set_var(super::super::journal::JOURNAL_DIR_ENV, journal_dir.path())
             };
 
+            // The place where the reader of these lines may have a cosmux of their own.
+            let previous_shim = std::env::var_os(SHIM_PATH_ENV);
+            unsafe { std::env::set_var(SHIM_PATH_ENV, journal_dir.path().join("cosmux")) };
+
             if adopted {
                 let mut journal = super::super::journal::Journal::new(
                     super::super::journal::TransitionState::Adopted,
@@ -290,6 +296,7 @@ mod tests {
                 _journal_dir: journal_dir,
                 previous,
                 previous_journal,
+                previous_shim,
                 _lock: lock,
             }
         }
@@ -306,6 +313,10 @@ mod tests {
                     std::env::set_var(super::super::journal::JOURNAL_DIR_ENV, value)
                 },
                 None => unsafe { std::env::remove_var(super::super::journal::JOURNAL_DIR_ENV) },
+            }
+            match &self.previous_shim {
+                Some(value) => unsafe { std::env::set_var(SHIM_PATH_ENV, value) },
+                None => unsafe { std::env::remove_var(SHIM_PATH_ENV) },
             }
         }
     }
@@ -424,6 +435,19 @@ mod tests {
         .unwrap();
         let error = save(&StateFile::default()).expect_err("a corrupt journal must freeze writes");
         assert!(error.to_string().contains("recovery"), "{error}");
+    }
+
+    #[test]
+    fn beside_another_program_nothing_is_written() {
+        // Every command asks before it acts. A program can come after that, so the write asks again.
+        let guard = StoreGuard::new("another");
+        save(&StateFile::default()).expect("forge is the only one");
+        std::fs::remove_file(state_path()).unwrap();
+        let there = guard._journal_dir.path().join("cosmux");
+        std::fs::write(&there, "#!/bin/sh\n").unwrap();
+        let error = save(&StateFile::default()).expect_err("cosmux can write it too");
+        assert!(error.to_string().contains("not forge's script"), "{error}");
+        assert!(!state_path().exists());
     }
 
     #[test]

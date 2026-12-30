@@ -13,6 +13,7 @@ use colored::Colorize;
 
 use crate::pod::config::{PodConfig, resolve_pod_path};
 use crate::pod::error::Result;
+use crate::pod::journal::no_other_writer;
 use crate::pod::state;
 use crate::pod::templates;
 use crate::pod::tmux::{PodSpawner, Tmux};
@@ -40,6 +41,7 @@ fn require_tmux() -> Result<()> {
 pub fn start(name: &str, force: bool, attach: bool) -> Result<i32> {
     require_tmux()?;
     let (pod, path) = load_pod(name)?;
+    no_other_writer()?;
 
     crate::pod::hooks::run_hooks(
         crate::pod::hooks::HookKind::BeforeStart,
@@ -76,6 +78,7 @@ pub fn start(name: &str, force: bool, attach: bool) -> Result<i32> {
 
 pub fn stop(name: &str) -> Result<i32> {
     require_tmux()?;
+    no_other_writer()?;
     Tmux::kill_session(name)?;
     state::record_stop(name)?;
     println!("{} pod '{name}' stopped", "✓".green());
@@ -158,6 +161,9 @@ pub fn gc() -> Result<i32> {
         .filter(|name| !Tmux::session_exists(name))
         .cloned()
         .collect();
+    if !stale.is_empty() {
+        no_other_writer()?;
+    }
     for name in &stale {
         store.pods.remove(name);
         println!("{} dropped '{name}' (session gone)", "-".dimmed());
