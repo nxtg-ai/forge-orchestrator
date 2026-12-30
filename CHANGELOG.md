@@ -12,6 +12,40 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 Generated from the conventional-commit subjects merged since the last release tag (`.github/scripts/changelog.py`); CI fails if this block drifts from them.
 
 <!-- changelog:generated unreleased -->
+<!-- changelog:end -->
+
+## [1.10.0] - 2026-12-30
+
+**You can now run `forge plan --generate` again in a project that has a plan.** It adds only what is new. Up to v1.9.1 it added every task a second time.
+
+**If you used `forge pod adopt` with v1.9.1 or older and have not undone it yet:** install this version first, then run `forge pod unadopt`. The old one deletes a `cosmux` of your own at `~/.local/bin/cosmux`.
+
+**New:**
+- **A second plan:** a new heading in SPEC.md becomes a new task. A task whose heading is still there stays, open or finished. When the heading names a file that its open task lacks, the task takes over the list from SPEC.md, and forge says which files it had before. A task that names those files and more keeps them all.
+- **`forge task files T-001 src/a.rs docs/`** names the files of a task that is there already, in place of those it had. Without files it shows them. You no longer have to write `locked_files` by hand.
+
+**Good to know about a second plan:**
+- A renamed heading is a new task. The old one stays open, and forge names it.
+- A SPEC.md without headings is one task. Its description is taken from SPEC.md at every plan, so a change you made to that text by hand goes.
+
+**What changes for scripts:**
+- **With the `openai` brain, a second `forge plan --generate` in a script adds nothing and ends with 1,** because forge cannot compare its tasks with yours. The same goes for new tasks in a plan that came from it. `--add` adds them all.
+- **The drift line of `forge doctor`** now reads `judged=1 completed=3 of 5 tasks`. It was `tasks=3/5`.
+- **MCP clients:** the answer of `forge_claim_task` now has a claim mark, and `forge_complete_task` takes it as the optional field `claim`. Agents read this in the descriptions of the tools. It is needed only for a task that was given back.
+- **Rust library:** `FileLock`, `ForgeState` and `DriftReport` have new public fields. Code that builds them by hand has to name these.
+
+**Fixed:**
+- **A `cosmux` of your own comes back.** When you ran `forge pod adopt` and then `forge pod unadopt`, the `cosmux` you had at `~/.local/bin/cosmux` was deleted. Now it waits as `cosmux.before-forge` and `unadopt` puts it back. While forge has the pods, do not install cosmux at that place again; run `forge pod unadopt` first.
+- **A late "done" no longer ends somebody else's claim.** After `forge sync --give-back`, forge refuses the report of the earlier agent. It cannot do so when forge itself runs the task again and the late report brings no claim mark, or when the task is finished already. An agent that lost its connection and its mark cannot finish a task that was given back before; give it back once more.
+- **`forge start` on a subscription ends with its last task.** It waited one to three minutes more.
+- **CHANGELOG.md stays whole** when `forge ship` or the dashboard is stopped in the middle of writing it.
+- **The drift report says how many tasks it judged,** also in `forge_check_drift` and `forge_get_health`.
+
+**Update every forge that works in the same project.** An older one does not look at the claim marks.
+
+**How to upgrade:** install 1.10.0, check that `forge --version` prints it, then restart your AI tool, so that it starts the new server.
+
+<!-- changelog:generated v1.10.0 -->
 ### Added
 - **task:** forge task files names the files of a task that is there (#196)
 
@@ -861,7 +895,8 @@ Forge 1.0 is the first release where you can type `forge init && forge plan --ge
 - Animated SVG banner for README
 - 51 tests (30 unit + 9 CLI + 12 MCP integration)
 
-[Unreleased]: https://github.com/nxtg-ai/forge-orchestrator/compare/v1.9.1...HEAD
+[Unreleased]: https://github.com/nxtg-ai/forge-orchestrator/compare/v1.10.0...HEAD
+[1.10.0]: https://github.com/nxtg-ai/forge-orchestrator/compare/v1.9.1...v1.10.0
 [1.9.1]: https://github.com/nxtg-ai/forge-orchestrator/compare/v1.9.0...v1.9.1
 [1.9.0]: https://github.com/nxtg-ai/forge-orchestrator/compare/v1.8.9...v1.9.0
 [1.8.9]: https://github.com/nxtg-ai/forge-orchestrator/compare/v1.8.8...v1.8.9

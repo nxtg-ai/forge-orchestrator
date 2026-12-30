@@ -24,7 +24,7 @@ export PATH="$HOME/.local/bin:$PATH"   # this shell only; new shells already hav
 forge init
 ```
 
-The installer installs Forge v1.9.1, the pinned release, not whichever release is newest. It puts `forge` in `~/.local/bin` (change it with `FORGE_INSTALL_DIR`) and adds that directory to your PATH with one guarded line in `~/.profile`, `~/.bashrc` and, if you have zsh, `~/.zshenv`. Set `FORGE_NO_MODIFY_PATH=1` to leave your shell files alone.
+This address gives the installer of the newest release, and that one installs exactly its own version. It puts `forge` in `~/.local/bin` (change it with `FORGE_INSTALL_DIR`) and adds that directory to your PATH with one guarded line in `~/.profile`, `~/.bashrc` and, if you have zsh, `~/.zshenv`. Set `FORGE_NO_MODIFY_PATH=1` to leave your shell files alone.
 
 If the `claude` CLI is on your PATH, the installer then adds forge's MCP tools to Claude Code, using only that CLI: it adds and refreshes the `nxtg-forge` marketplace (`nxtg-ai/forge-plugin`), updates `nxtg-forge@nxtg-forge` if you already have it, and installs the companion plugin `nxtg-forge-orchestrator@nxtg-forge`. It prints one line per change and changes no Claude configuration any other way. Without `claude`, or if a step fails, it prints the commands for you to run and still exits 0. Set `FORGE_NO_CLAUDE_PLUGIN=1` to skip it.
 
@@ -112,7 +112,8 @@ forge dashboard --pty
 
 ```bash
 forge init                     # Initialize Forge in a project
-forge plan --generate          # Generate task plan from spec
+forge plan --generate          # Generate task plan from spec; run again, it adds only what is new
+forge task files T-001 src/a.rs  # Name the files a task works on
 forge dashboard                # Live TUI dashboard
 forge dashboard --pty          # TUI with interactive agent panes (Stargate)
 forge run                      # Headless autonomous mode
@@ -244,9 +245,9 @@ File locking exists because I've watched teams lose days to conflicting edits.
 Each task lists the files it touches. Every way to start a task (`forge run`, `forge start`, the dashboard and a claim through the `forge_claim_task` MCP tool) checks those files and reserves them in one step, in `.forge/state.json`. While another task holds one of them, a run or the dashboard starts something else first and says once what the task waits for; `forge run --task` and an MCP claim are refused. 
 The files are free again when the agent has ended, not already when it reports the task as done. There are two exceptions. An agent in a terminal of `forge dashboard --pty` keeps running after its task, so there the files are free as soon as it signals that it is done, a moment before its prompt is back. And for a task claimed through MCP the report is all forge gets, so it frees them.
 
-- **Naming the files (new in v1.9.0):** put a line `Files: src/a.rs, src/b.rs` under a heading in SPEC.md before `forge plan --generate`. A folder counts for everything in it. Tasks that name no files run without this check; a run that starts several at once says which ones they are.
+- **Naming the files (new in v1.9.0):** put a line `Files: src/a.rs, src/b.rs` under a heading in SPEC.md before `forge plan --generate`. From v1.10.0 on this also works in a project that has a plan: the open task of that heading takes the files. Or name them for one task: `forge task files T-001 src/a.rs`. A folder counts for everything in it. Tasks that name no files run without this check; a run that starts several at once says which ones they are.
 - **When a forge ends or crashes:** what it had reserved is free for the next one, once an agent that outlived it has ended too, with the programs it left running (on Windows forge does not wait for them).
-- **A task claimed through MCP** stays claimed until it is finished or until you give it back with `forge sync --give-back <TASK>`. When nothing but such a claim keeps the remaining tasks from starting, a run stops after 10 minutes (`FORGE_CLAIM_WAIT_SECS` changes the time). When you gave a claim back and somebody else has the task, a late report of the first agent is refused. Forge cannot tell the two apart when the late one comes from a restarted client and is the same kind of agent, or names none.
+- **A task claimed through MCP** stays claimed until it is finished or until you give it back with `forge sync --give-back <TASK>`. When nothing but such a claim keeps the remaining tasks from starting, a run stops after 10 minutes (`FORGE_CLAIM_WAIT_SECS` changes the time). When you gave a claim back and somebody else has the task, a late report of the first agent is refused (from v1.10.0 on also when it is the same kind of agent: each claim has a mark that the agent sends back). Forge cannot refuse it when forge itself runs the task again and the late report brings no mark.
 - **What it does not do:** the lock governs starts, not edits. It does not stop a tool from writing a file its task did not name.
 - **Several forges in one project:** the step uses the file locks of the operating system. Where forge notices that a folder has none, it says so; then run one forge at a time. It cannot check this between two computers on one network drive, so use one computer at a time there. Forge up to v1.8.9 does not know this step, so update every forge that works in the same project.
 
