@@ -100,7 +100,7 @@ forge dashboard --pty
 |---------|-------------|
 | File locking | A task names the files it touches, and starts only when no other running task holds one of them, however it is started, in one project on one computer (up to v1.8.9: only MCP claims and `forge run --task` checked) |
 | Knowledge flywheel | Captures decisions, patterns, learnings across tools. Auto-classified and searchable. |
-| Plan generation | `forge plan --generate` decomposes specs into dependency-aware task graphs |
+| Plan generation | `forge plan --generate` makes a task from each heading of SPEC.md, with the text, the acceptance points and the order below it (up to v1.10.0, without an OpenAI account, only the heading and its files) |
 | Drift detection | Compares completed tasks against SPEC.md. The default brain compares their words and names the tasks that do not match (up to v1.8.9 only the `openai` brain gives a score) |
 | Task board | Dependency-tracked tasks, tool assignment, progress monitoring |
 | Multi-tool adapters | Claude Code (MCP stdio); Codex CLI and Antigravity CLI (`agy`) as task runners (filesystem). Codex CLI can also register the MCP server (see below) |
@@ -114,6 +114,7 @@ forge dashboard --pty
 forge init                     # Initialize Forge in a project
 forge plan --generate          # Generate task plan from spec; run again, it adds only what is new
 forge task files T-001 src/a.rs  # Name the files a task works on
+forge task text T-001          # Take the text that SPEC.md has now into the task
 forge dashboard                # Live TUI dashboard
 forge dashboard --pty          # TUI with interactive agent panes (Stargate)
 forge run                      # Headless autonomous mode
@@ -243,7 +244,7 @@ Up to v1.8.9 they ended with 0 in all three cases.
 File locking exists because I've watched teams lose days to conflicting edits.
 
 Each task lists the files it touches. Every way to start a task (`forge run`, `forge start`, the dashboard and a claim through the `forge_claim_task` MCP tool) checks those files and reserves them in one step, in `.forge/state.json`. While another task holds one of them, a run or the dashboard starts something else first and says once what the task waits for; `forge run --task` and an MCP claim are refused. 
-The files are free again when the agent has ended, not already when it reports the task as done. There are two exceptions. An agent in a terminal of `forge dashboard --pty` keeps running after its task, so there the files are free as soon as it signals that it is done, a moment before its prompt is back. And for a task claimed through MCP the report is all forge gets, so it frees them.
+The files are free again when the agent has ended, not already when it reports the task as done. An agent in a terminal of `forge dashboard --pty` keeps running after its task, so there the files are free when its prompt is back (up to v1.10.0 as soon as it signalled that it was done). There is one exception: for a task claimed through MCP the report is all forge gets, so it frees them.
 
 - **Naming the files (new in v1.9.0):** put a line `Files: src/a.rs, src/b.rs` under a heading in SPEC.md before `forge plan --generate`. From v1.10.0 on this also works in a project that has a plan: the open task of that heading takes the files. Or name them for one task: `forge task files T-001 src/a.rs`. A folder counts for everything in it. Tasks that name no files run without this check; a run that starts several at once says which ones they are.
 - **When a forge ends or crashes:** what it had reserved is free for the next one, once an agent that outlived it has ended too, with the programs it left running (on Windows forge does not wait for them).
