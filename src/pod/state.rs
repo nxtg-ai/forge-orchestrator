@@ -123,6 +123,7 @@ pub fn save(state: &StateFile) -> Result<()> {
     let dir = state_dir();
     let path = dir.join("state.json");
     assert_write_allowed(&path);
+    super::alone::mark_a_new_list()?;
     std::fs::create_dir_all(&dir)?;
     let raw = serde_json::to_string_pretty(state)
         .map_err(|e| PodError::Other(anyhow::anyhow!("state.json serialize: {e}")))?;
@@ -412,7 +413,11 @@ mod tests {
     fn a_store_write_is_refused_until_the_journal_says_adopted() {
         // Phase A: cosmux is the sole production writer. forge must refuse at the choke point, and
         // the refusal must name the remedy rather than failing opaquely.
-        let _guard = StoreGuard::unadopted("refusal");
+        let guard = StoreGuard::unadopted("refusal");
+        let there = guard._journal_dir.path().join("cosmux");
+        std::fs::write(&there, "#!/bin/sh\n").unwrap();
+        let runs = std::os::unix::fs::PermissionsExt::from_mode(0o755);
+        std::fs::set_permissions(&there, runs).unwrap();
         let error = save(&StateFile::default()).expect_err("unadopted forge must not write");
         let message = error.to_string();
         assert!(message.contains("not adopted"), "{message}");

@@ -208,6 +208,24 @@ impl Tmux {
     }
 }
 
+impl Tmux {
+    /// The windows of a session with their number of panes, in order.
+    pub fn windows(session: &str) -> Result<Vec<(String, usize)>> {
+        let out = Self::run(&[
+            "list-windows",
+            "-t",
+            &Self::session_target(session)?,
+            "-F",
+            "#{window_panes} #{window_name}",
+        ])?;
+        let out = String::from_utf8_lossy(&out.stdout);
+        let windows = out.lines().filter_map(|line| line.split_once(' '));
+        Ok(windows
+            .filter_map(|(panes, name)| Some((name.to_string(), panes.parse().ok()?)))
+            .collect())
+    }
+}
+
 /// One tmux invocation, as arguments. The unit of the pure spawn plan.
 pub type TmuxArgs = Vec<String>;
 

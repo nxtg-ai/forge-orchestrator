@@ -21,6 +21,12 @@ fn tmux_available() -> bool {
         .unwrap_or(false)
 }
 
+fn path_without_cosmux() -> std::ffi::OsString {
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let dirs = std::env::split_paths(&path).filter(|dir| !dir.join("cosmux").exists());
+    std::env::join_paths(dirs).unwrap()
+}
+
 /// A self-contained adoption world: private tmux socket + temp journal/store/shim, all cleaned up.
 struct World {
     socket: String,
@@ -77,6 +83,9 @@ impl World {
             .env("FORGE_POD_JOURNAL_DIR", &self.journal_dir)
             .env("FORGE_POD_STATE_DIR", &self.store_dir)
             .env("FORGE_POD_SHIM_PATH", &self.shim)
+            // Whoever runs these tests can have a cosmux of their own.
+            .env("HOME", self.root.join("home"))
+            .env("PATH", path_without_cosmux())
             .env("NO_COLOR", "1");
         for (k, v) in extra {
             cmd.env(k, v);
@@ -1368,6 +1377,236 @@ fn two_programs_never_write_the_store() {
         assert!(code == 0 && out.contains("dropped 'mypod'"), "{out}{err}");
         assert!(!text_of(&store).contains("mypod"));
     }
+}
+
+impl World {
+    /// A pod of one window with two panes. When a pane ends it comes back, and says so in a file.
+    fn pod_file(&self) -> PathBuf {
+        let file = self.root.join("mypod.yaml");
+        let text = format!(
+            "name: mypod\nroot: {root}\nbefore_start:\n  - echo before >> {root}/ran\nwindows:\n  - name: w\n    \
+             panes:\n      - command: cat\n      - command: cat\non_pane_dead:\n  - echo back >> {root}/ran\n",
+            root = self.root.display()
+        );
+        std::fs::write(&file, text).unwrap();
+        file
+    }
+
+    fn ran(&self) -> String {
+        std::fs::read_to_string(self.root.join("ran")).unwrap_or_default()
+    }
+
+    fn list(&self) -> String {
+        std::fs::read_to_string(self.store_dir.join("state.json")).unwrap_or_default()
+    }
+
+    fn runs(&self) -> bool {
+        self.tmux(&["has-session", "-t", "=mypod"]).status.success()
+    }
+}
+
+/// No cosmux on this computer, and no adoption: forge is the only one that writes the list, so every
+/// command works. Up to v1.10.0 the first `start` ended with an error.
+#[test]
+fn without_cosmux_no_adoption_is_needed() {
+    if !tmux_available() {
+        eprintln!("SKIP: tmux unavailable");
+        return;
+    }
+    let w = World::new("alone");
+    let pod = w.pod_file();
+    let pod = pod.to_str().unwrap();
+    let works = |args: &[&str]| {
+        let (code, out, err) = w.forge(args);
+        assert_eq!(code, 0, "{args:?}: {out}{err}");
+        out
+    };
+    works(&["start", pod]);
+    assert!(w.runs() && w.list().contains("mypod"));
+    assert!(works(&["ps"]).contains("mypod"));
+    let (code, _, err) = w.forge(&["start", pod]);
+    assert!(
+        code != 0 && err.contains("--force"),
+        "it runs already: {err}"
+    );
+
+    // A pane dies: it comes back, and the list is as it was.
+    let list = w.list();
+    let panes = || {
+        let out = w.tmux(&[
+            "list-panes",
+            "-t",
+            "=mypod:",
+            "-F",
+            "#{pane_dead} #{pane_pid}",
+        ]);
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let before = panes();
+    let pid = before.lines().nth(1).unwrap().split_once(' ').unwrap().1;
+    Command::new("kill").args(["-9", pid]).status().unwrap();
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while !w.ran().contains("back") && std::time::Instant::now() < end {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    let after = panes();
+    assert!(w.ran().contains("back"), "{after}");
+    assert!(after.lines().all(|pane| pane.starts_with("0 ")), "{after}");
+    assert!(
+        !after.contains(pid) && after.lines().count() == 2,
+        "{after}"
+    );
+    assert_eq!(w.list(), list);
+
+    works(&["reload", pod]);
+    assert!(w.runs() && w.list().contains("mypod"));
+    w.tmux(&["kill-session", "-t", "=mypod"]);
+    assert!(works(&["gc"]).contains("dropped 'mypod'"));
+    works(&["start", pod]);
+    works(&["stop", "mypod"]);
+    assert!(!w.runs() && !w.list().contains("mypod"));
+    assert!(!w.journal_exists(), "no adoption came about");
+
+    // An adoption and its way back leave it as it was: the list is still forge's own.
+    works(&["adopt"]);
+    works(&["start", pod]);
+    // A copy of forge's script is no cosmux: it calls forge.
+    let copy = w.root.join("home/bin/cosmux");
+    std::fs::create_dir_all(copy.parent().unwrap()).unwrap();
+    std::fs::copy(&w.shim, copy).unwrap();
+    works(&["unadopt"]);
+    works(&["stop", "mypod"]);
+
+    // Begun during an adoption.
+    let w = World::new("alone-adopted");
+    let pod = w.pod_file();
+    let pod = pod.to_str().unwrap();
+    for args in [
+        &["adopt"][..],
+        &["start", pod],
+        &["unadopt"],
+        &["reload", pod],
+    ] {
+        let (code, out, err) = w.forge(args);
+        assert_eq!(code, 0, "{args:?}: {out}{err}");
+    }
+}
+
+/// Whatever speaks for a cosmux stops forge before it touches anything, and the message says what it is.
+#[test]
+fn beside_a_cosmux_forge_does_nothing_without_an_adoption() {
+    if !tmux_available() {
+        eprintln!("SKIP: tmux unavailable");
+        return;
+    }
+    use std::os::unix::fs::PermissionsExt;
+    let program = |path: PathBuf, text: &str, mode: u32| {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, text).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+        path.display().to_string()
+    };
+    for tag in ["path", "home", "unread", "hook", "list", "later"] {
+        let w = World::new(&format!("beside-{tag}"));
+        let pod = w.pod_file();
+        let pod = pod.to_str().unwrap();
+        let mut path = path_without_cosmux();
+        if tag == "later" {
+            assert_eq!(w.forge(&["start", pod]).0, 0);
+        } else {
+            // One that a forge up to v1.10.0 started: it runs, and no list has it.
+            w.tmux(&["new-session", "-d", "-s", "mypod"]);
+        }
+        let why = match tag {
+            "path" => {
+                let dir = w.root.join("opt");
+                path = std::env::join_paths(std::env::split_paths(&path).chain([dir.clone()]))
+                    .unwrap();
+                program(dir.join("cosmux"), OWN, 0o755)
+            }
+            "unread" => program(w.root.join("home/.cargo/bin/cosmux"), OWN, 0o111),
+            "hook" => {
+                w.make_session_with_cosmux_hooks("other", false);
+                "'other' calls cosmux".into()
+            }
+            "list" => {
+                std::fs::write(w.store_dir.join("state.json"), "{\"pods\": {}}").unwrap();
+                "did not begin the list".into()
+            }
+            _ => program(w.root.join("home/bin/cosmux"), OWN, 0o755),
+        };
+        let path = path.to_str().unwrap();
+        let (list, ran) = (w.list(), w.ran());
+        for args in [
+            &["start", pod, "--force"][..],
+            &["stop", "mypod"],
+            &["reload", pod],
+        ] {
+            let (code, out, err) = w.forge_env(args, &[("PATH", path)]);
+            assert_ne!(code, 0, "{tag} {args:?}: {out}");
+            assert!(err.contains(&why), "{tag} {args:?}: {err}");
+            assert!(err.contains("forge pod adopt"), "{tag} {args:?}: {err}");
+        }
+        assert!(w.runs(), "{tag}: a refused command ends nothing");
+        assert_eq!((w.list(), w.ran()), (list, ran), "{tag}");
+        assert_eq!(w.forge_env(&["ps"], &[("PATH", path)]).0, 0);
+
+        // The way it says.
+        let (code, out, err) = w.forge_env(&["adopt"], &[("PATH", path)]);
+        assert_eq!(code, 0, "{tag}: {out}{err}");
+        let (code, out, err) = w.forge_env(&["stop", "mypod"], &[("PATH", path)]);
+        assert_eq!(code, 0, "{tag}: {out}{err}");
+    }
+
+    // A tmux that does not answer can have such a session.
+    let w = World::new("beside-silent");
+    let bin = w.root.join("opt");
+    let silent = "#!/bin/sh\ncase \"$*\" in *-V*) exit 0 ;; esac\necho 'server exited unexpectedly' >&2\nexit 1\n";
+    program(bin.join("tmux"), silent, 0o755);
+    let path = std::env::join_paths([bin, "/usr/bin".into(), "/bin".into()]).unwrap();
+    let (code, _, err) = w.forge_env(&["stop", "mypod"], &[("PATH", path.to_str().unwrap())]);
+    assert!(code != 0 && err.contains("tmux does not say"), "{err}");
+}
+
+/// v1.10.0 started a pod, could not write it down, and ended with an error. The pod runs on.
+#[test]
+fn a_pod_that_runs_and_is_on_no_list_is_taken_up() {
+    if !tmux_available() {
+        eprintln!("SKIP: tmux unavailable");
+        return;
+    }
+    let w = World::new("unlisted");
+    let pod = w.pod_file();
+    let pod = pod.to_str().unwrap();
+    let forget = || std::fs::remove_file(w.store_dir.join("state.json")).unwrap();
+    let pids = || {
+        w.tmux(&["list-panes", "-t", "=mypod:", "-F", "#{pane_pid}"])
+            .stdout
+    };
+    assert_eq!(w.forge(&["start", pod]).0, 0);
+    forget();
+    let (before, ran) = (pids(), w.ran());
+    let (code, out, err) = w.forge(&["start", pod]);
+    assert!(code == 0 && out.contains("runs already"), "{out}{err}");
+    assert!(w.list().contains("mypod"));
+    assert_eq!(
+        (pids(), w.ran()),
+        (before.clone(), ran),
+        "nothing was started again"
+    );
+
+    forget();
+    assert_eq!(w.forge(&["reload", pod]).0, 0);
+    assert!(w.list().contains("mypod") && pids() != before);
+    forget();
+    assert_eq!(w.forge(&["stop", "mypod"]).0, 0);
+    assert!(!w.runs());
+
+    // A session of another kind has the name.
+    w.tmux(&["new-session", "-d", "-s", "mypod", "-n", "mine"]);
+    let (code, _, err) = w.forge(&["start", pod]);
+    assert!(code != 0 && err.contains("--force"), "{err}");
+    assert!(!w.list().contains("mypod"));
 }
 
 /// `stop pl` must not end a session called `plain`.
