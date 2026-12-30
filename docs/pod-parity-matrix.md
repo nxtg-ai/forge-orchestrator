@@ -110,7 +110,9 @@ constrained not to touch.
 | `scripts/forge-pod-unadopt.sh` | — | 0 ok · 1 error | Standalone rollback: `flock` + `rm` + `tmux`, no forge binary. Same lock as the binary. |
 
 Authority is the transition journal (`~/.local/state/forge/pod-adoption.json`, schema v1) — until it
-reads terminal `adopted`, every forge pod-store write is refused and cosmux is the sole writer. See
+reads terminal `adopted`, every forge pod-store write is refused and cosmux is the sole writer. After it,
+forge is, as long as its script stands at `~/.local/bin/cosmux`: when another program stands there, such as
+cosmux installed anew, forge refuses to start, stop, reload or drop a pod and says how to go on. See
 `src/pod/journal.rs` and `src/pod/adopt.rs`.
 
 **Verified by** `tests/pod_adopt.rs` (6 cases against a private tmux socket): full adopt rebinds

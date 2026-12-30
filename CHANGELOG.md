@@ -13,6 +13,7 @@ Generated from the conventional-commit subjects merged since the last release ta
 
 <!-- changelog:generated unreleased -->
 ### Fixed
+- **pod:** forge leaves the list of pods alone when another cosmux can write it (#208)
 - **dashboard:** files stay reserved until the agent in the terminal has stopped (#202)
 - **install:** install v1.10.0 by default (#206)
 <!-- changelog:end -->
