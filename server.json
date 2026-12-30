@@ -7,12 +7,12 @@
     "url": "https://github.com/nxtg-ai/forge-orchestrator",
     "source": "github"
   },
-  "version": "1.9.1",
+  "version": "1.10.0",
   "packages": [
     {
       "registryType": "mcpb",
-      "identifier": "https://github.com/nxtg-ai/forge-orchestrator/releases/download/v1.9.1/forge-mcp-server-linux-x86_64.tar.gz",
-      "fileSha256": "cdef606887dde09c616c510f457b88658471e9d7c4c9d38a9b508c8b48d2f511",
+      "identifier": "https://github.com/nxtg-ai/forge-orchestrator/releases/download/v1.10.0/forge-mcp-server-linux-x86_64.tar.gz",
+      "fileSha256": "c2087dec5e8f5f7858c80e805b154bfab552996185bab095a710f037db05bd73",
       "transport": {
         "type": "stdio",
         "command": "forge",
@@ -23,8 +23,8 @@
     },
     {
       "registryType": "mcpb",
-      "identifier": "https://github.com/nxtg-ai/forge-orchestrator/releases/download/v1.9.1/forge-mcp-server-macos-aarch64.tar.gz",
-      "fileSha256": "b34795e1ffdd7eb99dcd6d591a922ea7584dbef3cce3a1e6ffa0629cdca4bf0d",
+      "identifier": "https://github.com/nxtg-ai/forge-orchestrator/releases/download/v1.10.0/forge-mcp-server-macos-aarch64.tar.gz",
+      "fileSha256": "8cfd923484993a56e35888a2577decad27a76fa53d33e5731a126a944cc846b4",
       "transport": {
         "type": "stdio",
         "command": "forge",
@@ -35,8 +35,8 @@
     },
     {
       "registryType": "mcpb",
-      "identifier": "https://github.com/nxtg-ai/forge-orchestrator/releases/download/v1.9.1/forge-mcp-server-windows-x86_64.zip",
-      "fileSha256": "91aa3aef07efe23ea5e782155133028aff0a1a3430572f7ef71523a17ba7fbb7",
+      "identifier": "https://github.com/nxtg-ai/forge-orchestrator/releases/download/v1.10.0/forge-mcp-server-windows-x86_64.zip",
+      "fileSha256": "980abe6bcc3dd76af0c583acad29e412d47081400a2a1e7c8c883384d5b0b37d",
       "transport": {
         "type": "stdio",
         "command": "forge",
