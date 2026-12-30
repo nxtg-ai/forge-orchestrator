@@ -39,8 +39,8 @@ use std::path::{Path, PathBuf};
 use super::config::expand_path;
 use super::error::{PodError, Result};
 use super::journal::{self, Authority, CommitOutcome, StepState, TransitionState};
-use super::tmux::{SessionHook, Tmux, current_exe, forge_hook};
-use crate::core::whole_file::write_unless_changed;
+use super::tmux::{SessionHook, Tmux, current_exe, forge_hook, hook_log};
+use crate::core::whole_file::{write_atomic, write_unless_changed};
 
 /// Redirects the installed shim path. Test isolation only — unset in production.
 pub const SHIM_PATH_ENV: &str = "FORGE_POD_SHIM_PATH";
@@ -548,6 +548,12 @@ pub fn adopt() -> Result<i32> {
     // Preflight, THEN write `adopting` before any surface mutation.
     adopt_preflight(cosmux_processes_present(), mid_respawn_panes_present()?)?;
     journal::with_lock(|lock| lock.write(&journal::Journal::new(TransitionState::Adopting)))?;
+    let record = tmux_record_path();
+    assert_shim_write_allowed_journal(&record);
+    match Tmux::ask()?.socket {
+        Some(socket) => write_atomic(&record, format!("{socket}\n").as_bytes())?,
+        None => remove_if_there(&record)?,
+    }
 
     drive_adopt_steps()
 }
@@ -759,6 +765,59 @@ pub fn abort() -> Result<i32> {
     repair()
 }
 
+/// The socket of the tmux whose sessions were adopted. A forge up to v1.10.0 wrote none.
+fn tmux_record_path() -> PathBuf {
+    journal::journal_dir().join("pod-adoption.tmux")
+}
+
+/// The sessions of the backup that have ended since the adoption. With a session its hooks are gone, so
+/// there is nothing to put back. An error when tmux cannot say it, when this is another tmux than the
+/// adopted one, and when the session only has another name now: its hooks would still call forge.
+fn ended(restores: &[HookRestore]) -> Result<Vec<String>> {
+    let now = Tmux::ask()?;
+    let adopted = match std::fs::read_to_string(tmux_record_path()) {
+        Ok(socket) => Some(socket.trim_end().to_string()),
+        Err(e) if e.kind() == ErrorKind::NotFound => None,
+        Err(e) => return Err(e.into()),
+    };
+    let socket = now.socket.unwrap_or_else(|| "its socket".into());
+    if let Some(adopted) = adopted.filter(|adopted| *adopted != socket) {
+        return Err(PodError::Other(anyhow::anyhow!(
+            "the sessions were adopted in the tmux on {adopted}, and this is the one on {socket}. Run the \
+             command where the other one answers, for example with the same TMUX_TMPDIR."
+        )));
+    }
+    let mut gone: Vec<String> = Vec::new();
+    for restore in restores {
+        if !now.sessions.contains(&restore.session) && !gone.contains(&restore.session) {
+            gone.push(restore.session.clone());
+        }
+    }
+    let known = |name: &String| restores.iter().any(|restore| restore.session == *name);
+    for name in now.sessions.iter().filter(|name| !known(name)) {
+        for kind in SessionHook::ALL {
+            let hook = Tmux::show_hook(name, kind)?.unwrap_or_default();
+            let old = gone.iter().find(|old| hook.contains(&hook_log(old)));
+            if let Some(old) = old.filter(|_| classify_hook(Some(&hook)) == HookOwner::Forge) {
+                return Err(PodError::Other(anyhow::anyhow!(
+                    "the session '{name}' was called '{old}' at the adoption, and its hooks still call \
+                     forge. Give it the old name for a moment (`tmux rename-session`), then run this again."
+                )));
+            }
+        }
+    }
+    for name in &gone {
+        println!("→ the session '{name}' has ended since, so it has no hook to put back");
+    }
+    if !gone.is_empty() && now.sessions.is_empty() {
+        println!(
+            "! asked was the tmux on {socket}, which has no session any more. If you have sessions in \
+             another one, end them and start them again: their hooks still call forge."
+        );
+    }
+    Ok(gone)
+}
+
 /// Restore hooks from the backup, remove the shim, remove the backup, remove the journal — the
 /// shared teardown for unadopt / --abort / --repair. Restores are verified before the journal is
 /// removed, so a failed restore leaves the journal in place to retry rather than declaring success.
@@ -775,7 +834,9 @@ fn rollback_surfaces() -> Result<()> {
         lock.write(&journal)
     })?;
 
-    let restores = read_hook_backup()?;
+    let mut restores = read_hook_backup()?;
+    let gone = ended(&restores)?;
+    restores.retain(|restore| !gone.contains(&restore.session));
     for restore in &restores {
         let Some(kind) = hook_name_to_kind(&restore.hook) else {
             continue;
@@ -802,6 +863,7 @@ fn rollback_surfaces() -> Result<()> {
 
     journal::with_lock(|_| remove_shim())?;
     remove_hook_backup()?;
+    remove_if_there(&tmux_record_path())?;
     // Journal removal is last: while it exists, authority stays frozen; once gone, `unadopted`.
     journal::with_lock(|lock| lock.remove())?;
     Ok(())

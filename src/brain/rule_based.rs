@@ -1,4 +1,5 @@
 use super::drift::{stem, words};
+use super::spec;
 use super::{DriftScore, ForgeBrain, KnowledgeCategory};
 use crate::core::task::{AgentType, Task};
 
@@ -218,79 +219,61 @@ impl ForgeBrain for RuleBasedBrain {
         // Check if codebase inventory is present
         let inventory_files = extract_inventory_files(spec);
 
-        // Simple heuristic: split spec by markdown headers into tasks
+        // One task for each heading of the spec.
+        let sections = spec::sections(spec);
+        let waits = spec::order(&sections)?;
+        let id = |i: usize| format!("T-{:03}", start_id as usize + i);
         let mut tasks: Vec<Task> = Vec::new();
-        let mut task_num = start_id;
-        // Whether the lines read now belong to the last task.
-        let mut in_task = false;
-
-        for line in spec.lines() {
-            if in_task
-                && let Some(names) = files_line(line)
-                && let Some(task) = tasks.last_mut()
-            {
-                for name in names {
-                    // `\\` separates folders too, wherever this project is opened.
-                    crate::core::file_name::stays_below(&name.replace('\\', "/"))
-                        .map_err(|e| anyhow::anyhow!("Files line of \"{}\": {e}", task.title))?;
-                    task.locked_files.push(name.to_string());
-                }
-            }
-            if let Some(header) = line.strip_prefix("## ") {
-                let title = header.trim();
-                in_task = true;
-
-                // Skip inventory section headers
-                if title == "Source Files" || title == "Test Files" {
-                    in_task = false;
-                    continue;
-                }
-
-                // If we have an inventory, check if this feature already exists
-                if !inventory_files.is_empty() {
-                    let title_lower = title.to_lowercase().replace([' ', '-'], "_");
-                    let already_exists = inventory_files.iter().any(|f| {
-                        let f_lower = f.to_lowercase();
-                        // Check if any source file name matches the heading
-                        f_lower.contains(&title_lower)
-                            || title_lower
-                                .split('_')
-                                .any(|word| word.len() > 3 && f_lower.contains(word))
-                    });
-                    if already_exists {
-                        // Create a review task instead of implement
-                        let id = format!("T-{task_num:03}");
-                        let desc = format!("Review existing implementation of: {title}");
-                        let mut task = Task::new(&id, title, &desc);
-                        task.task_type = Some("review".into());
-                        tasks.push(task);
-                        task_num += 1;
-                        continue;
-                    }
-                }
-
-                let id = format!("T-{task_num:03}");
+        for (i, section) in sections.into_iter().enumerate() {
+            let title = section.title;
+            // If we have an inventory, check if this feature already exists
+            let title_lower = title.to_lowercase().replace([' ', '-'], "_");
+            let already_exists = inventory_files.iter().any(|f| {
+                let f_lower = f.to_lowercase();
+                // Check if any source file name matches the heading
+                f_lower.contains(&title_lower)
+                    || title_lower
+                        .split('_')
+                        .any(|word| word.len() > 3 && f_lower.contains(word))
+            });
+            let (desc, task_type) = if already_exists {
+                // Create a review task instead of implement
+                let desc = format!("Review existing implementation of: {title}");
+                (desc, Some("review".into()))
+            } else {
                 let desc = format!("Implement: {title}");
-                let mut task = Task::new(&id, title, &desc);
-                task.task_type = classify_task_type(title, &desc);
-                tasks.push(task);
-                task_num += 1;
+                let task_type = classify_task_type(&title, &desc);
+                (desc, task_type)
+            };
+            let mut task = Task::new(id(i), &title, desc);
+            task.task_type = task_type;
+            for name in section.files {
+                // `\\` separates folders too, wherever this project is opened.
+                crate::core::file_name::stays_below(&name.replace('\\', "/"))
+                    .map_err(|e| anyhow::anyhow!("Files line of \"{title}\": {e}"))?;
+                task.locked_files.push(name);
             }
+            task.depends_on = waits[i].iter().map(|i| id(*i)).collect();
+            task.acceptance_criteria = section.points;
+            task.spec_text = section.text;
+            tasks.push(task);
         }
 
         // If no headers found, create a single task
         if tasks.is_empty() {
-            tasks.push(Task::new(
-                format!("T-{start_id:03}"),
+            let mut task = Task::new(
+                id(0),
                 "Implement specification",
                 // Without the list of source files, which changes while the spec does not.
-                spec.split("\n\n---\n\nEXISTING CODEBASE INVENTORY:")
+                spec.split(spec::AFTER_SPEC)
                     .next()
                     .unwrap_or_default()
                     .chars()
                     .take(500)
                     .collect::<String>(),
-            ));
+            );
+            task.spec_text = spec::whole(spec);
+            tasks.push(task);
         }
 
         Ok(tasks)
@@ -373,22 +356,6 @@ impl ForgeBrain for RuleBasedBrain {
 
         Ok(KnowledgeCategory::Unknown)
     }
-}
-
-/// The names in a line `Files: src/a.rs, src/b.rs` of a spec, also as a list entry or in bold.
-fn files_line(line: &str) -> Option<Vec<&str>> {
-    let line = line.trim_start_matches([' ', '-', '*']);
-    let (label, names) = line.split_once(':')?;
-    if !label.trim_end_matches('*').eq_ignore_ascii_case("files") {
-        return None;
-    }
-    Some(file_names(names.trim_start_matches('*')))
-}
-
-/// The names in `src/a.rs, src/b.rs`, as a person writes them in a spec or behind `forge task files`.
-pub(crate) fn file_names(names: &str) -> Vec<&str> {
-    let names = names.split(',').map(|name| name.trim().trim_matches('`'));
-    names.filter(|name| !name.is_empty()).collect()
 }
 
 /// Extract file paths from codebase inventory section if present.

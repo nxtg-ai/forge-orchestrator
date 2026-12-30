@@ -4,6 +4,7 @@ use crate::brain::ForgeBrain;
 use crate::brain::openai::OpenAIBrain;
 use crate::brain::project_env::openai_key;
 use crate::brain::rule_based::RuleBasedBrain;
+use crate::brain::spec::{circle, is_order};
 use crate::core::event::{EventLogger, EventType, ForgeEvent};
 use crate::core::file_name::project_file;
 use crate::core::finding::{FindingManager, FindingSeverity, FindingType};
@@ -132,6 +133,15 @@ fn generate_plan(
             ),
         );
     }
+
+    // Texts that are no spec can say "Depends on:" about anything.
+    let spec_content = match source_label.as_str() {
+        PROJECT_CONTEXT => {
+            let lines = spec_content.lines().filter(|line| !is_order(line));
+            lines.collect::<Vec<_>>().join("\n")
+        }
+        _ => spec_content,
+    };
 
     // Combine spec + inventory for the brain
     let brain_input = if inventory.is_empty() {
@@ -370,6 +380,97 @@ fn may_add(existing: &[Task], why: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// `forge task text <tasks> [--keep]`: the text of the spec goes into tasks that are there, or they keep
+/// their own words.
+pub fn task_text(
+    project_root: &Path,
+    ids: &[String],
+    keep: bool,
+    spec_path: Option<String>,
+) -> anyhow::Result<()> {
+    let forge_dir = project_root.join(".forge");
+    if !forge_dir.exists() {
+        anyhow::bail!("Forge is not initialized. Run `forge init` first.");
+    }
+    let (spec, label) = resolve_plan_input(project_root, spec_path)?;
+    anyhow::ensure!(
+        label != PROJECT_CONTEXT,
+        "there is no SPEC.md, so there is no text to take over"
+    );
+    let state_mgr = StateManager::new(&forge_dir);
+    let task_mgr = TaskManager::new(&forge_dir);
+    for id in ids {
+        let existing = task_mgr.list_tasks()?;
+        let next = task_mgr.next_task_number()?;
+        let wanted = RuleBasedBrain.decompose_plan(&spec, &[], next)?;
+        let again = plan_again::compare(&existing, wanted, next, true);
+        anyhow::ensure!(
+            existing.iter().any(|t| t.id == *id),
+            "there is no task {}",
+            shown(id)
+        );
+        let Some((_, now)) = again.pairs.iter().find(|(of, _)| of == id) else {
+            anyhow::bail!("no heading of {label} belongs to {id}, so there is no text for it");
+        };
+        let missing = now
+            .depends_on
+            .iter()
+            .find_map(|d| again.new.iter().find(|t| t.id == *d));
+        if let Some(first) = missing.filter(|_| !keep) {
+            anyhow::bail!(
+                "{id} comes after \"{}\", which has no task yet. Run `forge plan --generate` first",
+                first.title
+            );
+        }
+        let mut gone = None;
+        state_mgr.text_of(id, keep, |task| {
+            if keep {
+                return Ok(plan_again::keep_words(task, now));
+            }
+            gone = plan_again::take_text(task, now);
+            never_starts(&existing, task)?;
+            Ok(gone.is_some())
+        })?;
+        match (keep, gone) {
+            (true, _) => println!("  {} {id} keeps its own words", "✓".green()),
+            (false, None) => println!("  {} {id} has this text already", "→".cyan()),
+            (false, Some(gone)) => {
+                println!("  {} {id} has the text of {label} now", "✓".green());
+                if !gone.is_empty() {
+                    println!("    Before:");
+                }
+                for line in gone {
+                    println!("    | {}", shown(&line));
+                }
+            }
+        }
+    }
+    if !keep {
+        write_plan(&state_mgr.load()?.project_name, &task_mgr, &forge_dir)?;
+    }
+    Ok(())
+}
+
+/// An error when `changed` would wait for itself, through the tasks it waits for.
+fn never_starts(existing: &[Task], changed: &Task) -> anyhow::Result<()> {
+    let at = |id: &str| existing.iter().position(|t| t.id == id);
+    let waits = |i: usize| {
+        let task = match existing[i].id == changed.id {
+            true => changed,
+            false => &existing[i],
+        };
+        task.depends_on.iter().filter_map(|id| at(id)).collect()
+    };
+    if let Some(circle) = circle(existing.len(), waits) {
+        let ids: Vec<&str> = circle.iter().map(|i| existing[*i].id.as_str()).collect();
+        anyhow::bail!(
+            "nothing was changed: {}, so none of them could ever start",
+            ids.join(" would wait for ")
+        );
+    }
+    Ok(())
+}
+
 /// Gives open tasks the files and the text that the spec has for them now. Nothing else of the task is
 /// written, and it is looked at again: it can have changed since it was compared. One that somebody works
 /// on stays as it is. Returns whether any task changed.
@@ -387,8 +488,9 @@ fn take_over(state_mgr: &StateManager, changed: &[Change]) -> anyhow::Result<boo
             {
                 before = Some(std::mem::replace(&mut now.locked_files, files.clone()));
             }
-            if let Some(text) = text {
+            if let Some((text, whole)) = text {
                 now.description = text.clone();
+                now.spec_text = whole.clone();
             }
             before.is_some() || text.is_some()
         })?;
@@ -436,6 +538,37 @@ fn say_what_is_there(again: &Again, source_label: &str) {
             "  {} No longer in {source_label}, left as they are: {}",
             "!".yellow(),
             again.gone.join(", ")
+        );
+    }
+    let take = |ids: &[String]| {
+        let ids = ids.join(" ");
+        format!(
+            "Take it over: `forge task text {ids}`. Or leave the task as it is: `forge task text {ids} --keep`"
+        )
+    };
+    if !again.other_text.is_empty() {
+        println!(
+            "  {} {source_label} has another text now for {}. {}",
+            "!".yellow(),
+            again.other_text.join(", "),
+            take(&again.other_text)
+        );
+    }
+    if !again.no_text.is_empty() {
+        println!(
+            "  {} {source_label} has a text that is not in the task yet, for {}. {}",
+            "!".yellow(),
+            again.no_text.join(", "),
+            take(&again.no_text)
+        );
+    }
+    if !again.finished_text.is_empty() {
+        println!(
+            "  {} {source_label} has another text now for {}, and that work is finished. Give new work a \
+             heading of its own; `forge task text {} --keep` ends this line",
+            "→".cyan(),
+            again.finished_text.join(", "),
+            again.finished_text.join(" ")
         );
     }
 }
@@ -597,6 +730,9 @@ fn generate_plan_markdown(project_name: &str, tasks: &[crate::core::task::Task])
             "### {}: {}\n\n{}\n\n",
             task.id, task.title, task.description
         ));
+        if let Some(place) = task.elsewhere() {
+            content.push_str(&format!("{place}\n\n"));
+        }
     }
 
     content
@@ -648,8 +784,11 @@ fn resolve_plan_input(
             "No project context found. Create a README.md or SPEC.md, then run `forge plan --generate`."
         );
     }
-    Ok((context, "project context".to_string()))
+    Ok((context, PROJECT_CONTEXT.to_string()))
 }
+
+/// Where a plan comes from when the project has no spec.
+const PROJECT_CONTEXT: &str = "project context";
 
 /// Gather project context from README, markdown files, and manifest files.
 fn gather_project_context(project_root: &Path) -> anyhow::Result<String> {

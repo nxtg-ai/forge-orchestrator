@@ -1,4 +1,4 @@
-use crate::brain::rule_based::file_names;
+use crate::brain::spec::file_names;
 use crate::core::file_name::stays_below;
 use crate::core::reserve::shown;
 use crate::core::state::StateManager;

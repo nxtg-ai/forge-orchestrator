@@ -2,6 +2,7 @@ pub mod drift;
 pub mod openai;
 pub mod project_env;
 pub mod rule_based;
+pub(crate) mod spec;
 
 use crate::core::task::{AgentType, Task};
 

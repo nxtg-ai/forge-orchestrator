@@ -24,6 +24,7 @@ work() {
   key=$(printf '%s' "$1" | grep -o 'key=[a-z]*' | head -1)
   if mkdir "$ROOT/busy-$key" 2>/dev/null; then
     echo $$ > "$ROOT/pid-$id"
+    printf '%s' "$1" > "$ROOT/told-$id"
     echo "start $id" >> "$ROOT/marks"
     # It says that it is done, and works on.
     case "$key" in key=early | key=stay) printf '%s\n' \
@@ -1218,4 +1219,97 @@ fn a_run_ends_with_its_last_task_and_keeps_the_pause_between_two() {
     let (took, text) = start();
     assert_eq!(world.status("T-008"), TaskStatus::Completed, "{text}");
     assert!(took < 12 && !text.contains("Subscription pacing"), "{text}");
+}
+
+/// A spec with all that a terminal takes for a key: Windows line ends, a lone Enter, an escape sequence.
+const HARD_SPEC: &str = "# Shop\r\n\r\n## The login key=a\r\n\r\nWith mail\rand password.\u{1b}[2J\r\n\r\n\
+    ```sh\r\n## no heading\r\ncurl /login\r\n```\r\n\r\nAcceptance criteria:\r\n- five tries lock it\r\n\r\n\
+    ## The cart key=b\r\nDepends on: the login key=a\r\nIt keeps the items.\r\n";
+
+impl World {
+    fn planned(agent: AgentType) -> Self {
+        let world = Self::new();
+        std::fs::write(world.project.join("SPEC.md"), HARD_SPEC).unwrap();
+        let output = world.run(&["plan", "--generate"]);
+        assert!(output.status.success(), "{}", said(&output));
+        let forge_dir = world.project.join(".forge");
+        for id in ["T-001", "T-002"] {
+            let mut task = Task::read_from_json(&forge_dir, id).unwrap();
+            task.assigned_to = Some(agent.clone());
+            task.write_json(&forge_dir).unwrap();
+        }
+        world
+    }
+
+    fn told(&self, id: &str) -> String {
+        std::fs::read_to_string(self.root.path().join(format!("told-{id}"))).unwrap_or_default()
+    }
+}
+
+/// `forge run` hands over the text as it stands in the spec, and one task waits for the other.
+#[test]
+fn an_agent_is_told_what_the_spec_says() {
+    for agent in [AgentType::Claude, AgentType::Codex] {
+        let world = World::planned(agent);
+        let output = world.run(&["run", "--parallel", "2"]);
+        assert!(output.status.success(), "{}", said(&output));
+        let told = world.told("T-001");
+        for part in [
+            "With mail\nand password.[2J\n\n```sh\n## no heading\ncurl /login\n```",
+            "- five tries lock it",
+        ] {
+            assert!(told.contains(part), "{part:?}: {told}");
+        }
+        assert!(world.told("T-002").contains("It keeps the items."));
+        let marks = world.marks();
+        let at = |mark| marks.find(mark).unwrap();
+        assert!(at("end T-001") < at("start T-002"), "{marks}");
+
+        // Whoever checks the work is told the same.
+        assert!(world.run(&["verify"]).status.success());
+        let output = world.run(&["run"]);
+        assert!(output.status.success(), "{}", said(&output));
+        let check = world.told("V-001");
+        assert!(check.contains("curl /login\n```"), "{check}");
+        assert_eq!(check.matches("five tries lock it").count(), 1, "{check}");
+    }
+}
+
+/// Typed into its terminal it is one line: nothing sends half of it.
+#[test]
+fn an_agent_in_a_terminal_gets_the_whole_text_in_one_line() {
+    let world = World::planned(AgentType::Claude);
+    let there = || world.status("T-001") == TaskStatus::Completed;
+    let screen = world.dashboard_until(&["--pty"], there);
+    let told = world.told("T-001");
+    for part in [
+        "With mail and password.[2J  ```sh ## no heading curl /login ```",
+        "- five tries lock it",
+        ".forge/tasks/T-001.md",
+        "/signals/T-001",
+    ] {
+        assert!(told.contains(part), "{part:?}: {told}\n{screen}");
+    }
+}
+
+/// Lists of all tasks say where the text is. The one who takes the task gets it.
+#[test]
+fn a_long_text_goes_only_to_the_agent_that_works_on_it() {
+    let world = World::planned(AgentType::Claude);
+    let list = world.mcp("forge_get_tasks", serde_json::json!({}));
+    let plan = std::fs::read_to_string(world.project.join(".forge/plan.md")).unwrap();
+    assert!(world.run(&["sync"]).status.success());
+    let context = std::fs::read_to_string(world.project.join("CLAUDE.md")).unwrap();
+    for (name, text) in [("list", list), ("plan.md", plan), ("CLAUDE.md", context)] {
+        assert!(!text.contains("curl /login"), "{name}: {text}");
+        assert!(text.contains(".forge/tasks/T-001.md"), "{name}: {text}");
+        assert!(text.contains("Implement: The login"), "{name}: {text}");
+    }
+    let file = std::fs::read_to_string(world.project.join(".forge/tasks/T-001.md")).unwrap();
+    assert!(file.contains("curl /login") && file.contains("- [ ] five tries lock it"));
+    let claim = world.claim("T-001");
+    assert!(
+        claim.contains("curl /login") && claim.contains("Claim mark"),
+        "{claim}"
+    );
 }

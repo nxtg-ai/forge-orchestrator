@@ -14,8 +14,8 @@
 #   P1-2  FAIL CLOSED per restore — every hook restore is verified by readback.
 #   P1-4  RECORDED-HOOK RECONCILIATION — the journal's `steps.hooks` is the authoritative list of
 #         what adopt rebound. The freeze PRESERVES that enumeration (flips only `state`, never
-#         `hooks:{}`), and every recorded session must be reachable AND non-forge by live readback
-#         before anything is deleted. An absent/truncated backup, or an unparseable journal, fails
+#         `hooks:{}`), and every recorded session must be gone, by the word of the adopted tmux, or
+#         reachable AND non-forge by live readback before anything is deleted. An absent/truncated backup, or an unparseable journal, fails
 #         closed — never delete-then-claim-success while a live pane-died hook is still forge-owned.
 #   Same flock(2) PRIMITIVE the binary uses (via flock(1) or perl), acquired BEFORE reading or
 #   removing anything (round-9 C5); portable across Linux + macOS.
@@ -27,6 +27,8 @@ LOCK="$STATE_HOME/pod-adoption.lock"
 HOOKS="$STATE_HOME/pod-adoption.hooks"
 SHIM="${FORGE_POD_SHIM_PATH:-$HOME/.local/bin/cosmux}"
 UNSET_SENTINEL=$'\x00UNSET'
+# The socket of the tmux whose sessions were adopted. A forge up to v1.10.0 wrote none.
+TMUX_RECORD="$STATE_HOME/pod-adoption.tmux"
 
 tmuxc() {
   if [[ -n "${FORGE_POD_TMUX_SOCKET:-}" ]]; then
@@ -232,10 +234,62 @@ fi
 
 FAILED=0
 
+# --- What tmux says it has. A session that has ended took its hooks with it, so there is nothing to put
+# back. A server that does not run has no session left. Any other failure says nothing: fail closed, and
+# so with another tmux than the adopted one.
+SESSIONS=""
+if LIST="$(tmuxc list-sessions -F '#{session_id} #{session_name}' 2>&1)"; then
+  while IFS= read -r line; do SESSIONS+="${line#* }"$'\n'; done <<<"$LIST"
+  socket=""
+  [[ ! -f "$TMUX_RECORD" ]] || socket="$(tmuxc display-message -p '#{socket_path}' 2>/dev/null)" || socket=""
+else
+  case "$LIST" in
+    "no server running on "*) socket="${LIST#no server running on }" ;;
+    "error connecting to "*" (No such file or directory)")
+      socket="${LIST#error connecting to }"
+      socket="${socket% (No such file or directory)}"
+      ;;
+    *)
+      echo "forge-pod-unadopt: FAIL — tmux does not answer: $LIST. Journal (frozen 'unadopting'), backup and shim preserved" >&2
+      exit 1
+      ;;
+  esac
+fi
+if [[ -f "$TMUX_RECORD" ]] && [[ "$(cat "$TMUX_RECORD")" != "$socket" ]]; then
+  echo "forge-pod-unadopt: FAIL — the sessions were adopted in the tmux on $(cat "$TMUX_RECORD"), and this is the one on $socket. Run this where the other one answers, for example with the same TMUX_TMPDIR. Journal (frozen 'unadopting'), backup and shim preserved" >&2
+  exit 1
+fi
+is_live() { [[ -n "$SESSIONS" ]] && grep -qxF -e "$1" <<<"$SESSIONS"; }
+
+# gone <session>: it has ended. Not when it only has another name now: its hooks would still call forge.
+# The name of the log file stands in the hook as forge wrote it.
+GONE=()
+gone() {
+  local name id hook shown log other
+  is_live "$1" && return 1
+  for name in "${GONE[@]:-}"; do [[ "$name" == "$1" ]] && return 0; done
+  log="/tmp/forge-pod-$(printf '%s' "$1" | python3 -c 'import re,sys; sys.stdout.write(re.sub(r"[^A-Za-z0-9_-]", "_", sys.stdin.buffer.read().decode("utf-8", "surrogateescape")))').log"
+  while IFS= read -r name; do
+    [[ -z "$name" ]] && continue
+    for other in "${RECORDED[@]:-}"; do [[ "$other" == "$name" ]] && continue 2; done
+    id="$(session_id "$name")" || continue
+    for hook in pane-died client-detached; do
+      shown="$(tmuxc show-options -t "$id" "$hook" 2>/dev/null)" || continue
+      if [[ "$shown" == *"$log"* ]] && is_forge_hook <<<"$shown"; then
+        echo "forge-pod-unadopt: FAIL — the session '$name' was called '$1' at the adoption, and its hooks still call forge. Give it the old name for a moment (tmux rename-session), then run this again" >&2
+        return 1
+      fi
+    done
+  done <<<"$SESSIONS"
+  GONE+=("$1")
+  echo "forge-pod-unadopt: the session '$1' has ended since, so it has no hook to put back"
+}
+
 # --- P1-2: restore each captured hook, verified by readback.
 if [[ -f "$HOOKS" ]]; then
   while IFS=$'\t' read -r session hook value || [[ -n "${session:-}" ]]; do
     [[ -z "${session:-}" ]] && continue
+    gone "$session" && continue
     if ! id="$(session_id "$session")"; then
       echo "forge-pod-unadopt: FAIL — session '$session' unreachable; cannot verify restore" >&2
       FAILED=1; continue
@@ -257,6 +311,7 @@ fi
 # forge-owned (or unreachable) → fail closed.
 for session in "${RECORDED[@]:-}"; do
   [[ -z "$session" ]] && continue
+  gone "$session" && continue
   if ! id="$(session_id "$session")"; then
     echo "forge-pod-unadopt: FAIL — recorded session '$session' unreachable; cannot confirm rollback" >&2
     FAILED=1; continue
@@ -302,8 +357,11 @@ if [[ -e "$KEPT_RECORD" ]] && [[ -e "$KEPT" || -L "$KEPT" ]]; then
     SHIM_SAID="$SHIM_SAID, what was there before is back"
   fi
 fi
-rm -f "$KEPT_RECORD"
+if [[ "${#GONE[@]}" -gt 0 && -z "$SESSIONS" ]]; then
+  echo "forge-pod-unadopt: asked was the tmux on $socket, which has no session any more. If you have sessions in another one, end them and start them again: their hooks still call forge"
+fi
+rm -f "$KEPT_RECORD" "$TMUX_RECORD"
 rm -f "$HOOKS"
 rm -f "$JOURNAL"
 
-echo "forge-pod-unadopt: rolled back — every recorded cosmux hook restored (verified), $SHIM_SAID, journal cleared"
+echo "forge-pod-unadopt: rolled back — every recorded cosmux hook that is still there restored (verified), $SHIM_SAID, journal cleared"

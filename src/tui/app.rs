@@ -2257,6 +2257,7 @@ impl App {
         fix_task.depends_on = vec![task.id.clone()];
         fix_task.assigned_to = Some(AgentType::Claude);
         fix_task.locked_files = task.locked_files.clone();
+        fix_task.spec_text = task.spec_text.clone();
 
         // Generate a re-verify subtask
         let verify_num = match task_mgr.next_verify_number() {
@@ -2284,6 +2285,7 @@ impl App {
         re_verify.depends_on = vec![fix_id.clone()];
         re_verify.assigned_to = task.assigned_to.clone();
         re_verify.locked_files = task.locked_files.clone();
+        re_verify.spec_text = task.spec_text.clone();
         re_verify.retry_count = task.retry_count + 1;
 
         if task_mgr.create_task(&fix_task).is_ok() && task_mgr.create_task(&re_verify).is_ok() {
@@ -2416,6 +2418,7 @@ impl App {
             id: String::new(),
             title: String::new(),
             description: String::new(),
+            spec_text: None,
             status: TaskStatus::Pending,
             assigned_to: Some(agent.clone()),
             task_type: None,
@@ -3171,6 +3174,7 @@ mod tests {
             id: id.to_string(),
             title: format!("Task {}", id),
             description: String::new(),
+            spec_text: None,
             status,
             assigned_to: Some(AgentType::Claude),
             task_type: None,
@@ -4150,6 +4154,10 @@ mod tests {
         verify.retry_count = 0;
         verify.status = TaskStatus::Failed;
         verify.assigned_to = Some(AgentType::Codex);
+        verify.spec_text = Some(crate::core::task::SpecText {
+            text: "Lock after five tries.".into(),
+            seen: String::new(),
+        });
         let json = serde_json::to_string_pretty(&verify).unwrap();
         std::fs::write(tasks_dir.join("V-001.json"), &json).unwrap();
         std::fs::write(tasks_dir.join("V-001.md"), "# V-001").unwrap();
@@ -4169,9 +4177,11 @@ mod tests {
         let fix = tasks.iter().find(|t| t.id == "T-002").unwrap();
         assert_eq!(fix.phase, Some(TaskPhase::Fix));
         assert!(fix.title.contains("Fix:"));
+        assert_eq!(fix.spec_text, verify.spec_text);
 
         let re_verify = tasks.iter().find(|t| t.id == "V-002").unwrap();
         assert_eq!(re_verify.phase, Some(TaskPhase::Verify));
+        assert_eq!(re_verify.spec_text, verify.spec_text);
         assert_eq!(re_verify.retry_count, 1);
         assert_eq!(re_verify.depends_on, vec!["T-002".to_string()]);
 

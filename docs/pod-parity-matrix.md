@@ -106,7 +106,7 @@ constrained not to touch.
 | Surface | Flags | Exit codes | Behaviour |
 |---|---|---|---|
 | `adopt` | `--repair`, `--abort` | 0 ok · 1 error/refused | Preflight → write `adopting` → install shim → rebind live cosmux hooks → drain recoveries → terminal commit. Idempotent: re-run resumes. |
-| `unadopt` | — | 0 ok · 1 error | Restore hooks from backup, remove shim, clear journal. |
+| `unadopt` | — | 0 ok · 1 error | Restore hooks from backup, remove shim, clear journal. A session that has ended since has no hook to put back; another tmux than the adopted one, or one that does not answer, is an error. |
 | `scripts/forge-pod-unadopt.sh` | — | 0 ok · 1 error | Standalone rollback: `flock` + `rm` + `tmux`, no forge binary. Same lock as the binary. |
 
 Authority is the transition journal (`~/.local/state/forge/pod-adoption.json`, schema v1) — until it
