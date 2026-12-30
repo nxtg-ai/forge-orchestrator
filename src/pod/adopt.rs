@@ -540,8 +540,25 @@ pub fn adopt() -> Result<i32> {
     match journal::authority() {
         Authority::Authorized => {
             only_writer()?;
-            println!("already adopted — forge is the production writer");
-            return Ok(0);
+            if !calls_cosmux()? {
+                println!("already adopted — forge is the production writer");
+                return Ok(0);
+            }
+            // A forge up to v1.10.0 saw the window in front only, and a session can have come from cosmux
+            // since. From here it is an interrupted adoption: no writes until every window is taken over.
+            println!("adopted, but a tmux window still calls cosmux: taking it over…");
+            adopt_preflight(cosmux_processes_present(), mid_respawn_panes_present()?)?;
+            journal::with_lock(|lock| match lock.read()? {
+                Some(mut journal) if journal.state == TransitionState::Adopted => {
+                    journal.state = TransitionState::Adopting;
+                    journal.touch();
+                    lock.write(&journal)
+                }
+                _ => Err(PodError::Other(anyhow::anyhow!(
+                    "this adoption was changed in the meantime, so nothing was done"
+                ))),
+            })?;
+            return drive_adopt_steps();
         }
         Authority::InTransition(TransitionState::Adopting) => {
             println!("resuming an interrupted adoption…");
@@ -669,6 +686,18 @@ fn hooks_of(owner: HookOwner, session: &str, kind: SessionHook) -> Result<Vec<Ho
 /// The hooks of cosmux in all windows of a session.
 pub(super) fn cosmux_hooks(session: &str, kind: SessionHook) -> Result<Vec<Hook>> {
     hooks_of(HookOwner::Cosmux, session, kind)
+}
+
+/// Whether a session has a hook of cosmux in one of its windows.
+fn calls_cosmux() -> Result<bool> {
+    for session in Tmux::list_sessions()? {
+        for kind in SessionHook::ALL {
+            if !cosmux_hooks(&session, kind)?.is_empty() {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
 }
 
 fn reconcile_hook_step(exe: &Path, session: &str) -> Result<()> {
