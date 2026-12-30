@@ -58,12 +58,24 @@ impl World {
     }
 
     fn tmux(&self, args: &[&str]) -> std::process::Output {
-        Command::new("tmux")
-            .arg("-L")
-            .arg(&self.socket)
-            .args(args)
-            .output()
-            .expect("tmux")
+        let ask = || {
+            Command::new("tmux")
+                .arg("-L")
+                .arg(&self.socket)
+                .args(args)
+                .output()
+                .expect("tmux")
+        };
+        let mut out = ask();
+        // A server that a test has just ended can still be on its way out.
+        for _ in 0..20 {
+            if !out.stderr.starts_with(b"server exited unexpectedly") {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            out = ask();
+        }
+        out
     }
 
     fn kill_server(&self) {
@@ -961,13 +973,14 @@ fn freeze_takes_effect_before_any_set_hook_on_split_line_valid_json() {
     write_state();
 
     // Fake tmux: on set-hook it records the journal's CURRENT state (the observed moment);
-    // has-session succeeds; show-options prints a cosmux (non-forge) hook so the restore "verifies".
+    // show-options prints forge's hook before that and one of cosmux after it, so the restore "verifies".
     let fake = bin.join("tmux");
     std::fs::write(
         &fake,
         format!(
-            "#!/usr/bin/env bash\ncase \" $* \" in\n  *' set-hook '*) python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))[\"state\"])' '{}' >> '{}' 2>/dev/null; exit 0 ;;\n  *' list-sessions '*) echo '$1 node'; exit 0 ;;\n  *' show-options '*) [ -z \"$NO_ANSWER\" ] || {{ echo 'server exited' >&2; exit 1; }}; printf '%s\\n' 'pane-died /usr/bin/cosmux _pane-recover node'; exit 0 ;;\nesac\nexit 0\n",
+            "#!/usr/bin/env bash\ncase \" $* \" in\n  *' set-hook '*) python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))[\"state\"])' '{}' >> '{}' 2>/dev/null; exit 0 ;;\n  *' list-sessions '*) echo '$1 node'; exit 0 ;;\n  *' list-windows '*) echo '@1'; exit 0 ;;\n  *' show-options '*) [ -z \"$NO_ANSWER\" ] || {{ echo 'server exited' >&2; exit 1; }}; if [ -s '{}' ]; then echo 'pane-died[0] /usr/bin/cosmux _pane-recover node'; else echo 'pane-died[0] /x/forge pod _pane-recover node'; fi; exit 0 ;;\nesac\nexit 0\n",
             journal.display(),
+            observed.display(),
             observed.display()
         ),
     )
@@ -1695,4 +1708,366 @@ fn a_reload_without_the_pod_file_leaves_the_pod_running() {
     assert!(said.contains("no pod config found"), "{said}");
     let there = world.tmux(&["has-session", "-t", "mypod"]);
     assert!(there.status.success(), "the pod was stopped");
+}
+
+const COSMUX: &str = "run-shell '/opt/x/cosmux _pane-recover s'";
+const MINE: &str = "run-shell 'true my-own'";
+
+impl World {
+    fn text(&self, args: &[&str]) -> String {
+        let out = self.tmux(args);
+        String::from_utf8_lossy(&out.stdout).trim_end().to_string()
+    }
+
+    /// Who owns the `pane-died` hooks of a window: `cosmux`, `forge`, `mine`, in order.
+    fn owners(&self, window: &str) -> Vec<&'static str> {
+        let shown = self.text(&["show-options", "-w", "-t", window, "pane-died"]);
+        let owner = |line: &str| match line {
+            l if l.contains(" pod _pane-recover s") => "forge",
+            l if l.contains("/opt/x/cosmux _pane-recover s") => "cosmux",
+            l if l.contains("my-own") => "mine",
+            other => panic!("{other}"),
+        };
+        let hooks = shown.lines().filter(|line| line.contains("] "));
+        hooks.map(owner).collect()
+    }
+
+    /// A session with the windows A, B and C. A and C have the hook of cosmux, A one of the user's too.
+    fn three_windows(&self) -> [String; 3] {
+        self.tmux(&["new-session", "-d", "-s", "s", "-n", "A"]);
+        for name in ["B", "C"] {
+            self.tmux(&["new-window", "-d", "-t", "=s:", "-n", name]);
+        }
+        let ids = self.text(&["list-windows", "-t", "=s:", "-F", "#{window_id}"]);
+        let ids: Vec<String> = ids.lines().map(String::from).collect();
+        self.tmux(&["set-hook", "-t", &ids[0], "pane-died", COSMUX]);
+        self.tmux(&["set-hook", "-a", "-t", &ids[0], "pane-died", MINE]);
+        self.tmux(&["set-hook", "-t", &ids[2], "pane-died", COSMUX]);
+        ids.try_into().unwrap()
+    }
+
+    fn all_owners(&self, windows: &[String; 3]) -> [Vec<&'static str>; 3] {
+        windows.each_ref().map(|window| self.owners(window))
+    }
+}
+
+/// `pane-died` belongs to a window of tmux. With the session as the target, forge saw only the window in
+/// front, up to v1.10.0: `adopt` and `unadopt` missed the others and said that all was done.
+#[test]
+fn hooks_are_taken_and_put_back_in_every_window_whichever_is_in_front() {
+    if !tmux_available() {
+        eprintln!("SKIP: tmux unavailable");
+        return;
+    }
+    let before = [vec!["cosmux", "mine"], vec![], vec!["cosmux"]];
+    let adopted = [vec!["forge", "mine"], vec![], vec!["forge"]];
+    for by_script in [false, true] {
+        for (front, later) in [(0, 1), (1, 0), (1, 1), (2, 1)] {
+            let w = World::new(&format!("windows-{by_script}-{front}{later}"));
+            let ids = w.three_windows();
+            w.tmux(&["select-window", "-t", &ids[front]]);
+            let (code, out, err) = w.forge(&["adopt"]);
+            assert_eq!(code, 0, "{out}{err}");
+            assert_eq!(w.all_owners(&ids), adopted, "in front: {front}");
+
+            w.tmux(&["select-window", "-t", &ids[later]]);
+            let (works, said) = w.roll_back(by_script);
+            assert!(works && !said.contains("goes nowhere"), "{said}");
+            assert_eq!(w.all_owners(&ids), before, "in front: {front}, {later}");
+            assert!(!w.journal_exists() && !w.backup_exists());
+        }
+    }
+}
+
+/// What is not where it was: a window that was closed or moved, a session that was started anew, and an
+/// adoption by a forge that wrote down no window. A hook never goes into a window that never had one.
+#[test]
+fn a_hook_goes_back_to_its_window_or_nowhere() {
+    if !tmux_available() {
+        eprintln!("SKIP: tmux unavailable");
+        return;
+    }
+    let forge = |w: &World| {
+        let shown = w.text(&["list-windows", "-a", "-F", "#{window_id}"]);
+        let forge = |id: &&str| w.owners(id).contains(&"forge");
+        shown.lines().filter(forge).count()
+    };
+    for by_script in [false, true] {
+        let start = |tag: &str| {
+            let w = World::new(&format!("place-{tag}-{by_script}"));
+            let ids = w.three_windows();
+            w.tmux(&["select-window", "-t", &ids[1]]);
+            assert_eq!(w.forge(&["adopt"]).0, 0);
+            (w, ids)
+        };
+
+        let (w, ids) = start("closed");
+        w.tmux(&["kill-window", "-t", &ids[2]]);
+        let (works, said) = w.roll_back(by_script);
+        assert!(works && said.contains("'s' goes nowhere"), "{said}");
+        assert_eq!(w.owners(&ids[0]), ["cosmux", "mine"]);
+        assert_eq!((w.owners(&ids[1]).len(), forge(&w)), (0, 0));
+
+        let (w, ids) = start("moved");
+        w.tmux(&["new-session", "-d", "-s", "other"]);
+        w.tmux(&["move-window", "-s", &ids[2], "-t", "other:"]);
+        let (works, said) = w.roll_back(by_script);
+        assert!(works, "{said}");
+        assert_eq!(w.owners(&ids[2]), ["cosmux"]);
+        assert_eq!(forge(&w), 0);
+
+        // The user took forge's hook out of one window meanwhile, and put one of their own there.
+        let (w, ids) = start("changed");
+        w.tmux(&["set-hook", "-t", &ids[2], "pane-died", MINE]);
+        let (works, said) = w.roll_back(by_script);
+        assert!(works, "{said}");
+        assert_eq!(w.owners(&ids[2]), ["mine", "cosmux"]);
+
+        // Another run of tmux: its windows have the same ids and never had a hook.
+        let (w, ids) = start("anew");
+        w.kill_server();
+        w.tmux(&["new-session", "-d", "-s", "s", "-n", "A"]);
+        for name in ["B", "C"] {
+            w.tmux(&["new-window", "-d", "-t", "=s:", "-n", name]);
+        }
+        let again = w.text(&["list-windows", "-t", "=s:", "-F", "#{window_id}"]);
+        assert_eq!(again.lines().collect::<Vec<_>>(), ids);
+        let (works, said) = w.roll_back(by_script);
+        assert!(works && said.contains("'s' goes nowhere"), "{said}");
+        assert!(w.all_owners(&ids).iter().all(Vec::is_empty));
+
+        // A forge up to v1.10.0 adopted: no window in its lines, and a second hook on a line of its own.
+        let old = |w: &World, front: &str| {
+            let text = format!("s\tpane-died\t{COSMUX}\npane-died[1] {MINE}\n");
+            std::fs::write(w.journal_dir.join("pod-adoption.hooks"), text).unwrap();
+            w.tmux(&["select-window", "-t", front]);
+        };
+        let (w, ids) = start("old");
+        old(&w, &ids[1]);
+        let (works, said) = w.roll_back(by_script);
+        assert!(works && said.contains("goes nowhere"), "{said}");
+        assert!(said.contains("my-own"), "{said}");
+        let [a, b, c] = w.all_owners(&ids);
+        assert_eq!((a, b, c), (vec!["cosmux", "mine"], vec![], vec!["cosmux"]));
+
+        let (w, ids) = start("old-none");
+        for id in [&ids[0], &ids[2]] {
+            w.tmux(&["set-hook", "-u", "-t", id, "pane-died"]);
+        }
+        old(&w, &ids[1]);
+        let (works, said) = w.roll_back(by_script);
+        assert!(works && said.contains("/opt/x/cosmux"), "{said}");
+        assert!(said.contains("goes nowhere"), "{said}");
+        assert!(w.all_owners(&ids).iter().all(Vec::is_empty));
+    }
+}
+
+/// The look for a cosmux, without an adoption, and that for a session with another name.
+#[test]
+fn a_hook_in_a_window_that_is_not_in_front_is_seen() {
+    if !tmux_available() {
+        eprintln!("SKIP: tmux unavailable");
+        return;
+    }
+    let w = World::new("seen");
+    let pod = w.pod_file();
+    let ids = w.three_windows();
+    w.tmux(&["select-window", "-t", &ids[1]]);
+    let (code, _, err) = w.forge(&["start", pod.to_str().unwrap()]);
+    assert!(code != 0 && err.contains("'s' calls cosmux"), "{err}");
+    assert!(!w.runs());
+
+    for by_script in [false, true] {
+        let w = World::new(&format!("seen-renamed-{by_script}"));
+        let ids = w.three_windows();
+        assert_eq!(w.forge(&["adopt"]).0, 0);
+        w.tmux(&["select-window", "-t", &ids[1]]);
+        w.tmux(&["rename-session", "-t", "=s", "duo"]);
+        let (works, said) = w.roll_back(by_script);
+        assert!(!works && said.contains("'duo' was called 's'"), "{said}");
+        assert_eq!(w.owners(&ids[0]), ["forge", "mine"]);
+        assert!(w.journal_exists() && w.backup_exists());
+    }
+}
+
+impl World {
+    /// Start the pod `forge-test`: `windows` with a name and commands each. A command writes its name into `ran` when
+    /// it starts, and ends when it is told so by Ctrl-D.
+    fn start_pod(&self, base: &str, windows: &[(&str, &[&str])]) -> PathBuf {
+        self.tmux(&["new-session", "-d", "-s", "keep"]);
+        self.tmux(&["set-option", "-g", "pane-base-index", base]);
+        // The hooks run with what tmux has, so it has to have this world.
+        for (name, value) in [
+            ("FORGE_POD_JOURNAL_DIR", self.journal_dir.to_str().unwrap()),
+            ("FORGE_POD_STATE_DIR", self.store_dir.to_str().unwrap()),
+            ("FORGE_POD_SHIM_PATH", self.shim.to_str().unwrap()),
+            ("FORGE_POD_TMUX_SOCKET", &self.socket),
+        ] {
+            self.tmux(&["set-environment", "-g", name, value]);
+        }
+        self.tmux(&["set-option", "-g", "default-command", "/bin/sh"]);
+        let mut text = format!(
+            "name: forge-test\nroot: {}\nwindows:\n",
+            self.root.display()
+        );
+        for (name, commands) in windows {
+            text += &format!("  - name: {name}\n    panes:\n");
+            for command in *commands {
+                text += &format!("      - command: echo {command} >> ran; exec cat\n");
+            }
+        }
+        text += "on_pane_dead:\n  - echo back >> ran-hook\n";
+        let file = self.root.join("p.yaml");
+        std::fs::write(&file, text).unwrap();
+        let (code, out, err) = self.forge(&["start", file.to_str().unwrap()]);
+        assert_eq!(code, 0, "{out}{err}");
+        assert!(err.is_empty(), "{err}");
+        let wanted: usize = windows.iter().map(|(_, commands)| commands.len()).sum();
+        assert!(
+            within(|| self.ran().lines().count() == wanted),
+            "{}",
+            self.ran()
+        );
+        file
+    }
+
+    /// The panes of the pod, in order.
+    fn panes(&self) -> Vec<String> {
+        let ids = self.text(&["list-panes", "-s", "-t", "=forge-test", "-F", "#{pane_id}"]);
+        ids.lines().map(String::from).collect()
+    }
+
+    fn dead(&self, pane: &str) -> bool {
+        self.text(&["display-message", "-p", "-t", pane, "#{pane_dead}"]) == "1"
+    }
+
+    /// End the program of a pane, and say what was started after that.
+    fn end(&self, pane: &str) -> String {
+        std::fs::remove_file(self.root.join("ran")).ok();
+        self.tmux(&["send-keys", "-t", pane, "C-d"]);
+        if !within(|| !self.ran().is_empty()) && self.dead(pane) {
+            // tmux 3.2a does not run the hook each time, with or without forge. `hooked` looks at the hook.
+            self.forge(&["_pane-recover", "forge-test"]);
+            within(|| !self.ran().is_empty());
+        }
+        self.ran().trim_end().to_string()
+    }
+
+    /// Every window of the pod has the hook once.
+    fn hooked(&self) -> bool {
+        let windows = self.text(&["list-windows", "-t", "=forge-test:", "-F", "#{window_id}"]);
+        let once = |id: &str| {
+            let shown = self.text(&["show-options", "-w", "-t", id, "pane-died"]);
+            shown.matches(" pod _pane-recover forge-test ").count() == 1
+        };
+        !windows.is_empty() && windows.lines().all(once)
+    }
+}
+
+fn within(done: impl Fn() -> bool) -> bool {
+    (0..60).any(|_| {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        done()
+    })
+}
+
+/// Up to v1.10.0 only the last window got its panes back, and with the `pane-base-index` 0 of tmux each pane
+/// but the first got the command of the one before it.
+#[test]
+fn a_dead_pane_comes_back_in_every_window_with_its_own_command() {
+    if !tmux_available() {
+        eprintln!("SKIP: tmux unavailable");
+        return;
+    }
+    for base in ["0", "1"] {
+        let w = World::new(&format!("every-{base}"));
+        w.start_pod(
+            base,
+            &[
+                ("one", &["a", "b", "c"]),
+                ("two", &["d", "e"]),
+                ("three", &["f"]),
+            ],
+        );
+        assert!(w.hooked());
+        let panes = w.panes();
+        for (pane, own) in panes.iter().zip(["a", "b", "c", "d", "e", "f"]) {
+            assert_eq!(w.end(pane), own, "pane-base-index {base}");
+            assert!(!w.dead(pane));
+        }
+        // Again, now that each was started a second time.
+        assert_eq!(w.end(&panes[1]), "b");
+        assert_eq!(w.panes(), panes);
+    }
+}
+
+/// The user works in the pod too: closes, moves and adds panes, and gives windows other names.
+#[test]
+fn a_pane_gets_its_own_command_or_none() {
+    if !tmux_available() {
+        eprintln!("SKIP: tmux unavailable");
+        return;
+    }
+    let w = World::new("own");
+    let file = w.start_pod("0", &[("one", &["a", "b", "c"]), ("two", &["d", "e"])]);
+    let [a, b, c, d, e] = w.panes().try_into().unwrap();
+    w.tmux(&["kill-pane", "-t", &a]);
+    assert_eq!(w.end(&b), "b");
+    w.tmux(&["rename-window", "-t", "=forge-test:two", "one"]);
+    assert_eq!(w.end(&d), "d");
+    w.tmux(&["swap-pane", "-s", &c, "-t", &e]);
+    assert_eq!((w.end(&c), w.end(&e)), ("c".into(), "e".into()));
+    // A pane of the user's own closes as usual, and nothing is started for it.
+    let own = w.text(&["split-window", "-P", "-F", "#{pane_id}", "-t", &b, "cat"]);
+    assert_eq!(w.end(&own), "");
+    assert!(!w.panes().contains(&own));
+
+    // A pod of an older forge has no marks. Its panes are known by their place, while none was closed.
+    let unmarked = || {
+        assert_eq!(w.forge(&["reload", file.to_str().unwrap()]).0, 0);
+        assert!(within(|| w.ran().lines().count() == 5), "{}", w.ran());
+        for pane in w.panes() {
+            w.tmux(&["set-option", "-p", "-u", "-t", &pane, "@forge_pane"]);
+        }
+        w.panes()
+    };
+    std::fs::remove_file(w.root.join("ran")).ok();
+    let panes = unmarked();
+    assert_eq!(
+        (w.end(&panes[2]), w.end(&panes[4])),
+        ("c".into(), "e".into())
+    );
+    w.tmux(&["kill-pane", "-t", &panes[0]]);
+    assert_eq!(w.end(&panes[2]), "");
+    assert!(w.dead(&panes[2]));
+    let (code, _, err) = w.forge(&["_pane-recover", "forge-test"]);
+    assert!(code == 0 && err.contains("2 pane(s) now and 3"), "{err}");
+    assert!(err.contains("forge pod reload"), "{err}");
+    assert_eq!(w.end(&panes[4]), "e", "the other window is still sure");
+}
+
+/// v1.10.0 started a pod, on a computer without cosmux, and gave only one window its hook.
+#[test]
+fn a_pod_that_is_taken_up_gets_its_hooks_in_every_window() {
+    if !tmux_available() {
+        eprintln!("SKIP: tmux unavailable");
+        return;
+    }
+    let w = World::new("taken-up");
+    let file = w.start_pod("0", &[("one", &["a", "b"]), ("two", &["c"])]);
+    let panes = w.panes();
+    for pane in &panes {
+        w.tmux(&["set-option", "-p", "-u", "-t", pane, "@forge_pane"]);
+        w.tmux(&["set-option", "-p", "-u", "-t", pane, "remain-on-exit"]);
+    }
+    w.tmux(&["set-hook", "-u", "-t", &panes[0], "pane-died"]);
+    std::fs::remove_file(w.store_dir.join("state.json")).unwrap();
+    let (code, out, err) = w.forge(&["start", file.to_str().unwrap()]);
+    assert!(code == 0 && out.contains("runs already"), "{out}{err}");
+    assert_eq!(w.panes(), panes);
+    assert!(w.hooked());
+    assert_eq!(
+        (w.end(&panes[1]), w.end(&panes[2])),
+        ("b".into(), "c".into())
+    );
 }

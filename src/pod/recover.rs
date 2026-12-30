@@ -30,49 +30,94 @@ pub struct DeadPane {
     pub task: Option<String>,
 }
 
-/// Parse `tmux list-panes` output into dead panes — **pure**, so the mapping is testable.
+/// What `tmux list-panes` says about the dead panes: those whose record is sure, and why the others stay
+/// dead. **Pure**, so the mapping is testable. The format is that of [`Tmux::list_panes_for`].
 ///
-/// Expected line format: `#{pane_dead}|#{pane_index}|#{pane_id}|#{window_name}`.
-///
-/// tmux pane indices honour `base-index`, which is commonly 1, while the store records panes
-/// 0-based in declaration order. Upstream's mapping (`index - 1`, clamped) is preserved verbatim
-/// rather than "fixed": changing it would silently respawn a different pane's command than cosmux
-/// does, which is precisely the parity this vendoring must hold.
-pub fn parse_dead_panes(listing: &str, pod: &state::PodState) -> Vec<DeadPane> {
-    let mut dead = Vec::new();
-    for line in listing.lines() {
-        let parts: Vec<&str> = line.splitn(4, '|').collect();
-        let ["1", pane_index, id, window_name] = parts[..] else {
-            continue;
-        };
-        let Ok(pane_index) = pane_index.parse::<usize>() else {
-            continue;
-        };
-        let Some(window) = pod.windows.iter().find(|w| w.name == window_name) else {
-            continue;
-        };
-        if window.panes.is_empty() {
-            continue;
-        }
-        let want = pane_index
-            .saturating_sub(1)
-            .min(window.panes.len().saturating_sub(1));
-        let Some(record) = window.panes.get(want) else {
-            continue;
-        };
-        let PaneState {
-            cwd, command, task, ..
-        } = record;
-        dead.push(DeadPane {
-            window: window_name.to_string(),
-            index: pane_index,
-            id: id.to_string(),
-            cwd: cwd.clone(),
-            command: command.clone(),
-            task: task.clone(),
-        });
+/// A wrong record starts a command in a pane, and in a folder, where nobody wants it. So a pane is known by
+/// the mark that `start` gave it. A pod without marks was started by an older forge or by cosmux: there the
+/// place in the window counts, as long as the window has the panes of the record. cosmux takes the number
+/// that tmux gives the pane, minus one, which is the pane before it with the `pane-base-index` 0 of tmux.
+pub fn parse_dead_panes(listing: &str, pod: &state::PodState) -> (Vec<DeadPane>, Vec<String>) {
+    struct Line<'a> {
+        dead: bool,
+        index: usize,
+        id: &'a str,
+        window: &'a str,
+        /// The window and the pane of the record, of a pane that this session was started with.
+        mark: Option<(usize, usize)>,
+        name: &'a str,
     }
-    dead
+    let lines: Vec<Line> = listing
+        .lines()
+        .filter_map(|line| {
+            let parts: Vec<&str> = line.splitn(7, '|').collect();
+            let [dead, index, id, window, session, mark, name] = parts[..] else {
+                return None;
+            };
+            let mark = || {
+                let (place, of) = mark.rsplit_once('.')?;
+                let (window, pane) = place.split_once('.')?;
+                (of == session).then_some((window.parse().ok()?, pane.parse().ok()?))
+            };
+            Some(Line {
+                dead: dead == "1",
+                index: index.parse().ok()?,
+                id,
+                window,
+                mark: mark(),
+                name,
+            })
+        })
+        .collect();
+    let marked = lines.iter().any(|line| line.mark.is_some());
+
+    let record = |line: &Line| -> std::result::Result<&PaneState, String> {
+        if let Some((window, pane)) = line.mark {
+            let window = pod.windows.get(window);
+            return window
+                .and_then(|window| window.panes.get(pane))
+                .ok_or_else(|| "the list of pods does not have it".into());
+        }
+        if marked {
+            return Err("it is not one that the pod was started with".into());
+        }
+        let in_window: Vec<&Line> = lines.iter().filter(|l| l.window == line.window).collect();
+        let twice = |l: &Line| l.name == line.name && l.window != line.window;
+        let mut named = pod.windows.iter().filter(|w| w.name == line.name);
+        let window = match (named.next(), named.next()) {
+            (Some(window), None) if !lines.iter().any(twice) => window,
+            (None, _) => return Err("the list of pods has no window of that name".into()),
+            _ => return Err("more than one window has that name".into()),
+        };
+        if in_window.len() != window.panes.len() {
+            return Err(format!(
+                "the window has {} pane(s) now and {} in the list of pods, so it is not sure which one \
+                 this is",
+                in_window.len(),
+                window.panes.len()
+            ));
+        }
+        let place = in_window.iter().position(|l| l.id == line.id);
+        place
+            .and_then(|place| window.panes.get(place))
+            .ok_or_else(|| "the list of pods does not have it".into())
+    };
+
+    let (mut dead, mut left) = (Vec::new(), Vec::new());
+    for line in lines.iter().filter(|line| line.dead) {
+        match record(line) {
+            Ok(record) => dead.push(DeadPane {
+                window: line.name.to_string(),
+                index: line.index,
+                id: line.id.to_string(),
+                cwd: record.cwd.clone(),
+                command: record.command.clone(),
+                task: record.task.clone(),
+            }),
+            Err(why) => left.push(format!("{}.{}: {why}", line.name, line.index)),
+        }
+    }
+    (dead, left)
 }
 
 /// The tmux `pane-died` hook entry point.
@@ -150,7 +195,15 @@ pub fn pane_recover_inline(session: &str) -> Result<()> {
     // ignore FORGE_POD_TMUX_SOCKET and swallow the exit status).
     let listing = Tmux::list_panes_for(session)?;
 
-    for mut pane in parse_dead_panes(&listing, &pod_state) {
+    let (dead, left) = parse_dead_panes(&listing, &pod_state);
+    // This runs in a tmux hook, so it goes to the log file of the pod.
+    for pane in left {
+        eprintln!(
+            "forge: pod '{session}' has a dead pane that stays dead, {pane}. `forge pod reload` starts the \
+             whole pod anew."
+        );
+    }
+    for mut pane in dead {
         tracing::info!(
             "pane-recover: found dead pane {}.{}",
             pane.window,
@@ -175,7 +228,11 @@ pub fn pane_recover_inline(session: &str) -> Result<()> {
             }
         }
         let target = &pane.id;
-        let _ = Tmux::run(&["respawn-pane", "-k", "-t", target, "-c", &pane.cwd]);
+        // Without `-k`: when two panes die together, two of these run, and only one of them starts it.
+        if let Err(e) = Tmux::run(&["respawn-pane", "-t", target, "-c", &pane.cwd]) {
+            tracing::warn!("pane-recover: {}.{}: {e}", pane.window, pane.index);
+            continue;
+        }
         if !pane.command.is_empty() {
             let _ = Tmux::run(&["send-keys", "-t", target, &pane.command, "Enter"]);
         }
@@ -267,46 +324,130 @@ mod tests {
         }
     }
 
+    fn commands(listing: &str, pod: &PodState) -> Vec<String> {
+        let (dead, _) = parse_dead_panes(listing, pod);
+        dead.into_iter().map(|pane| pane.command).collect()
+    }
+
+    fn abc() -> PodState {
+        pod_with(vec![
+            pane("/a", "cmd-a", None),
+            pane("/b", "cmd-b", None),
+            pane("/c", "cmd-c", None),
+        ])
+    }
+
     #[test]
-    fn only_panes_marked_dead_are_recovered() {
-        let pod = pod_with(vec![pane("/a", "cmd-a", None)]);
-        let dead = parse_dead_panes("0|1|%4|main\n1|1|%4|main\n", &pod);
+    fn only_dead_panes_are_recovered() {
+        let pod = pod_with(vec![pane("/a", "cmd-a", None), pane("/b", "cmd-b", None)]);
+        let (dead, left) = parse_dead_panes("0|1|%4|@0|$0||main\n1|2|%5|@0|$0||main\n", &pod);
         assert_eq!(dead.len(), 1, "a live pane must not be respawned");
-        assert_eq!(dead[0].command, "cmd-a");
-        assert_eq!(dead[0].id, "%4");
-    }
-
-    #[test]
-    fn tmux_base_index_maps_to_the_stored_declaration_order() {
-        // tmux base-index is commonly 1; the store is 0-based. Upstream's index-1 mapping is
-        // preserved deliberately so forge respawns the same command cosmux would.
-        let pod = pod_with(vec![
-            pane("/first", "cmd-first", None),
-            pane("/second", "cmd-second", None),
-        ]);
-        let dead = parse_dead_panes("1|2|%4|main\n", &pod);
-        assert_eq!(dead[0].cwd, "/second");
-        assert_eq!(dead[0].command, "cmd-second");
-    }
-
-    #[test]
-    fn out_of_range_index_clamps_instead_of_panicking() {
-        let pod = pod_with(vec![pane("/only", "cmd", None)]);
-        let dead = parse_dead_panes("1|99|%4|main\n", &pod);
-        assert_eq!(dead.len(), 1);
-        assert_eq!(dead[0].cwd, "/only");
-    }
-
-    #[test]
-    fn unknown_window_and_malformed_lines_are_skipped() {
-        let pod = pod_with(vec![pane("/a", "cmd", None)]);
-        assert!(parse_dead_panes("1|1|%4|ghost\n", &pod).is_empty());
-        assert!(parse_dead_panes("garbage\n", &pod).is_empty());
-        assert!(
-            parse_dead_panes("1|notanumber|%4|main\n", &pod).is_empty(),
-            "a non-numeric index must be skipped, not panic"
+        assert_eq!(
+            (dead[0].command.as_str(), dead[0].id.as_str()),
+            ("cmd-b", "%5")
         );
-        assert!(parse_dead_panes("", &pod).is_empty());
+        assert_eq!(dead[0].cwd, "/b");
+        assert!(left.is_empty());
+    }
+
+    /// `pane-base-index` is 0 unless the user sets it. Each pane gets its own command either way.
+    #[test]
+    fn a_pane_without_a_mark_is_known_by_its_place_not_by_its_number() {
+        for base in [0, 1, 5] {
+            let line = |n: usize| format!("1|{}|%{n}|@0|$0||main\n", base + n);
+            let listing = line(0) + &line(1) + &line(2);
+            assert_eq!(
+                commands(&listing, &abc()),
+                ["cmd-a", "cmd-b", "cmd-c"],
+                "{base}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_mark_counts_more_than_the_place_and_the_name() {
+        // The first one was closed, the last one moved into a window of another name.
+        let listing = "1|0|%2|@0|$7|0.1.$7|main\n0|1|%9|@0|$7||main\n1|0|%3|@4|$7|0.2.$7|mine\n";
+        assert_eq!(commands(listing, &abc()), ["cmd-b", "cmd-c"]);
+    }
+
+    #[test]
+    fn a_pane_that_is_not_sure_stays_dead_and_says_why() {
+        let two = |name: &str| {
+            let mut pod = abc();
+            pod.windows.push(pod.windows[0].clone());
+            pod.windows[1].name = name.into();
+            pod
+        };
+        let whole = |window: &str, name: &str| {
+            let line = |n| format!("1|{n}|%{window}{n}|@{window}|$0||{name}\n");
+            line(0) + &line(1) + &line(2)
+        };
+        for (listing, pod, why) in [
+            // One was closed, or one was added.
+            (
+                "1|0|%1|@0|$0||main\n0|1|%2|@0|$0||main\n".into(),
+                abc(),
+                "2 pane(s) now and 3",
+            ),
+            (
+                whole("0", "main") + "0|3|%8|@0|$0||main\n",
+                abc(),
+                "4 pane(s) now and 3",
+            ),
+            (whole("0", "ghost"), abc(), "no window of that name"),
+            // The name is there twice: in tmux, in the record, in both.
+            (
+                whole("0", "main") + &whole("1", "main"),
+                abc(),
+                "more than one window",
+            ),
+            (whole("0", "main"), two("main"), "more than one window"),
+            (
+                whole("0", "main") + &whole("1", "main"),
+                two("main"),
+                "more than one window",
+            ),
+            // The pod has marks, and this pane has none, or that of another pod.
+            (
+                "1|0|%1|@0|$0||main\n0|1|%2|@0|$0|0.1.$0|main\n".into(),
+                abc(),
+                "started with",
+            ),
+            (
+                "1|0|%1|@0|$0|0.0.$5|main\n0|1|%2|@0|$0|0.1.$0|main\n".into(),
+                abc(),
+                "started with",
+            ),
+            (
+                "1|0|%1|@0|$0|0.9.$0|main\n".into(),
+                abc(),
+                "does not have it",
+            ),
+        ] {
+            let (dead, left) = parse_dead_panes(&listing, &pod);
+            assert!(dead.is_empty(), "{listing}{dead:?}");
+            assert!(
+                !left.is_empty() && left.iter().all(|l| l.contains(why)),
+                "{left:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn malformed_lines_are_skipped() {
+        for listing in [
+            "garbage\n",
+            "1|notanumber|%4|@0|$0||main\n",
+            "1|1|%4|main\n",
+            "",
+        ] {
+            assert_eq!(
+                parse_dead_panes(listing, &abc()),
+                (vec![], vec![]),
+                "{listing}"
+            );
+        }
     }
 
     #[test]
@@ -329,14 +470,14 @@ mod tests {
     #[test]
     fn task_binding_is_carried_through_recovery() {
         let pod = pod_with(vec![pane("/proj", "ccyolo", Some("T-042"))]);
-        let dead = parse_dead_panes("1|1|%4|main\n", &pod);
+        let (dead, _) = parse_dead_panes("1|1|%4|@0|$0||main\n", &pod);
         assert_eq!(dead[0].task.as_deref(), Some("T-042"));
     }
 
     #[test]
     fn pane_without_a_task_binding_recovers_with_no_task() {
         let pod = pod_with(vec![pane("/proj", "htop", None)]);
-        let dead = parse_dead_panes("1|1|%4|main\n", &pod);
+        let (dead, _) = parse_dead_panes("1|1|%4|@0|$0||main\n", &pod);
         assert_eq!(dead[0].task, None);
     }
 

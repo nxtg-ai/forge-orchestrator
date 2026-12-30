@@ -53,15 +53,66 @@ session_id() {
 # `pod ` infix. After a full rollback no session hook may be forge-owned.
 is_forge_hook() { grep -qE 'pod _pane-recover|pod _after-detach'; }
 
-# off_forge <session id> <hook>: succeeds only when tmux shows the hook and it is not forge's. Some
-# versions answer "invalid option" for a hook that is not set. Any other error proves nothing.
-off_forge() {
+# places <session id> <hook>: where tmux keeps this hook. `pane-died` belongs to each window, and a session as
+# its target means only the window in front. `client-detached` belongs to the session.
+places() {
+  if [[ "$2" == pane-died ]]; then tmuxc list-windows -t "$1" -F '#{window_id}'; else printf '%s\n' "$1"; fi
+}
+
+# hooks_at <window or session id> <hook>: its lines, `pane-died[0] <value>`. Some versions answer "invalid
+# option" for a hook that is not set. Any other error proves nothing, so it fails.
+hooks_at() {
   local shown
   if ! shown="$(tmuxc show-options -t "$1" "$2" 2>&1)"; then
     [[ "$shown" == *"invalid option"* || "$shown" == *"unknown option"* ]]
     return
   fi
-  ! is_forge_hook <<<"$shown"
+  printf '%s\n' "$shown"
+}
+
+# forge_lines <window or session id> <hook>: the names of forge's hooks there, such as `pane-died[0]`.
+forge_lines() {
+  local shown line
+  shown="$(hooks_at "$1" "$2")" || return 1
+  while IFS= read -r line; do
+    if [[ "$line" == "$2["*"] "* ]] && is_forge_hook <<<"$line"; then printf '%s\n' "${line%%] *}]"; fi
+  done <<<"$shown"
+}
+
+# off_forge <session id> <hook>: succeeds only when tmux shows the hooks of every window and none is forge's.
+off_forge() {
+  local place there lines
+  there="$(places "$1" "$2" 2>/dev/null)" || return 1
+  while IFS= read -r place; do
+    lines="$(forge_lines "$place" "$2")" || return 1
+    [[ -z "$lines" ]] || return 1
+  done <<<"$there"
+}
+
+# set_line <window or session id> <hook line> <value>
+set_line() {
+  if [[ "$3" == "$UNSET_SENTINEL" ]]; then tmuxc set-hook -u -t "$1" "$2"; else tmuxc set-hook -t "$1" "$2" "$3"; fi 2>/dev/null
+}
+
+# has_value <window or session id> <hook> <value>
+has_value() {
+  local shown line
+  shown="$(hooks_at "$1" "$2")" || return 1
+  while IFS= read -r line; do [[ "$line" == "$2["*"] $3" ]] && [[ "${line#*] }" == "$3" ]] && return 0; done <<<"$shown"
+  return 1
+}
+
+# put_back <window or session id> <hook> <value>: at the place of forge's hook. A run before this one can have
+# done it already. Other hooks in the same window stay.
+put_back() {
+  local lines
+  has_value "$1" "$2" "$3" && return 0
+  lines="$(forge_lines "$1" "$2")" || return 1
+  if [[ -n "$lines" ]]; then
+    set_line "$1" "${lines%%$'\n'*}" "$3"
+  elif [[ "$3" != "$UNSET_SENTINEL" ]]; then
+    tmuxc set-hook -a -t "$1" "$2" "$3" 2>/dev/null
+  fi
 }
 
 # The sessions adopt recorded under steps.hooks — the authoritative "these were rebound" list.
@@ -238,8 +289,12 @@ FAILED=0
 # back. A server that does not run has no session left. Any other failure says nothing: fail closed, and
 # so with another tmux than the adopted one.
 SESSIONS=""
+# The run of this tmux, and the ids of its windows and sessions. A new run gives out the same ids again.
+SERVER="" PLACES=""
 if LIST="$(tmuxc list-sessions -F '#{session_id} #{session_name}' 2>&1)"; then
   while IFS= read -r line; do SESSIONS+="${line#* }"$'\n'; done <<<"$LIST"
+  SERVER="$(tmuxc display-message -p '#{pid}.#{start_time}' 2>/dev/null)" || SERVER=""
+  PLACES="$(tmuxc list-windows -a -F '#{window_id} #{session_id}' 2>/dev/null)" || PLACES=""
   socket=""
   [[ ! -f "$TMUX_RECORD" ]] || socket="$(tmuxc display-message -p '#{socket_path}' 2>/dev/null)" || socket=""
 else
@@ -265,7 +320,7 @@ is_live() { [[ -n "$SESSIONS" ]] && grep -qxF -e "$1" <<<"$SESSIONS"; }
 # The name of the log file stands in the hook as forge wrote it.
 GONE=()
 gone() {
-  local name id hook shown log other
+  local name id hook shown log other place
   is_live "$1" && return 1
   for name in "${GONE[@]:-}"; do [[ "$name" == "$1" ]] && return 0; done
   log="/tmp/forge-pod-$(printf '%s' "$1" | python3 -c 'import re,sys; sys.stdout.write(re.sub(r"[^A-Za-z0-9_-]", "_", sys.stdin.buffer.read().decode("utf-8", "surrogateescape")))').log"
@@ -274,8 +329,8 @@ gone() {
     for other in "${RECORDED[@]:-}"; do [[ "$other" == "$name" ]] && continue 2; done
     id="$(session_id "$name")" || continue
     for hook in pane-died client-detached; do
-      shown="$(tmuxc show-options -t "$id" "$hook" 2>/dev/null)" || continue
-      if [[ "$shown" == *"$log"* ]] && is_forge_hook <<<"$shown"; then
+      shown="$(places "$id" "$hook" 2>/dev/null | while IFS= read -r place; do hooks_at "$place" "$hook" || true; done)" || continue
+      if grep -F -e "$log" <<<"$shown" | is_forge_hook; then
         echo "forge-pod-unadopt: FAIL — the session '$name' was called '$1' at the adoption, and its hooks still call forge. Give it the old name for a moment (tmux rename-session), then run this again" >&2
         return 1
       fi
@@ -285,23 +340,51 @@ gone() {
   echo "forge-pod-unadopt: the session '$1' has ended since, so it has no hook to put back"
 }
 
-# --- P1-2: restore each captured hook, verified by readback.
+# --- P1-2: restore each captured hook, verified by readback. First into the very window where it was: its id
+# counts as long as this is the same run of tmux. What forge still has in the session after that gets the old
+# value too: a forge up to v1.10.0 wrote down no window, and a pod that was started anew has other ones.
+in_place() { [[ -n "$SERVER" && "$2" == "$SERVER" ]] && grep -qxF -e "$1" <<<"${PLACES// /$'\n'}"; }
 if [[ -f "$HOOKS" ]]; then
-  while IFS=$'\t' read -r session hook value || [[ -n "${session:-}" ]]; do
-    [[ -z "${session:-}" ]] && continue
+  # First whether all sessions are known, before any hook is touched.
+  while IFS=$'\t' read -r session hook value place server || [[ -n "${session:-}" ]]; do
+    [[ -z "${hook:-}" ]] || is_live "$session" || gone "$session" || FAILED=1
+  done <"$HOOKS"
+  if [[ "$FAILED" -ne 0 ]]; then
+    echo "forge-pod-unadopt: rollback NOT BEGUN — journal (frozen 'unadopting', ledger intact), backup, and shim preserved" >&2
+    exit 1
+  fi
+  while IFS=$'\t' read -r session hook value place server || [[ -n "${session:-}" ]]; do
+    [[ -n "${place:-}" ]] && in_place "$place" "$server" || continue
+    put_back "$place" "$hook" "$value" || { FAILED=1; echo "forge-pod-unadopt: FAIL — set $session/$hook" >&2; }
+  done <"$HOOKS"
+  while IFS=$'\t' read -r session hook value place server || [[ -n "${session:-}" ]]; do
+    if [[ -z "${hook:-}" ]]; then
+      # A forge up to v1.10.0 wrote a second hook of the same window on a line of its own.
+      [[ -z "${session:-}" ]] || echo "forge-pod-unadopt: a second hook beside that of cosmux goes nowhere: $session"
+      continue
+    fi
     gone "$session" && continue
     if ! id="$(session_id "$session")"; then
       echo "forge-pod-unadopt: FAIL — session '$session' unreachable; cannot verify restore" >&2
       FAILED=1; continue
     fi
-    if [[ "$value" == "$UNSET_SENTINEL" ]]; then
-      tmuxc set-hook -u -t "$id" "$hook" 2>/dev/null || { FAILED=1; echo "forge-pod-unadopt: FAIL — unset $session/$hook" >&2; continue; }
-    else
-      tmuxc set-hook -t "$id" "$hook" "$value" 2>/dev/null || { FAILED=1; echo "forge-pod-unadopt: FAIL — set $session/$hook" >&2; continue; }
-    fi
+    left=0 back=0
+    while IFS= read -r at; do
+      while IFS= read -r line; do
+        [[ -z "$line" ]] && continue
+        left=1
+        set_line "$at" "$line" "$value" || { FAILED=1; echo "forge-pod-unadopt: FAIL — set $session/$hook" >&2; }
+      done <<<"$(forge_lines "$at" "$hook")"
+      ! has_value "$at" "$hook" "$value" || back=1
+    done <<<"$(places "$id" "$hook" 2>/dev/null)"
     if ! off_forge "$id" "$hook"; then
       echo "forge-pod-unadopt: FAIL — $session/$hook still forge-owned after restore, or unreadable" >&2
       FAILED=1
+    elif [[ "$value" != "$UNSET_SENTINEL" ]] && ! { [[ -n "${place:-}" ]] && in_place "$place" "$server"; }; then
+      # The window was closed since, or an older forge did not write down which one it was.
+      if [[ "$back" -eq 0 ]] || [[ "$left" -eq 0 && -n "${server:-}" && "$server" == "$SERVER" ]]; then
+        echo "forge-pod-unadopt: a $hook hook of the session '$session' goes nowhere: its window, or forge's hook in it, is not there any more. It was: $value"
+      fi
     fi
   done <"$HOOKS"
 fi

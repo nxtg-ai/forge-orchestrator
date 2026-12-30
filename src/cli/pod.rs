@@ -16,7 +16,7 @@ use crate::pod::error::Result;
 use crate::pod::journal::require_production_write;
 use crate::pod::state;
 use crate::pod::templates;
-use crate::pod::tmux::{PodSpawner, Tmux};
+use crate::pod::tmux::{PodSpawner, Tmux, complete_hooks};
 use crate::pod::{preflight, recover};
 
 /// Exit code for "the check ran and found problems", distinct from an operational error (1).
@@ -44,6 +44,7 @@ pub fn start(name: &str, force: bool, attach: bool) -> Result<i32> {
     require_production_write()?;
 
     if !force && runs_unlisted(&pod)? {
+        complete_hooks(&pod)?;
         state::record_spawn(&pod, &path)?;
         println!(
             "{} pod '{}' runs already, and is on the list now. Nothing in it was started again",
