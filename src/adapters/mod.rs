@@ -8,6 +8,20 @@ use crate::core::task::Task;
 use std::path::Path;
 use std::process::Command;
 
+/// A prompt as it is typed into the terminal of an agent: one line, and Enter only at its end. The text of
+/// a spec can hold a line end that sends half of it, or the start of a key.
+pub(crate) fn typed(prompt: &str, task: &Task) -> String {
+    let line: String = prompt
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let file = match task.elsewhere() {
+        Some(_) => format!(" The same with its line breaks: {}", task.file()),
+        None => String::new(),
+    };
+    format!("{line}{file}\r")
+}
+
 /// Read the digit run immediately AFTER the last occurrence of `prefix`, as a clamped percent.
 /// Case-insensitive on the caller's side (pass a lowercased haystack). Pure.
 pub(crate) fn pct_after(haystack: &str, prefix: &str) -> Option<u8> {
@@ -171,4 +185,25 @@ pub struct ExecutionResult {
     pub success: bool,
     pub output: String,
     pub exit_code: i32,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::adapters::{claude::ClaudeAdapter, gemini::GeminiAdapter};
+
+    /// A title and a description can come from anywhere, not only from a spec that forge has read.
+    #[test]
+    fn a_typed_prompt_has_one_enter_and_it_is_the_last_key() {
+        let task = Task::new("T-001", "Log\rin\u{1b}[2J", "one\r\ntwo\tthree\u{9b}\u{3}");
+        for typed in [
+            ClaudeAdapter.initial_input(&task).unwrap(),
+            GeminiAdapter.initial_input(&task).unwrap(),
+        ] {
+            let line = typed.strip_suffix('\r').unwrap();
+            assert!(!line.contains(|c: char| c.is_control()), "{line:?}");
+            assert!(line.contains("one  two three"), "{line:?}");
+            assert!(!line.contains(".forge/tasks"), "it has no text of a spec");
+        }
+    }
 }

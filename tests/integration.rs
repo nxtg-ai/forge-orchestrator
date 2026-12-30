@@ -341,6 +341,162 @@ fn a_task_that_somebody_worded_anew_does_not_stop_a_second_plan() {
     assert!(!world.0.path().join(".forge/tasks/T-004.json").exists());
 }
 
+/// A plan as a forge up to v1.10.0 left it: of a heading only its name came along.
+fn as_of_v1_10(world: &Planned, ids: &[&str]) {
+    for id in ids {
+        world.change(id, |task| {
+            task.as_object_mut().unwrap().remove("spec_text");
+            task["acceptance_criteria"] = serde_json::json!([]);
+            task["depends_on"] = serde_json::json!([]);
+        });
+    }
+}
+
+const LOGIN: &str = "## Login\nWith mail.\n\nAcceptance:\n- it locks\n\n";
+
+#[test]
+fn a_changed_text_is_named_and_taken_over_only_when_somebody_says_so() {
+    let world = Planned::new(&format!("{LOGIN}## Cart\nItems.\n"));
+    world.change("T-002", |task| task["description"] = "My own words".into());
+    let cart = "## Cart\nDepends on: Login\nItems and the sum.\n\nAcceptance: the sum is right\n";
+    let before = world.files();
+    let (works, said) = world.plan(&format!("{LOGIN}{cart}"));
+    assert!(
+        works && said.contains("another text now for T-002."),
+        "{said}"
+    );
+    assert!(said.contains("forge task text T-002 --keep"), "{said}");
+    assert!(world.files() == before, "{said}");
+
+    // Somebody works on it.
+    world.change("T-002", |task| task["status"] = "in_progress".into());
+    let before = world.files();
+    let (works, said) = world.forge(&["task", "text", "T-002"]);
+    assert!(!works && said.contains("when it is free again"), "{said}");
+    assert!(world.files() == before);
+    world.change("T-002", |task| task["status"] = "pending".into());
+
+    let (works, said) = world.forge(&["task", "text", "T-002"]);
+    assert!(
+        works && said.contains("Before:") && said.contains("| Items."),
+        "{said}"
+    );
+    let task = world.task("T-002");
+    assert_eq!(task["spec_text"]["text"], "Items and the sum.");
+    assert_eq!(task["acceptance_criteria"][0], "the sum is right");
+    assert_eq!(task["depends_on"][0], "T-001");
+    assert_eq!(task["description"], "My own words");
+    let (works, said) = world.forge(&["task", "text", "T-002"]);
+    assert!(works && said.contains("has this text already"), "{said}");
+    let (_, said) = world.forge(&["plan", "--generate"]);
+    assert!(!said.contains("another text"), "{said}");
+
+    // It keeps its words, until the spec changes once more.
+    world.plan(&format!("{LOGIN}{cart}And more.\n"));
+    let (works, said) = world.forge(&["task", "text", "T-002", "--keep"]);
+    assert!(works && said.contains("keeps its own words"), "{said}");
+    assert_eq!(
+        world.task("T-002")["spec_text"]["text"],
+        "Items and the sum."
+    );
+    let (_, said) = world.forge(&["plan", "--generate"]);
+    assert!(!said.contains("another text"), "{said}");
+    let (_, said) = world.plan(&format!("{LOGIN}{cart}Even more.\n"));
+    assert!(said.contains("another text now for T-002"), "{said}");
+
+    // A finished one: its text is no work to do.
+    world.change("T-002", |task| task["status"] = "completed".into());
+    let (_, said) = world.forge(&["plan", "--generate"]);
+    assert!(said.contains("that work is finished"), "{said}");
+    let (works, said) = world.forge(&["task", "text", "T-002"]);
+    assert!(!works && said.contains("a heading of its own"), "{said}");
+    assert!(world.forge(&["task", "text", "T-002", "--keep"]).0);
+    let (_, said) = world.forge(&["plan", "--generate"]);
+    assert!(!said.contains("another text"), "{said}");
+}
+
+#[test]
+fn a_plan_of_an_older_forge_takes_the_texts_when_asked() {
+    let spec = format!("{LOGIN}## Cart\nDepends on: Login\nItems.\n\n## Bare\n");
+    let world = Planned::new(&spec);
+    as_of_v1_10(&world, &["T-001", "T-002", "T-003"]);
+    world.change("T-001", |task| task["description"] = "My own words".into());
+    let before = world.files();
+    let (works, said) = world.plan(&spec);
+    assert!(works && said.contains("0 new, 3 already there"), "{said}");
+    assert!(
+        said.contains("not in the task yet, for T-001, T-002."),
+        "{said}"
+    );
+    assert!(world.files() == before, "{said}");
+
+    let (works, said) = world.forge(&["task", "text", "T-001", "T-002"]);
+    assert!(works && !said.contains("Before:"), "{said}");
+    assert_eq!(world.task("T-001")["description"], "My own words");
+    assert_eq!(world.task("T-001")["spec_text"]["text"], "With mail.");
+    assert_eq!(world.task("T-002")["depends_on"][0], "T-001");
+    let (_, said) = world.forge(&["plan", "--generate"]);
+    assert!(!said.contains("not in the task yet"), "{said}");
+
+    // An order that somebody made by hand stays while the spec names none.
+    as_of_v1_10(&world, &["T-001"]);
+    world.change("T-001", |task| {
+        task["depends_on"] = serde_json::json!(["T-003"])
+    });
+    assert!(world.forge(&["task", "text", "T-001"]).0);
+    assert_eq!(world.task("T-001")["depends_on"][0], "T-003");
+    // And no task comes to wait for itself.
+    let before = world.files();
+    world.plan(&format!("{spec}Depends on: Cart\n"));
+    let (works, said) = world.forge(&["task", "text", "T-003"]);
+    assert!(!works && said.contains("would wait for"), "{said}");
+    assert!(world.files() == before);
+
+    // The openai brain gives its tasks a text of their own, so nothing is missing there.
+    let world = Planned::new(LOGIN);
+    as_of_v1_10(&world, &["T-001"]);
+    world.change("T-001", |task| {
+        task["description"] = "A page with a form".into()
+    });
+    let (works, said) = world.plan(LOGIN);
+    assert!(works && !said.contains("not in the task yet"), "{said}");
+}
+
+#[test]
+fn an_order_that_cannot_be_kept_ends_the_plan_before_anything_is_written() {
+    let world = Planned::new(LOGIN);
+    let before = world.files();
+    for (cart, why) in [
+        (
+            "## Cart\nDepends on: Logn\n",
+            "no heading of the spec is called \"Logn\"",
+        ),
+        (
+            "## Cart\nDepends on: Pay\n## Pay\nDepends on: Cart\n",
+            "circle",
+        ),
+    ] {
+        let (works, said) = world.plan(&format!("{LOGIN}{cart}"));
+        assert!(!works && said.contains(why), "{said}");
+        assert!(world.files() == before, "{said}");
+    }
+    let (works, said) = world.plan(&format!("{LOGIN}## Cart\nDepends on: Login\n"));
+    assert!(works, "{said}");
+    assert_eq!(world.task("T-002")["depends_on"][0], "T-001");
+    // The first one comes after a piece that has no task yet.
+    let spec = "## Login\nDepends on: Mail\n## Cart\nDepends on: Login\n## Mail\n";
+    std::fs::write(world.0.path().join("SPEC.md"), spec).unwrap();
+    let (works, said) = world.forge(&["task", "text", "T-001"]);
+    assert!(!works && said.contains("which has no task yet"), "{said}");
+
+    // Without a spec, any text can say it about anything.
+    std::fs::remove_file(world.0.path().join("SPEC.md")).unwrap();
+    let readme = "# App\n\n## Install\nDepends on: numpy\n";
+    std::fs::write(world.0.path().join("README.md"), readme).unwrap();
+    let (works, said) = world.forge(&["plan", "--generate"]);
+    assert!(works && said.contains("1 new"), "{said}");
+}
+
 #[test]
 fn test_plan_show_template_after_init() {
     let dir = TempDir::new().unwrap();

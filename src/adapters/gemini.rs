@@ -46,7 +46,9 @@ impl GeminiAdapter {
                     "### {}: {}\n\n{}\n\n",
                     task.id, task.title, task.description
                 ));
-                if !task.acceptance_criteria.is_empty() {
+                if let Some(place) = task.elsewhere() {
+                    content.push_str(&format!("{place}\n\n"));
+                } else if !task.acceptance_criteria.is_empty() {
                     content.push_str("**Acceptance Criteria:**\n");
                     for c in &task.acceptance_criteria {
                         content.push_str(&format!("- [ ] {c}\n"));
@@ -144,9 +146,7 @@ impl ToolAdapter for GeminiAdapter {
 
     fn initial_input(&self, task: &Task) -> Option<String> {
         let task_type = task.task_type.as_deref().unwrap_or("");
-        let prompt = build_gemini_prompt(task, task_type).replace('\n', " ");
-        // \r = Enter to submit the prompt
-        Some(format!("{}\r", prompt))
+        Some(super::typed(&build_gemini_prompt(task, task_type), task))
     }
 
     /// agy shows "? for shortcuts" when idle/ready; switches to "esc to cancel" while generating.
@@ -270,7 +270,7 @@ pub(crate) fn build_gemini_prompt(task: &Task, task_type: &str) -> String {
              If tests fail or coverage is missing, report the specific failures.",
             id = task.id,
             title = task.title,
-            desc = task.description,
+            desc = task.brief(),
         ),
         "review" => format!(
             "You are working on task {id}: {title}\n\n\
@@ -281,7 +281,7 @@ pub(crate) fn build_gemini_prompt(task: &Task, task_type: &str) -> String {
              When done, summarize your findings.",
             id = task.id,
             title = task.title,
-            desc = task.description,
+            desc = task.brief(),
         ),
         _ => format!(
             "Complete task {id}: {title}\n\nDescription: {desc}\n\n\
@@ -294,7 +294,7 @@ pub(crate) fn build_gemini_prompt(task: &Task, task_type: &str) -> String {
              When done, summarize what you did.",
             id = task.id,
             title = task.title,
-            desc = task.description,
+            desc = task.brief(),
         ),
     }
 }

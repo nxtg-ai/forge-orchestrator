@@ -296,6 +296,7 @@ mod tests {
             id: id.to_string(),
             title: format!("Task {id}"),
             description: String::new(),
+            spec_text: None,
             status,
             assigned_to: Some(AgentType::Claude),
             task_type: Some("implement".to_string()),

@@ -92,6 +92,16 @@ impl std::str::FromStr for AgentType {
     }
 }
 
+/// What the spec says about a task, below its heading. The description stays the short line, which other
+/// parts of forge read; the text goes only to the agent that works on the task, and into the task's file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpecText {
+    /// The text below the heading, without the files, the order and the acceptance points.
+    pub text: String,
+    /// Checksum of all that stood below the heading when the task took it over, or kept its own words.
+    pub seen: String,
+}
+
 /// A unit of work in the Forge orchestration system.
 ///
 /// Tasks are persisted as both markdown (`.md`) and JSON (`.json`) files
@@ -104,6 +114,9 @@ pub struct Task {
     pub title: String,
     /// Detailed description of what the task requires.
     pub description: String,
+    /// What the spec says about it. `None` when it says nothing, and in tasks of a forge up to v1.10.0.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spec_text: Option<SpecText>,
     /// Current lifecycle status.
     pub status: TaskStatus,
     /// Agent assigned to execute this task, or `None` if unassigned.
@@ -186,6 +199,7 @@ impl Task {
             id: id.into(),
             title: title.into(),
             description: description.into(),
+            spec_text: None,
             status: TaskStatus::Pending,
             assigned_to: None,
             task_type: None,
@@ -214,6 +228,32 @@ impl Task {
             .any(|dep| !completed_tasks.contains(dep))
     }
 
+    /// The text of the spec for this task, when there is some.
+    fn text(&self) -> Option<&str> {
+        let text = self.spec_text.as_ref()?.text.as_str();
+        (!text.is_empty()).then_some(text)
+    }
+
+    /// The description for the agent that works on this task: with the whole text of the spec.
+    pub(crate) fn brief(&self) -> String {
+        match self.text() {
+            Some(text) => format!("{}\n\nThe spec says:\n\n{text}", self.description),
+            None => self.description.clone(),
+        }
+    }
+
+    /// Where to read what the spec says, for lists of many tasks: it can be long.
+    pub(crate) fn elsewhere(&self) -> Option<String> {
+        let spec = self.spec_text.as_ref()?;
+        (!spec.text.is_empty() || !self.acceptance_criteria.is_empty())
+            .then(|| format!("What the spec says about it: `{}`", self.file()))
+    }
+
+    /// The file for reading, as seen from the project's folder.
+    pub(crate) fn file(&self) -> String {
+        format!(".forge/tasks/{}.md", self.id)
+    }
+
     /// Write task as a markdown file to .forge/tasks/
     pub fn write_to_file(&self, forge_dir: &Path) -> anyhow::Result<()> {
         let tasks_dir = forge_dir.join("tasks");
@@ -228,7 +268,7 @@ impl Task {
              **Parent:** {parent}\n\
              **Created:** {created}\n\
              **Updated:** {updated}\n\n\
-             ## Description\n\n{description}\n\n\
+             ## Description\n\n{description}\n\n{spec}\
              ## Dependencies\n\n{deps}\n\n\
              ## Locked Files\n\n{files}\n\n\
              ## Acceptance Criteria\n\n{criteria}\n{outcome}",
@@ -250,6 +290,9 @@ impl Task {
             created = self.created_at.format("%Y-%m-%d %H:%M UTC"),
             updated = self.updated_at.format("%Y-%m-%d %H:%M UTC"),
             description = self.description,
+            spec = self.text().map_or_else(String::new, |text| format!(
+                "## What the spec says\n\n{text}\n\n"
+            )),
             deps = if self.depends_on.is_empty() {
                 "None".to_string()
             } else {
@@ -640,18 +683,26 @@ impl TaskManager {
                     "VERIFY task {} by RUNNING tests, type checker, and linter.\n\
                      Do NOT just read the code — actively execute verification commands.\n\n\
                      Original task: {}\n\n\
-                     Original criteria:\n{}\n\n\
+                     {}\
                      Your job: Confirm these criteria are met by running the actual test suite, \
                      type checker, and linter. Report specific pass/fail results.",
                     task.id,
                     task.description,
-                    task.acceptance_criteria
-                        .iter()
-                        .map(|c| format!("- {c}"))
-                        .collect::<Vec<_>>()
-                        .join("\n")
+                    match task.spec_text {
+                        // They follow as the criteria of this task, and would stand in every list twice.
+                        Some(_) => String::new(),
+                        None => {
+                            let criteria: Vec<String> = task
+                                .acceptance_criteria
+                                .iter()
+                                .map(|c| format!("- {c}"))
+                                .collect();
+                            format!("Original criteria:\n{}\n\n", criteria.join("\n"))
+                        }
+                    }
                 ),
             );
+            verify_task.spec_text = task.spec_text.clone();
             verify_task.parent_task = Some(task.id.clone());
             verify_task.phase = Some(TaskPhase::Verify);
             verify_task.task_type = Some("verify".to_string());
