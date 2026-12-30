@@ -14,6 +14,7 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
+use super::adopt::{HookOwner, classify_hook};
 use super::config::{PodConfig, Window, pane_dir};
 use super::error::{PodError, Result};
 
@@ -44,6 +45,8 @@ pub enum Existence {
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Asked {
     pub socket: Option<String>,
+    /// Which run of that tmux: a new one gives out the ids of windows from the start again.
+    pub server: Option<String>,
     pub sessions: Vec<String>,
 }
 
@@ -57,9 +60,15 @@ fn no_server(stderr: &str) -> Option<Asked> {
     })?;
     Some(Asked {
         socket: Some(socket.to_string()),
+        server: None,
         sessions: Vec::new(),
     })
 }
+
+/// The tmux option that says which pane of the pod file a pane is: `<window>.<pane>.<session id>`, both
+/// counted from 0. A pane keeps it when it moves, when its window gets another name, and when it is
+/// started again. The id of the session: a pane can be moved into another pod.
+pub const PANE_MARK: &str = "@forge_pane";
 
 pub struct Tmux;
 
@@ -67,18 +76,32 @@ impl Tmux {
     /// All sessions, and which tmux that is. A server that does not run has none; one that does not
     /// answer is an error.
     pub fn ask() -> Result<Asked> {
-        let out = match Self::run(&["list-sessions", "-F", "#{session_name}"]) {
+        // It can also end between the two questions.
+        match Self::ask_running() {
             Err(PodError::TmuxFailed { cmd, code, stderr }) => {
-                return no_server(&stderr).ok_or(PodError::TmuxFailed { cmd, code, stderr });
+                no_server(&stderr).ok_or(PodError::TmuxFailed { cmd, code, stderr })
             }
-            other => other?,
-        };
+            other => other,
+        }
+    }
+
+    fn ask_running() -> Result<Asked> {
+        let out = Self::run(&["list-sessions", "-F", "#{session_name}"])?;
         let sessions = String::from_utf8_lossy(&out.stdout);
         let sessions = sessions.lines().map(String::from).collect();
-        let out = Self::run(&["display-message", "-p", "#{socket_path}"])?;
-        let socket = String::from_utf8_lossy(&out.stdout).trim_end().to_string();
-        let socket = (!socket.is_empty()).then_some(socket);
-        Ok(Asked { socket, sessions })
+        let out = Self::run(&[
+            "display-message",
+            "-p",
+            "#{pid}.#{start_time} #{socket_path}",
+        ])?;
+        let said = String::from_utf8_lossy(&out.stdout);
+        let (server, socket) = said.trim_end().split_once(' ').unwrap_or_default();
+        let some = |text: &str| (!text.is_empty()).then(|| text.to_string());
+        Ok(Asked {
+            socket: some(socket),
+            server: some(server),
+            sessions,
+        })
     }
 
     /// Probe for tmux. A missing binary is a *clear degradation*, not a panic — the Lego Snap
@@ -96,14 +119,26 @@ impl Tmux {
 
     pub fn run(args: &[&str]) -> Result<Output> {
         tracing::debug!("tmux {}", args.join(" "));
-        let out = tmux_command()
-            .args(args)
-            .output()
-            .map_err(|e| PodError::TmuxFailed {
-                cmd: format!("tmux {}", args.join(" ")),
-                code: -1,
-                stderr: e.to_string(),
-            })?;
+        let ask = || {
+            tmux_command()
+                .args(args)
+                .output()
+                .map_err(|e| PodError::TmuxFailed {
+                    cmd: format!("tmux {}", args.join(" ")),
+                    code: -1,
+                    stderr: e.to_string(),
+                })
+        };
+        let mut out = ask()?;
+        // The server ends with its last session. Asked in that moment it breaks off; asked again, there is
+        // none, or a new one. What it was told is gone with it, so nothing happens twice.
+        for _ in 0..20 {
+            if out.status.success() || !out.stderr.starts_with(b"server exited unexpectedly") {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            out = ask()?;
+        }
         if !out.status.success() {
             return Err(PodError::TmuxFailed {
                 cmd: format!("tmux {}", args.join(" ")),
@@ -139,7 +174,8 @@ impl Tmux {
     /// tmux exit). An earlier version shelled out to `tmux` directly: it ignored
     /// `FORGE_POD_TMUX_SOCKET` (hitting the operator's real server) and swallowed the exit status, so
     /// a failed enumeration looked like "no dead panes".
-    /// Format: `pane_dead|pane_index|pane_id|window`. The name is free text, so it comes last.
+    /// Format: `pane_dead|pane_index|pane_id|window_id|session_id|mark|window`. The name is free text, so
+    /// it comes last. The mark is that of [`PANE_MARK`], empty on a pane that forge did not make.
     pub fn list_panes_for(session: &str) -> Result<String> {
         let out = Self::run(&[
             "list-panes",
@@ -147,7 +183,7 @@ impl Tmux {
             &Self::session_target(session)?,
             "-s",
             "-F",
-            "#{pane_dead}|#{pane_index}|#{pane_id}|#{window_name}",
+            "#{pane_dead}|#{pane_index}|#{pane_id}|#{window_id}|#{session_id}|#{@forge_pane}|#{window_name}",
         ])?;
         Ok(String::from_utf8_lossy(&out.stdout).into_owned())
     }
@@ -374,40 +410,84 @@ impl<'a> PodSpawner<'a> {
         Ok(())
     }
 
-    /// Install `pane-died` / `client-detached` hooks on a pod **forge itself spawned**.
+    /// Mark the panes, and install the `pane-died` / `client-detached` hooks, on a pod **forge itself
+    /// spawned**.
     ///
-    /// This is not the held "hook-rebind" work: rebinding means re-pointing *existing live cosmux
-    /// sessions* at forge, which is a migration action and remains unimplemented. Installing hooks
-    /// on a session this process just created is ordinary `start` behaviour.
+    /// This is not the "hook-rebind" work: rebinding means re-pointing *existing live cosmux sessions* at
+    /// forge, see [`super::adopt`]. Installing hooks on a session this process just created is ordinary
+    /// `start` behaviour.
     fn install_session_hooks(&self) -> Result<()> {
         let session = &self.pod.name;
-        let exe = current_exe();
-        // The pod runs without its hooks (older tmux versions may not know them), so a failure does
-        // not stop it. But the user has to know that recovery will not.
-        let set = |kind: SessionHook| {
-            if let Err(e) = Tmux::set_hook(session, kind, &forge_hook(&exe, kind, session)) {
-                eprintln!(
-                    "forge: pod '{session}' runs without its {} hook: {e}",
-                    kind.tmux_name()
-                );
-            }
-        };
-
-        if !self.pod.on_pane_dead.is_empty() {
-            set(SessionHook::PaneDied);
-            // Keep dead panes around so the hook can observe them.
-            if let Err(e) = Tmux::session_target(session)
-                .and_then(|id| Tmux::run(&["set-option", "-t", &id, "remain-on-exit", "on"]))
-            {
-                eprintln!("forge: pod '{session}' keeps no dead panes, so none is recovered: {e}");
-            }
+        if !self.pod.on_pane_dead.is_empty()
+            && let Err(e) = self.keep_dead_panes()
+        {
+            eprintln!("forge: pod '{session}' keeps no dead panes, so none is recovered: {e}");
         }
+        install_hooks(self.pod);
+        Ok(())
+    }
 
-        if !self.pod.after_detach.is_empty() {
-            set(SessionHook::ClientDetached);
+    /// Keep the dead panes of the pod around, so the hook can observe them, and mark each with its place
+    /// in the file. Only those: a pane that the user opens beside them closes as usual.
+    fn keep_dead_panes(&self) -> Result<()> {
+        let session = Tmux::session_target(&self.pod.name)?;
+        let windows = Tmux::window_ids(&self.pod.name)?;
+        for (at, (id, window)) in windows.iter().zip(&self.pod.windows).enumerate() {
+            let panes = Tmux::run(&["list-panes", "-t", id, "-F", "#{pane_id}"])?;
+            let panes = String::from_utf8_lossy(&panes.stdout).into_owned();
+            let panes: Vec<&str> = panes.lines().collect();
+            for (pane, tmux_id) in panes.iter().enumerate() {
+                // One has ended already, so which one is which is not sure any more.
+                let mark = format!("{at}.{pane}.{session}");
+                let marked = windows.len() == self.pod.windows.len()
+                    && panes.len() == window.panes.len()
+                    && Tmux::run(&["set-option", "-p", "-t", tmux_id, PANE_MARK, &mark]).is_ok();
+                // Older tmux versions have no options for one pane.
+                let scope = if marked { "-p" } else { "-w" };
+                Tmux::run(&["set-option", scope, "-t", tmux_id, "remain-on-exit", "on"])?;
+            }
         }
         Ok(())
     }
+}
+
+/// Set the hooks of a pod that it does not have yet. For `pane-died` that is one in every window.
+///
+/// The pod runs without its hooks (older tmux versions may not know them), so a failure does not stop it.
+/// But the user has to know that recovery will not.
+fn install_hooks(pod: &PodConfig) {
+    let (session, exe) = (&pod.name, current_exe());
+    let set = |kind: SessionHook| -> Result<()> {
+        let hook = forge_hook(&exe, kind, session);
+        for place in Tmux::hook_places(session, kind)? {
+            Tmux::put_hook(&place, kind, &hook)?;
+        }
+        Ok(())
+    };
+    let wanted = [
+        (SessionHook::PaneDied, &pod.on_pane_dead),
+        (SessionHook::ClientDetached, &pod.after_detach),
+    ];
+    for (kind, _) in wanted.into_iter().filter(|(_, run)| !run.is_empty()) {
+        if let Err(e) = set(kind) {
+            eprintln!(
+                "forge: pod '{session}' runs without its {} hook: {e}",
+                kind.tmux_name()
+            );
+        }
+    }
+}
+
+/// A pod that a forge up to v1.10.0 started has its hook in one window only. The others get it, and keep
+/// their dead panes.
+pub fn complete_hooks(pod: &PodConfig) -> Result<()> {
+    if !pod.on_pane_dead.is_empty() {
+        for id in &Tmux::window_ids(&pod.name)? {
+            Tmux::run(&["set-option", "-w", "-t", id, "remain-on-exit", "on"])?;
+        }
+    }
+    install_hooks(pod);
+    Ok(())
 }
 
 /// The forge binary path, used verbatim inside the hooks it installs. Falls back to the bare name
@@ -495,39 +575,118 @@ fn hook_word(text: &str) -> String {
     word
 }
 
+/// One hook as tmux shows it: in which window or session, at which number, and what it runs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Hook {
+    /// The tmux id: `@3` for `pane-died`, `$1` for `client-detached`.
+    pub place: String,
+    pub index: u32,
+    pub runs: String,
+}
+
+/// What `show-options` prints for one hook: a line `pane-died[0] <value>` for each. A hook that is not set
+/// prints nothing, or its name alone.
+fn hook_lines(place: &str, name: &str, shown: &str) -> Vec<Hook> {
+    let line = |line: &str| {
+        let (index, runs) = line
+            .strip_prefix(name)?
+            .strip_prefix('[')?
+            .split_once("] ")?;
+        Some(Hook {
+            place: place.to_string(),
+            index: index.parse().ok()?,
+            runs: runs.trim_end().to_string(),
+        })
+    };
+    shown.lines().filter_map(line).collect()
+}
+
 impl Tmux {
-    /// Read a session hook's value, `None` when the hook is unset. A session that is not there, or a
-    /// tmux that cannot answer, is an error: read as "unset", the hook would be skipped silently.
-    ///
-    /// tmux prints `pane-died[0] <value>`; the value is everything after the first `] `. For an unset
-    /// hook it prints nothing, or, in some versions, fails with "invalid option".
-    pub fn show_hook(session: &str, kind: SessionHook) -> Result<Option<String>> {
-        let target = Self::session_target(session)?;
-        let line = match Self::run(&["show-options", "-t", &target, kind.tmux_name()]) {
-            Ok(out) => String::from_utf8_lossy(&out.stdout).trim_end().to_string(),
+    /// The tmux ids of the windows of a session, in order.
+    pub fn window_ids(session: &str) -> Result<Vec<String>> {
+        let session = Self::session_target(session)?;
+        let out = Self::run(&["list-windows", "-t", &session, "-F", "#{window_id}"])?;
+        let ids = String::from_utf8_lossy(&out.stdout);
+        Ok(ids.lines().map(String::from).collect())
+    }
+
+    /// Where tmux keeps this hook: in each window, or in the session. A session as the target of a hook
+    /// that belongs to a window means only the window in front.
+    pub fn hook_places(session: &str, kind: SessionHook) -> Result<Vec<String>> {
+        Ok(match kind {
+            SessionHook::PaneDied => Self::window_ids(session)?,
+            SessionHook::ClientDetached => vec![Self::session_target(session)?],
+        })
+    }
+
+    /// The hooks of this kind in one window or session. One that is not there, or a tmux that cannot
+    /// answer, is an error: read as "unset", the hook would be skipped silently.
+    pub fn hooks_at(place: &str, kind: SessionHook) -> Result<Vec<Hook>> {
+        match Self::run(&["show-options", "-t", place, kind.tmux_name()]) {
+            Ok(out) => {
+                let shown = String::from_utf8_lossy(&out.stdout);
+                Ok(hook_lines(place, kind.tmux_name(), &shown))
+            }
+            // What some versions say for a hook that is not set.
             Err(PodError::TmuxFailed { stderr, .. })
                 if stderr.contains("invalid option") || stderr.contains("unknown option") =>
             {
-                return Ok(None);
+                Ok(Vec::new())
             }
-            Err(e) => return Err(e),
-        };
-        Ok(line.split_once("] ").map(|(_, value)| value.to_string()))
+            Err(e) => Err(e),
+        }
     }
 
-    /// Set a session hook to a literal value (passed as one argv element — no shell re-parse).
-    pub fn set_hook(session: &str, kind: SessionHook, value: &str) -> Result<()> {
-        let target = Self::session_target(session)?;
-        Tmux::run(&["set-hook", "-t", &target, kind.tmux_name(), value])?;
+    /// The hooks of this kind in all windows of a session.
+    pub fn hooks(session: &str, kind: SessionHook) -> Result<Vec<Hook>> {
+        let mut all = Vec::new();
+        for place in Self::hook_places(session, kind)? {
+            match Self::hooks_at(&place, kind) {
+                Ok(hooks) => all.extend(hooks),
+                // The window was closed in this moment.
+                Err(e) if Self::hook_places(session, kind)?.contains(&place) => return Err(e),
+                Err(_) => {}
+            }
+        }
+        Ok(all)
+    }
+
+    /// Put another value in the place of this hook, passed as one argument (no shell reads it again). Other
+    /// hooks at the same window stay.
+    pub fn replace_hook(hook: &Hook, kind: SessionHook, value: &str) -> Result<()> {
+        let line = format!("{}[{}]", kind.tmux_name(), hook.index);
+        Self::run(&["set-hook", "-t", &hook.place, &line, value])?;
         Ok(())
     }
 
-    /// Remove a session hook entirely.
-    pub fn unset_hook(session: &str, kind: SessionHook) -> Result<()> {
-        // `-u` on an already-unset hook is not an error.
-        let target = Self::session_target(session)?;
-        Tmux::run(&["set-hook", "-u", "-t", &target, kind.tmux_name()])?;
+    pub fn remove_hook(hook: &Hook, kind: SessionHook) -> Result<()> {
+        let line = format!("{}[{}]", kind.tmux_name(), hook.index);
+        Self::run(&["set-hook", "-u", "-t", &hook.place, &line])?;
         Ok(())
+    }
+
+    /// Forge's own hook for this window or session: in the place of an older one of forge, else beside those
+    /// that are there.
+    pub fn put_hook(place: &str, kind: SessionHook, value: &str) -> Result<()> {
+        let there = Self::hooks_at(place, kind)?;
+        let ours = |hook: &&Hook| classify_hook(Some(&hook.runs)) == HookOwner::Forge;
+        match there.iter().find(ours) {
+            Some(hook) => Self::replace_hook(hook, kind, value),
+            None => Self::add_hook(place, kind, value),
+        }
+    }
+
+    /// Add a hook beside those that are there.
+    pub fn add_hook(place: &str, kind: SessionHook, value: &str) -> Result<()> {
+        Self::run(&["set-hook", "-a", "-t", place, kind.tmux_name(), value])?;
+        Ok(())
+    }
+
+    /// The ids of all windows and sessions of this tmux.
+    pub fn all_places() -> Result<Vec<String>> {
+        let out = Self::run(&["list-windows", "-a", "-F", "#{window_id} #{session_id}"])?;
+        let ids = String::from_utf8_lossy(&out.stdout);
+        Ok(ids.split_whitespace().map(String::from).collect())
     }
 }
 

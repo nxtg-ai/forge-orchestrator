@@ -39,7 +39,7 @@ use std::path::{Path, PathBuf};
 use super::config::expand_path;
 use super::error::{PodError, Result};
 use super::journal::{self, Authority, CommitOutcome, StepState, TransitionState};
-use super::tmux::{SessionHook, Tmux, current_exe, forge_hook, hook_log};
+use super::tmux::{Asked, Hook, SessionHook, Tmux, current_exe, forge_hook, hook_log};
 use crate::core::whole_file::{write_atomic, write_unless_changed};
 
 /// Redirects the installed shim path. Test isolation only — unset in production.
@@ -385,48 +385,39 @@ pub fn hooks_backup_path() -> PathBuf {
     journal::journal_dir().join("pod-adoption.hooks")
 }
 
-/// Which originals to back up, given what the hooks read now and what is already captured — **pure**.
+/// Which hooks to write down before forge takes their place: those of cosmux that are not written down yet,
+/// each with its window — **pure**.
 ///
-/// The rule that keeps rollback un-wedgeable across a resume: back up a hook **only** if it currently
-/// reads cosmux (the thing we are about to overwrite) **and** it is not already in the backup. On a
-/// resume after a partial rebind, an already-rebound hook reads *forge* — capturing that as the
-/// "original" would make rollback restore the hook to forge and then fail its own verify. Because we
-/// only ever rebind cosmux-owned hooks, an absent/foreign hook is never touched and so never needs a
-/// backup entry — which is why the writer never emits the unset sentinel; [`parse_hook_backup`]
-/// still accepts it for forward-compatibility.
+/// The rule that keeps rollback un-wedgeable across a resume: only what reads *cosmux* now is an original.
+/// After a partial rebind a hook reads *forge*; written down as the "original", it would make the rollback
+/// put forge back. A foreign hook is never touched, so it needs no entry, which is why the writer never
+/// emits the unset sentinel; [`parse_hook_backup`] still accepts it for forward-compatibility.
 pub fn plan_backup(
-    current: &[(SessionHook, Option<String>)],
-    already: &std::collections::HashSet<String>,
-) -> Vec<(SessionHook, String)> {
-    current
-        .iter()
-        .filter_map(|(kind, value)| {
-            if already.contains(kind.tmux_name()) {
-                return None;
-            }
-            match classify_hook(value.as_deref()) {
-                HookOwner::Cosmux => value.clone().map(|v| (*kind, v)),
-                _ => None,
-            }
-        })
-        .collect()
-}
-
-/// The set of hook names already captured for a session — makes the backup write-once.
-fn backed_up_hooks(session: &str) -> Result<std::collections::HashSet<String>> {
-    Ok(read_hook_backup()?
-        .into_iter()
-        .filter(|r| r.session == session)
-        .map(|r| r.hook)
-        .collect())
+    session: &str,
+    server: &str,
+    current: &[(SessionHook, Hook)],
+    already: &[HookRestore],
+) -> Vec<HookRestore> {
+    let original = |(kind, hook): &(SessionHook, Hook)| {
+        let restore = HookRestore {
+            session: session.to_string(),
+            hook: kind.tmux_name().to_string(),
+            value: Some(hook.runs.clone()),
+            place: Some((hook.place.clone(), server.to_string())),
+        };
+        let cosmux = classify_hook(Some(&hook.runs)) == HookOwner::Cosmux;
+        (cosmux && !already.contains(&restore)).then_some(restore)
+    };
+    current.iter().filter_map(original).collect()
 }
 
 /// Append the pre-rebind cosmux hook values for a session so rollback can restore them verbatim.
 ///
-/// TSV (`session \t hook-name \t value`) so the standalone shell script can consume it with
-/// `flock + rm + tmux` and no JSON parser. Both this binary's `--repair` and the shell script read
-/// the same file — one restore source, never two derivations (advisor C5).
-fn append_hook_backup(session: &str, originals: &[(SessionHook, String)]) -> Result<()> {
+/// TSV (`session \t hook-name \t value \t window \t run of tmux`) so the standalone shell script can
+/// consume it with `flock + rm + tmux` and no JSON parser. Both this binary's `--repair` and the shell
+/// script read the same file — one restore source, never two derivations (advisor C5). A forge up to
+/// v1.10.0 wrote no window; reading a line with one, it stops with an error of tmux.
+fn append_hook_backup(originals: &[HookRestore]) -> Result<()> {
     use std::io::Write as _;
     let path = hooks_backup_path();
     assert_shim_write_allowed_journal(&path);
@@ -437,11 +428,14 @@ fn append_hook_backup(session: &str, originals: &[(SessionHook, String)]) -> Res
         .create(true)
         .append(true)
         .open(&path)?;
-    for (kind, value) in originals {
-        // A newline or tab in a hook value would corrupt the TSV; tmux hook strings contain
-        // neither, but assert it so a future format change fails loudly instead of silently.
+    for original in originals {
+        let value = original.value.as_deref().unwrap_or(UNSET_SENTINEL);
+        let (place, server) = original.place.as_ref().map_or(("", ""), |(p, s)| (p, s));
+        // A newline or tab in a hook value would corrupt the TSV; tmux writes both as `\n` and `\t`,
+        // but assert it so a future format change fails loudly instead of silently.
         debug_assert!(!value.contains('\n') && !value.contains('\t'));
-        writeln!(file, "{}\t{}\t{}", session, kind.tmux_name(), value)?;
+        let (session, hook) = (&original.session, &original.hook);
+        writeln!(file, "{session}\t{hook}\t{value}\t{place}\t{server}")?;
     }
     Ok(())
 }
@@ -453,10 +447,13 @@ pub struct HookRestore {
     pub hook: String,
     /// `None` ⇒ the original was unset ⇒ restore with `set-hook -u`.
     pub value: Option<String>,
+    /// The tmux id of the window or session it was in, and the run of tmux that gave out that id. `None`:
+    /// a forge up to v1.10.0 adopted, and wrote down neither.
+    pub place: Option<(String, String)>,
 }
 
-/// Parse the backup TSV — **pure**, so the restore plan is testable without tmux. Later lines win,
-/// matching append order, though in practice each (session, hook) is written once per adoption.
+/// Parse the backup TSV — **pure**, so the restore plan is testable without tmux. The lines
+/// keep their order, and each hook is written down once per adoption.
 pub fn parse_hook_backup(text: &str) -> Vec<HookRestore> {
     let mut out: Vec<HookRestore> = Vec::new();
     for line in text.lines() {
@@ -466,8 +463,22 @@ pub fn parse_hook_backup(text: &str) -> Vec<HookRestore> {
         let mut parts = line.splitn(3, '\t');
         let (Some(session), Some(hook), Some(value)) = (parts.next(), parts.next(), parts.next())
         else {
+            // A forge up to v1.10.0 wrote a second hook of the same window on a line of its own.
+            let second = out
+                .last()
+                .filter(|last| line.starts_with(&format!("{}[", last.hook)));
+            if let Some((last, (_, value))) = second.zip(line.split_once("] ")) {
+                let value = Some(value.to_string());
+                out.push(HookRestore {
+                    value,
+                    ..last.clone()
+                });
+            }
             continue;
         };
+        let mut parts = value.splitn(3, '\t');
+        let value = parts.next().unwrap_or_default();
+        let place = parts.next().zip(parts.next());
         let value = if value == UNSET_SENTINEL {
             None
         } else {
@@ -477,6 +488,7 @@ pub fn parse_hook_backup(text: &str) -> Vec<HookRestore> {
             session: session.to_string(),
             hook: hook.to_string(),
             value,
+            place: place.map(|(place, server)| (place.to_string(), server.to_string())),
         });
     }
     out
@@ -528,8 +540,25 @@ pub fn adopt() -> Result<i32> {
     match journal::authority() {
         Authority::Authorized => {
             only_writer()?;
-            println!("already adopted — forge is the production writer");
-            return Ok(0);
+            if !calls_cosmux()? {
+                println!("already adopted — forge is the production writer");
+                return Ok(0);
+            }
+            // A forge up to v1.10.0 saw the window in front only, and a session can have come from cosmux
+            // since. From here it is an interrupted adoption: no writes until every window is taken over.
+            println!("adopted, but a tmux window still calls cosmux: taking it over…");
+            adopt_preflight(cosmux_processes_present(), mid_respawn_panes_present()?)?;
+            journal::with_lock(|lock| match lock.read()? {
+                Some(mut journal) if journal.state == TransitionState::Adopted => {
+                    journal.state = TransitionState::Adopting;
+                    journal.touch();
+                    lock.write(&journal)
+                }
+                _ => Err(PodError::Other(anyhow::anyhow!(
+                    "this adoption was changed in the meantime, so nothing was done"
+                ))),
+            })?;
+            return drive_adopt_steps();
         }
         Authority::InTransition(TransitionState::Adopting) => {
             println!("resuming an interrupted adoption…");
@@ -648,22 +677,36 @@ fn reconcile_shim_step(exe: &Path) -> Result<()> {
     Ok(())
 }
 
-fn reconcile_hook_step(exe: &Path, session: &str) -> Result<()> {
-    // Read both hooks; a session forge only needs to touch if either is cosmux-owned.
-    let current: Vec<(SessionHook, Option<String>)> = SessionHook::ALL
-        .into_iter()
-        .map(|k| Ok((k, Tmux::show_hook(session, k)?)))
-        .collect::<Result<_>>()?;
+fn hooks_of(owner: HookOwner, session: &str, kind: SessionHook) -> Result<Vec<Hook>> {
+    let mut hooks = Tmux::hooks(session, kind)?;
+    hooks.retain(|hook| classify_hook(Some(&hook.runs)) == owner);
+    Ok(hooks)
+}
 
-    let owns_cosmux = current
-        .iter()
-        .any(|(_, v)| classify_hook(v.as_deref()) == HookOwner::Cosmux);
-    let already_forge = current.iter().all(|(_, v)| {
-        matches!(
-            classify_hook(v.as_deref()),
-            HookOwner::Forge | HookOwner::Absent | HookOwner::Foreign
-        )
-    });
+/// The hooks of cosmux in all windows of a session.
+pub(super) fn cosmux_hooks(session: &str, kind: SessionHook) -> Result<Vec<Hook>> {
+    hooks_of(HookOwner::Cosmux, session, kind)
+}
+
+/// Whether a session has a hook of cosmux in one of its windows.
+fn calls_cosmux() -> Result<bool> {
+    for session in Tmux::list_sessions()? {
+        for kind in SessionHook::ALL {
+            if !cosmux_hooks(&session, kind)?.is_empty() {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+fn reconcile_hook_step(exe: &Path, session: &str) -> Result<()> {
+    // The hooks of cosmux, in every window; a session forge only needs to touch if there is one.
+    let mut cosmux: Vec<(SessionHook, Hook)> = Vec::new();
+    for kind in SessionHook::ALL {
+        cosmux.extend(cosmux_hooks(session, kind)?.into_iter().map(|h| (kind, h)));
+    }
+    let owns_cosmux = !cosmux.is_empty();
 
     // Nothing cosmux-owned and not already recorded → not our session, skip with no ledger entry.
     if !owns_cosmux && step_hook_state(session)?.is_none() {
@@ -675,33 +718,35 @@ fn reconcile_hook_step(exe: &Path, session: &str) -> Result<()> {
     set_hook_state(session, StepState::Pending)?;
     crash_if(&format!("{marker}/after-pending"))?;
 
-    // Back up BOTH originals before overwriting, but only once (backup is append-only; a resume
-    // must not double-append). We treat a present ledger entry as proof the backup was taken.
     if owns_cosmux {
         // Back up first (write-once, cosmux-only), THEN rebind — so a crash between the two leaves
         // the original recoverable from the backup, never a forge value masquerading as original.
-        let already = backed_up_hooks(session)?;
-        let to_backup = plan_backup(&current, &already);
+        let server = Tmux::ask()?.server.unwrap_or_default();
+        let to_backup = plan_backup(session, &server, &cosmux, &read_hook_backup()?);
         if !to_backup.is_empty() {
-            append_hook_backup(session, &to_backup)?;
+            append_hook_backup(&to_backup)?;
         }
-        for (kind, _) in &current {
-            if classify_hook(Tmux::show_hook(session, *kind)?.as_deref()) == HookOwner::Cosmux {
-                Tmux::set_hook(session, *kind, &forge_hook(exe, *kind, session))?;
+        let mut bound: Vec<(SessionHook, &str)> = Vec::new();
+        for (kind, hook) in &cosmux {
+            // One of forge is enough for a window that had two of cosmux.
+            if bound.contains(&(*kind, &hook.place)) {
+                Tmux::remove_hook(hook, *kind)?;
+            } else {
+                Tmux::replace_hook(hook, *kind, &forge_hook(exe, *kind, session))?;
+                bound.push((*kind, &hook.place));
             }
         }
     }
 
     // Verify readback: no hook may still point at cosmux (§1 point 4).
     for kind in SessionHook::ALL {
-        if classify_hook(Tmux::show_hook(session, kind)?.as_deref()) == HookOwner::Cosmux {
+        if !cosmux_hooks(session, kind)?.is_empty() {
             return Err(PodError::Other(anyhow::anyhow!(
                 "session '{session}' hook {} still points at cosmux after rebind",
                 kind.tmux_name()
             )));
         }
     }
-    let _ = already_forge;
     crash_if(&format!("{marker}/after-side-effect"))?;
 
     set_hook_state(session, StepState::Complete)?;
@@ -776,14 +821,13 @@ fn tmux_record_path() -> PathBuf {
 /// The sessions of the backup that have ended since the adoption. With a session its hooks are gone, so
 /// there is nothing to put back. An error when tmux cannot say it, when this is another tmux than the
 /// adopted one, and when the session only has another name now: its hooks would still call forge.
-fn ended(restores: &[HookRestore]) -> Result<Vec<String>> {
-    let now = Tmux::ask()?;
+fn ended(now: &Asked, restores: &[HookRestore]) -> Result<Vec<String>> {
     let adopted = match std::fs::read_to_string(tmux_record_path()) {
         Ok(socket) => Some(socket.trim_end().to_string()),
         Err(e) if e.kind() == ErrorKind::NotFound => None,
         Err(e) => return Err(e.into()),
     };
-    let socket = now.socket.unwrap_or_else(|| "its socket".into());
+    let socket = now.socket.clone().unwrap_or_else(|| "its socket".into());
     if let Some(adopted) = adopted.filter(|adopted| *adopted != socket) {
         return Err(PodError::Other(anyhow::anyhow!(
             "the sessions were adopted in the tmux on {adopted}, and this is the one on {socket}. Run the \
@@ -799,9 +843,9 @@ fn ended(restores: &[HookRestore]) -> Result<Vec<String>> {
     let known = |name: &String| restores.iter().any(|restore| restore.session == *name);
     for name in now.sessions.iter().filter(|name| !known(name)) {
         for kind in SessionHook::ALL {
-            let hook = Tmux::show_hook(name, kind)?.unwrap_or_default();
-            let old = gone.iter().find(|old| hook.contains(&hook_log(old)));
-            if let Some(old) = old.filter(|_| classify_hook(Some(&hook)) == HookOwner::Forge) {
+            let hooks = hooks_of(HookOwner::Forge, name, kind)?;
+            let calls = |old: &&String| hooks.iter().any(|h| h.runs.contains(&hook_log(old)));
+            if let Some(old) = gone.iter().find(calls) {
                 return Err(PodError::Other(anyhow::anyhow!(
                     "the session '{name}' was called '{old}' at the adoption, and its hooks still call \
                      forge. Give it the old name for a moment (`tmux rename-session`), then run this again."
@@ -821,6 +865,86 @@ fn ended(restores: &[HookRestore]) -> Result<Vec<String>> {
     Ok(gone)
 }
 
+/// Put every hook back into the window or session where it was, whatever is in front now.
+///
+/// The id of the window says where, as long as it is the same run of tmux. What forge still has in the
+/// session after that gets the old value too: a forge up to v1.10.0 wrote down no window, and a pod that
+/// was started anew has other ones.
+fn put_hooks_back(restores: &[HookRestore], gone: &[String], server: Option<&str>) -> Result<()> {
+    let there = match server {
+        Some(_) => Tmux::all_places()?,
+        None => Vec::new(),
+    };
+    let mut homeless: Vec<&HookRestore> = Vec::new();
+    for restore in restores {
+        let Some(kind) = hook_name_to_kind(&restore.hook) else {
+            continue;
+        };
+        let place = restore.place.as_ref();
+        let place = place.filter(|(place, of)| server == Some(of) && there.contains(place));
+        match place {
+            Some((place, _)) => put_back(place, kind, restore.value.as_deref())?,
+            None => homeless.push(restore),
+        }
+    }
+    for restore in restores.iter().filter(|r| !gone.contains(&r.session)) {
+        let Some(kind) = hook_name_to_kind(&restore.hook) else {
+            continue;
+        };
+        let session = &restore.session;
+        let left = hooks_of(HookOwner::Forge, session, kind)?;
+        for hook in &left {
+            match &restore.value {
+                Some(value) => Tmux::replace_hook(hook, kind, value)?,
+                None => Tmux::remove_hook(hook, kind)?,
+            }
+        }
+        // Verified before the journal goes: no window of the session calls forge any more.
+        if !hooks_of(HookOwner::Forge, session, kind)?.is_empty() {
+            return Err(PodError::Other(anyhow::anyhow!(
+                "rollback did not restore session '{session}' hook {} off forge",
+                restore.hook
+            )));
+        }
+        let Some(value) = restore
+            .value
+            .as_ref()
+            .filter(|_| homeless.contains(&restore))
+        else {
+            continue;
+        };
+        // The window was closed since, or an older forge did not write down which one it was.
+        let closed = restore
+            .place
+            .as_ref()
+            .is_some_and(|(_, of)| server == Some(of));
+        let back = Tmux::hooks(session, kind)?
+            .iter()
+            .any(|hook| hook.runs == *value);
+        if !back || closed && left.is_empty() {
+            println!(
+                "! a {} hook of the session '{session}' goes nowhere: its window, or forge's hook in it, is \
+                 not there any more. It was: {value}",
+                restore.hook
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Put a hook back at the place of forge's. A run before this one can have done it already.
+fn put_back(place: &str, kind: SessionHook, value: Option<&str>) -> Result<()> {
+    let there = Tmux::hooks_at(place, kind)?;
+    let forge = |hook: &&Hook| classify_hook(Some(&hook.runs)) == HookOwner::Forge;
+    match (there.iter().find(forge), value) {
+        (_, Some(value)) if there.iter().any(|hook| hook.runs == value) => Ok(()),
+        (Some(hook), Some(value)) => Tmux::replace_hook(hook, kind, value),
+        (Some(hook), None) => Tmux::remove_hook(hook, kind),
+        (None, Some(value)) => Tmux::add_hook(place, kind, value),
+        (None, None) => Ok(()),
+    }
+}
+
 /// Restore hooks from the backup, remove the shim, remove the backup, remove the journal — the
 /// shared teardown for unadopt / --abort / --repair. Restores are verified before the journal is
 /// removed, so a failed restore leaves the journal in place to retry rather than declaring success.
@@ -837,32 +961,10 @@ fn rollback_surfaces() -> Result<()> {
         lock.write(&journal)
     })?;
 
-    let mut restores = read_hook_backup()?;
-    let gone = ended(&restores)?;
-    restores.retain(|restore| !gone.contains(&restore.session));
-    for restore in &restores {
-        let Some(kind) = hook_name_to_kind(&restore.hook) else {
-            continue;
-        };
-        match &restore.value {
-            Some(value) => Tmux::set_hook(&restore.session, kind, value)?,
-            None => Tmux::unset_hook(&restore.session, kind)?,
-        }
-    }
-    // Verify no restored session still shows a forge hook where a cosmux/absent one was expected.
-    for restore in &restores {
-        let Some(kind) = hook_name_to_kind(&restore.hook) else {
-            continue;
-        };
-        let now = classify_hook(Tmux::show_hook(&restore.session, kind)?.as_deref());
-        if now == HookOwner::Forge {
-            return Err(PodError::Other(anyhow::anyhow!(
-                "rollback did not restore session '{}' hook {} off forge",
-                restore.session,
-                restore.hook
-            )));
-        }
-    }
+    let restores = read_hook_backup()?;
+    let now = Tmux::ask()?;
+    let gone = ended(&now, &restores)?;
+    put_hooks_back(&restores, &gone, now.server.as_deref())?;
 
     journal::with_lock(|_| remove_shim())?;
     remove_hook_backup()?;
@@ -1010,34 +1112,49 @@ mod tests {
         let cosmux_cd =
             "run-shell '/usr/bin/cosmux _after-detach s >> /tmp/cosmux-s.log 2>&1'".to_string();
 
-        // First pass: both hooks cosmux, nothing captured yet → both backed up.
+        let hook = |place: &str, index, runs: &str| Hook {
+            place: place.into(),
+            index,
+            runs: runs.into(),
+        };
+        // First pass: cosmux in two windows and in the session, and one hook of the user's own.
         let current = vec![
-            (SessionHook::PaneDied, Some(cosmux_pd.clone())),
-            (SessionHook::ClientDetached, Some(cosmux_cd.clone())),
+            (SessionHook::PaneDied, hook("@1", 0, &cosmux_pd)),
+            (SessionHook::PaneDied, hook("@1", 1, "run-shell my-own")),
+            (SessionHook::PaneDied, hook("@2", 0, &cosmux_pd)),
+            (SessionHook::ClientDetached, hook("$0", 0, &cosmux_cd)),
         ];
-        let plan = plan_backup(&current, &std::collections::HashSet::new());
-        assert_eq!(plan.len(), 2);
+        let plan = plan_backup("s", "7.7", &current, &[]);
+        let places = |plan: &[HookRestore]| -> Vec<String> {
+            let place = |r: &HookRestore| r.place.clone().unwrap().0;
+            plan.iter().map(place).collect()
+        };
+        assert_eq!(places(&plan), ["@1", "@2", "$0"]);
 
-        // Resume after a partial rebind: pane-died already captured AND now reads forge;
-        // client-detached still cosmux. The plan must be exactly client-detached, and pane-died's
-        // stored original must stay cosmux.
-        let already: std::collections::HashSet<String> = ["pane-died".to_string()].into();
-        let current_partial = vec![
-            (SessionHook::PaneDied, Some(forge_pd)),
-            (SessionHook::ClientDetached, Some(cosmux_cd.clone())),
+        // Resume after a partial rebind: the first window is captured AND reads forge now, the second is
+        // captured and still reads cosmux. Only what is not captured comes along, and never forge.
+        let resumed = vec![
+            (SessionHook::PaneDied, hook("@1", 0, &forge_pd)),
+            (SessionHook::PaneDied, hook("@2", 0, &cosmux_pd)),
+            (SessionHook::ClientDetached, hook("$0", 0, &cosmux_cd)),
         ];
-        let plan = plan_backup(&current_partial, &already);
-        assert_eq!(
-            plan.len(),
-            1,
-            "only the un-captured cosmux hook is backed up"
-        );
-        assert_eq!(plan[0].0, SessionHook::ClientDetached);
-        assert!(
-            plan[0].1.contains("/usr/bin/cosmux"),
-            "must capture the cosmux original, not forge: {}",
-            plan[0].1
-        );
+        let rest = plan_backup("s", "7.7", &resumed, &plan[..2]);
+        assert_eq!(places(&rest), ["$0"]);
+        assert_eq!(rest[0].value.as_deref(), Some(cosmux_cd.as_str()));
+        // Another run of tmux gives out the same ids for other windows.
+        let other = plan_backup("s", "8.8", &resumed, &plan);
+        assert_eq!(places(&other), ["@2", "$0"]);
+    }
+
+    #[test]
+    fn hook_backup_reads_lines_with_and_without_a_window() {
+        let text = "s\tpane-died\tone\npane-died[1] two\ns\tpane-died\tthree\t@4\t7.7\n";
+        let read = parse_hook_backup(text);
+        let values: Vec<_> = read.iter().map(|r| r.value.as_deref().unwrap()).collect();
+        assert_eq!(values, ["one", "two", "three"]);
+        assert_eq!(read[0].place, None);
+        assert_eq!(read[1].session, "s");
+        assert_eq!(read[2].place, Some(("@4".into(), "7.7".into())));
     }
 
     #[test]

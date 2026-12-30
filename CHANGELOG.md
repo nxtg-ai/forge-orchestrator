@@ -16,6 +16,7 @@ Generated from the conventional-commit subjects merged since the last release ta
 - **plan:** a task carries what the spec says under its heading (#207)
 
 ### Fixed
+- **pod:** a dead pane comes back in every window, with its own command (#211)
 - **pod:** without cosmux on the computer no adoption is needed (#210)
 - **pod:** forge leaves the list of pods alone when another cosmux can write it (#208)
 - **pod:** an adoption can be undone after sessions have ended (#209)

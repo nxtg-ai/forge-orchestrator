@@ -24,7 +24,7 @@ new store path.
 | `reload <name>` | `--force` | 0 ok · 1 error | Full |
 | `completions <shell>` | bash·zsh·fish·powershell·elvish | 0 ok | Full |
 | `preflight [pod]` | `--against <path>` | 0 covered · **2 uncovered or empty parse** · 1 error | Full |
-| `_pane-recover <session>` | hidden | 0 ok · 1 error | Full |
+| `_pane-recover <session>` | hidden | 0 ok · 1 error | Differs on purpose — see the deviations |
 | `_after-detach <session>` | hidden | 0 ok · 1 error | Full |
 
 ### `hud` is an alias, not a verb
@@ -48,11 +48,18 @@ silent after a pod YAML omitted a window the heartbeat targeted.
 | Binary / prefix | `cosmux <verb>` | `forge pod <verb>` | Namespaced under the existing CLI |
 | Hook command | `cosmux _pane-recover` | `forge pod _pane-recover` | Hooks installed on pods **forge** spawns point at forge. Rebinding *existing* cosmux sessions is a separate, gated migration step. |
 | `start` of a pod that runs and is on no list | — | Puts it on the list, when its windows are those of the file; 0 | A forge up to v1.10.0 started pods it could not write down |
+| Which windows recover | The one in front at `start` | Every window. Forge sets the hook and `remain-on-exit` for each, by its tmux id | tmux keeps `pane-died` per window; with the session as the target it means the window in front |
+| Which command a dead pane gets | By the number tmux gives the pane, minus one | By a mark that `start` puts on the pane (`@forge_pane`). Without a mark, by its place, when the window has the panes of the list and its name is there once. Else the pane stays dead, and the log says why | The default `pane-base-index` of tmux is 0: cosmux then starts the command of the pane before it, in the folder of that one. A pane that forge is not sure of gets no command |
 | Hook log path | `/tmp/cosmux-<session>.log` | `/tmp/forge-pod-<session>.log` | Avoids two tools appending to one file |
 | Pane `task:` | — | optional `.forge` task binding | New capability; `skip_serializing_if` keeps it out of files cosmux reads |
 | Date formatting | hand-rolled civil-date arithmetic | `chrono` | Same ISO-8601 `Z` output; forge already depends on chrono |
 | Logging | `log` + `env_logger` | `tracing` | Already present in forge; messages preserved |
 | `~user` expansion | `shellexpand::tilde` | leading `~` / `~/` only | Vendored to avoid a dependency; `~user` is unused by every pod config |
+
+### What tmux 3.2a does by itself
+
+tmux 3.2a does not run the `pane-died` hook each time a program ends, with or without forge. The pane then stays
+dead until the next pane of the pod ends, which brings back both. tmux 3.5a and 3.6b ran it each time.
 
 ## Dependency delta
 

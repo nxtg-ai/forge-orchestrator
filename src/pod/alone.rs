@@ -8,7 +8,7 @@ use std::io::ErrorKind;
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 
-use super::adopt::{AtShim, HookOwner, at, classify_hook, shim_path};
+use super::adopt::{AtShim, at, cosmux_hooks, shim_path};
 use super::config::expand_path;
 use super::error::Result;
 use super::journal::journal_dir;
@@ -70,11 +70,9 @@ fn session() -> Option<String> {
     };
     for name in sessions {
         for kind in SessionHook::ALL {
-            match Tmux::show_hook(&name, kind) {
-                Ok(hook) if classify_hook(hook.as_deref()) == HookOwner::Cosmux => {
-                    return Some(format!("the tmux session '{name}' calls cosmux"));
-                }
-                Ok(_) => {}
+            match cosmux_hooks(&name, kind) {
+                Ok(hooks) if hooks.is_empty() => {}
+                Ok(_) => return Some(format!("the tmux session '{name}' calls cosmux")),
                 // It has ended in this moment.
                 Err(_) if Tmux::session_existence(&name) == Existence::ConfirmedAbsent => break,
                 Err(e) => return unclear(&e),
