@@ -255,20 +255,23 @@ pub fn authority() -> Authority {
     }
 }
 
-/// An error when forge has the store and another program could write it too. For a command that starts or
-/// stops something: it asks before it does so.
-pub fn no_other_writer() -> Result<()> {
-    match authority().permits_production_write() {
-        true => super::adopt::only_writer(),
-        false => Ok(()),
-    }
-}
-
-/// The single choke point every pod-store write passes through.
+/// The single choke point every pod-store write passes through. A command that starts or stops something
+/// asks here before it does so: one that may not write does nothing at all.
 pub fn require_production_write() -> Result<()> {
     let verdict = authority();
     if verdict.permits_production_write() {
         return super::adopt::only_writer();
+    }
+    if verdict == Authority::Unadopted {
+        // Where nobody else writes, there is nothing to adopt.
+        return match super::alone::cosmux() {
+            None => Ok(()),
+            Some(why) => Err(PodError::Other(anyhow::anyhow!(
+                "nothing was changed: {why}, and two programs must not write the list of pods. forge is not \
+                 adopted here. Run `forge pod adopt`: from then on forge alone writes it, and a call of \
+                 cosmux goes to forge."
+            ))),
+        };
     }
     Err(PodError::Other(anyhow::anyhow!(
         "refusing pod-store write: {}",

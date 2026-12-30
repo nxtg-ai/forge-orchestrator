@@ -47,6 +47,7 @@ silent after a pod YAML omitted a window the heartbeat targeted.
 |---|---|---|---|
 | Binary / prefix | `cosmux <verb>` | `forge pod <verb>` | Namespaced under the existing CLI |
 | Hook command | `cosmux _pane-recover` | `forge pod _pane-recover` | Hooks installed on pods **forge** spawns point at forge. Rebinding *existing* cosmux sessions is a separate, gated migration step. |
+| `start` of a pod that runs and is on no list | — | Puts it on the list, when its windows are those of the file; 0 | A forge up to v1.10.0 started pods it could not write down |
 | Hook log path | `/tmp/cosmux-<session>.log` | `/tmp/forge-pod-<session>.log` | Avoids two tools appending to one file |
 | Pane `task:` | — | optional `.forge` task binding | New capability; `skip_serializing_if` keeps it out of files cosmux reads |
 | Date formatting | hand-rolled civil-date arithmetic | `chrono` | Same ISO-8601 `Z` output; forge already depends on chrono |
@@ -109,7 +110,13 @@ constrained not to touch.
 | `unadopt` | — | 0 ok · 1 error | Restore hooks from backup, remove shim, clear journal. A session that has ended since has no hook to put back; another tmux than the adopted one, or one that does not answer, is an error. |
 | `scripts/forge-pod-unadopt.sh` | — | 0 ok · 1 error | Standalone rollback: `flock` + `rm` + `tmux`, no forge binary. Same lock as the binary. |
 
-Authority is the transition journal (`~/.local/state/forge/pod-adoption.json`, schema v1) — until it
+**Without an adoption** forge writes the list only where no cosmux can: no program `cosmux` on `PATH` or in
+`~/bin`, `~/.local/bin`, `~/.cargo/bin`, `/usr/local/bin`, `/opt/homebrew/bin`; no tmux session whose hooks
+call it; and no list that forge did not begin (`pod-list.own` beside the journal says which one it began).
+What cannot be looked up counts as cosmux. Then `start`, `stop`, `reload` and `gc` refuse before they touch
+anything. See `src/pod/alone.rs`.
+
+Beside a cosmux, authority is the transition journal (`~/.local/state/forge/pod-adoption.json`, schema v1): until it
 reads terminal `adopted`, every forge pod-store write is refused and cosmux is the sole writer. After it,
 forge is, as long as its script stands at `~/.local/bin/cosmux`: when another program stands there, such as
 cosmux installed anew, forge refuses to start, stop, reload or drop a pod and says how to go on. See

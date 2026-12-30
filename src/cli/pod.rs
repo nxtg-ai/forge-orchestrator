@@ -13,7 +13,7 @@ use colored::Colorize;
 
 use crate::pod::config::{PodConfig, resolve_pod_path};
 use crate::pod::error::Result;
-use crate::pod::journal::no_other_writer;
+use crate::pod::journal::require_production_write;
 use crate::pod::state;
 use crate::pod::templates;
 use crate::pod::tmux::{PodSpawner, Tmux};
@@ -41,7 +41,17 @@ fn require_tmux() -> Result<()> {
 pub fn start(name: &str, force: bool, attach: bool) -> Result<i32> {
     require_tmux()?;
     let (pod, path) = load_pod(name)?;
-    no_other_writer()?;
+    require_production_write()?;
+
+    if !force && runs_unlisted(&pod)? {
+        state::record_spawn(&pod, &path)?;
+        println!(
+            "{} pod '{}' runs already, and is on the list now. Nothing in it was started again",
+            "✓".green(),
+            pod.name
+        );
+        return Ok(0);
+    }
 
     crate::pod::hooks::run_hooks(
         crate::pod::hooks::HookKind::BeforeStart,
@@ -76,9 +86,20 @@ pub fn start(name: &str, force: bool, attach: bool) -> Result<i32> {
     Ok(0)
 }
 
+/// Whether the session of this pod runs while the list does not have it. A forge up to v1.10.0 started pods
+/// without an adoption and could not write them down. Its windows have to be those of the file: a session
+/// of another kind can have the same name.
+fn runs_unlisted(pod: &PodConfig) -> Result<bool> {
+    if state::pod(&pod.name)?.is_some() || !Tmux::session_exists(&pod.name) {
+        return Ok(false);
+    }
+    let wanted = pod.windows.iter().map(|w| (w.name.clone(), w.panes.len()));
+    Ok(Tmux::windows(&pod.name)? == wanted.collect::<Vec<_>>())
+}
+
 pub fn stop(name: &str) -> Result<i32> {
     require_tmux()?;
-    no_other_writer()?;
+    require_production_write()?;
     Tmux::kill_session(name)?;
     state::record_stop(name)?;
     println!("{} pod '{name}' stopped", "✓".green());
@@ -162,7 +183,7 @@ pub fn gc() -> Result<i32> {
         .cloned()
         .collect();
     if !stale.is_empty() {
-        no_other_writer()?;
+        require_production_write()?;
     }
     for name in &stale {
         store.pods.remove(name);
@@ -184,8 +205,9 @@ pub fn reload(name: &str, force: bool) -> Result<i32> {
     );
     // Before it stops anything: what it would start is there and can be read.
     require_tmux()?;
-    load_pod(name)?;
-    stop(name)?;
+    let (pod, _) = load_pod(name)?;
+    // `name` can be the path of the file.
+    stop(&pod.name)?;
     start(name, force, false)
 }
 

@@ -18,6 +18,8 @@
 
 /// Adoption state machine — shim, hook rebind, adopt/unadopt/repair (RFC §1.5).
 pub mod adopt;
+/// Whether another program can write the list of pods, without an adoption.
+mod alone;
 /// Pod YAML parsing, validation, and the legacy config search order.
 pub mod config;
 /// Error type shared across the pod modules.

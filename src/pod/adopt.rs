@@ -187,7 +187,7 @@ const SHIM_MARK: &str = "# forge pod adoption shim";
 
 /// What stands at the place of the shim. Only our own is ever written over or removed.
 #[derive(Debug, PartialEq, Eq)]
-enum AtShim {
+pub(super) enum AtShim {
     Nothing,
     Ours,
     /// A link to our shim: up to v1.9.1 it was written through a link of the user's.
@@ -199,18 +199,21 @@ enum AtShim {
 }
 
 fn at_shim() -> Result<AtShim> {
-    let path = shim_path();
-    let link = match std::fs::symlink_metadata(&path) {
+    at(&shim_path())
+}
+
+pub(super) fn at(path: &Path) -> Result<AtShim> {
+    let link = match std::fs::symlink_metadata(path) {
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(AtShim::Nothing),
         Err(e) => return Err(e.into()),
         Ok(meta) => meta.is_symlink(),
     };
-    if !std::fs::metadata(&path).is_ok_and(|meta| meta.is_file()) {
+    if !std::fs::metadata(path).is_ok_and(|meta| meta.is_file()) {
         return Ok(AtShim::Other);
     }
     // The script is short, and a program can be large.
     let mut start = Vec::new();
-    match std::fs::File::open(&path) {
+    match std::fs::File::open(path) {
         Ok(file) => file.take(4096).read_to_end(&mut start)?,
         Err(e) if e.kind() == ErrorKind::PermissionDenied && !link => {
             return Ok(AtShim::Unreadable);
@@ -499,7 +502,7 @@ fn remove_hook_backup() -> Result<()> {
 
 /// The backup file lives beside the journal, so it inherits the journal's temp-dir write guard.
 #[cfg(test)]
-fn assert_shim_write_allowed_journal(path: &Path) {
+pub(super) fn assert_shim_write_allowed_journal(path: &Path) {
     let temp = std::env::temp_dir();
     assert!(
         path.starts_with(&temp),
@@ -509,7 +512,7 @@ fn assert_shim_write_allowed_journal(path: &Path) {
 }
 
 #[cfg(not(test))]
-fn assert_shim_write_allowed_journal(_path: &Path) {}
+pub(super) fn assert_shim_write_allowed_journal(_path: &Path) {}
 
 fn hook_name_to_kind(name: &str) -> Option<SessionHook> {
     SessionHook::ALL.into_iter().find(|k| k.tmux_name() == name)
