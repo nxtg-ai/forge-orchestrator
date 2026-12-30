@@ -23,12 +23,12 @@ You also need:
 ## Step 1: Install Forge
 
 ```bash
-curl -sSL https://raw.githubusercontent.com/nxtg-ai/forge-orchestrator/main/install.sh | sh
+curl -fsSL https://forge.nxtg.ai/install.sh | sh
 ```
 
-The installer installs Forge v1.9.1, the pinned release, not whichever release is newest.
+This address gives the installer of the newest release, and that one installs exactly its own version.
 
-Verify: `forge --version` should print `forge 1.9.1`
+Verify: `forge --version` prints the version, the same as on the [page of the newest release](https://github.com/nxtg-ai/forge-orchestrator/releases/latest).
 
 ## Step 2: Initialize Your Project
 
@@ -96,8 +96,10 @@ forge plan --generate
 This reads your SPEC.md and decomposes it into tasks with:
 - Dependencies (which tasks must finish before others can start)
 - Agent assignments (architecture → claude, implementation → codex, docs → gemini, which runs `agy`)
-- File locks (which files each task will touch; name them with a line `Files: src/a.rs, src/b.rs` under a heading in SPEC.md)
+- File locks (which files each task will touch; name them with a line `Files: src/a.rs, src/b.rs` under a heading in SPEC.md, or later with `forge task files T-001 src/a.rs`)
 - Acceptance criteria
+
+Run it again after you changed SPEC.md (from v1.10.0 on): it adds a task for each new heading and leaves the others. A renamed heading is a new task; the old one stays open and forge names it. The `openai` brain words its tasks differently each time, so with it forge asks first; `--add` adds them all without a question.
 
 **What you'll see:**
 
