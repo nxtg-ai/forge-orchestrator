@@ -202,12 +202,7 @@ jobs:
           fi
           if [ -n "$REGISTRY" ] && [ "$REGISTRY" != "none" ] && [ "$REGISTRY_OK" != "ok" ]; then
             DRIFT=true
-            case "$REGISTRY" in
-              npm) CMD="npm publish" ;;
-              cargo) CMD="cargo publish" ;;
-              pypi) CMD="python -m build && twine upload dist/*" ;;
-            esac
-            MISSING="$MISSING\n- [ ] Registry \`$REGISTRY\` shows \`$PUBLISHED\` (expected \`$VERSION\`) — run: \`$CMD\`"
+            MISSING="$MISSING\n- [ ] Registry \`$REGISTRY\` shows \`$PUBLISHED\` (expected \`$VERSION\`) — publish through GitHub only: push tag \`$TAG\`, or re-run its release workflow if the tag is there. Never by hand, never with a registry key (trusted publishing)"
           fi
           if [ "$CHANGELOG_OK" = "unrolled" ]; then
             DRIFT=true
