@@ -723,6 +723,7 @@ mod tests {
             id: id.to_string(),
             title: format!("Test task {id}"),
             description: "test".to_string(),
+            spec_text: None,
             status: TaskStatus::Pending,
             assigned_to: None,
             task_type: Some("implement".to_string()),

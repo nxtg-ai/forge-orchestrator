@@ -1,10 +1,9 @@
 //! `forge plan --generate` in a project that has a plan: what is new, what changed, what is there already.
 
-use crate::core::task::{Task, TaskPhase, TaskStatus};
+use crate::brain::spec::{AFTER_SPEC, key};
+use crate::core::task::{SpecText, Task, TaskPhase, TaskStatus};
 use std::collections::{HashMap, HashSet};
 
-/// What the default brain puts between the spec and the list of source files.
-const AFTER_SPEC: &str = "\n\n---\n\nEXISTING CODEBASE INVENTORY:";
 /// The title of the one task for a spec without headings.
 const WHOLE_SPEC: &str = "Implement specification";
 /// What the default brain puts before the heading, as the description of a task.
@@ -25,6 +24,14 @@ pub struct Again {
     pub gone: Vec<String>,
     /// Open tasks of a plan that the default brain cannot have made: no heading fits them.
     pub unknown: Vec<String>,
+    /// Open tasks whose text in the spec is another one than they were made from.
+    pub other_text: Vec<String>,
+    /// Finished ones with another text now.
+    pub finished_text: Vec<String>,
+    /// Open tasks that never took a text over, while the spec has one for them.
+    pub no_text: Vec<String>,
+    /// Each task that is there with what the default brain would make of its heading now.
+    pub pairs: Vec<(String, Task)>,
 }
 
 /// What an open task takes over from the spec: only what differs.
@@ -32,7 +39,62 @@ pub struct Again {
 pub struct Change {
     pub id: String,
     pub files: Option<Vec<String>>,
-    pub text: Option<String>,
+    /// The whole spec, for the one task of a spec without headings.
+    pub text: Option<(String, Option<SpecText>)>,
+}
+
+/// The checksum of what the spec says, and of nothing.
+fn seen(text: Option<&SpecText>) -> &str {
+    text.map_or("", |text| &text.seen)
+}
+
+/// What the spec says now goes into the task: its text, and the acceptance points and the order as far as
+/// the spec names them or named them before. Returns what was replaced, or `None` when nothing is new.
+pub fn take_text(task: &mut Task, now: &Task) -> Option<Vec<String>> {
+    let before = task.clone();
+    let named_before = task.spec_text.is_some();
+    task.spec_text = Some(now.spec_text.clone().unwrap_or_else(|| SpecText {
+        text: String::new(),
+        seen: String::new(),
+    }));
+    if named_before || !now.acceptance_criteria.is_empty() {
+        task.acceptance_criteria = now.acceptance_criteria.clone();
+    }
+    if named_before || !now.depends_on.is_empty() {
+        task.depends_on = now.depends_on.clone();
+    }
+    let mut gone = Vec::new();
+    let text = |t: &Task| {
+        t.spec_text
+            .as_ref()
+            .map_or(String::new(), |s| s.text.clone())
+    };
+    if text(&before) != text(task) {
+        gone.extend(text(&before).lines().map(String::from));
+    }
+    if before.acceptance_criteria != task.acceptance_criteria {
+        gone.extend(before.acceptance_criteria.iter().map(|c| format!("- {c}")));
+    }
+    if before.depends_on != task.depends_on && !before.depends_on.is_empty() {
+        gone.push(format!("Depends on: {}", before.depends_on.join(", ")));
+    }
+    let same = before.spec_text == task.spec_text
+        && before.acceptance_criteria == task.acceptance_criteria
+        && before.depends_on == task.depends_on;
+    (!same).then_some(gone)
+}
+
+/// The task keeps its own words: from now on only another change of the spec is worth a line.
+pub fn keep_words(task: &mut Task, now: &Task) -> bool {
+    let text = task
+        .spec_text
+        .as_ref()
+        .map_or(String::new(), |s| s.text.clone());
+    let seen = seen(now.spec_text.as_ref()).to_string();
+    let kept = Some(SpecText { text, seen });
+    let other = task.spec_text != kept;
+    task.spec_text = kept;
+    other
 }
 
 /// Whether one of these files is missing in the task. A task may name more than the spec.
@@ -60,11 +122,6 @@ fn heading(task: &Task) -> Option<&str> {
 /// puts the same words before it, so its tasks can be compared with the headings of a spec.
 fn by_default_brain(task: &Task) -> bool {
     task.title == WHOLE_SPEC || heading(task) == Some(task.title.as_str())
-}
-
-fn key(title: &str) -> String {
-    let words: Vec<&str> = title.split_whitespace().collect();
-    words.join(" ").to_lowercase()
 }
 
 /// The heading that a task which is there stands for. Somebody can have changed its title or its
@@ -113,9 +170,14 @@ pub fn compare(existing: &[Task], wanted: Vec<Task>, next: u32, same_words: bool
         *n += 1;
         let mut other_text = false;
         if task.title == WHOLE_SPEC {
-            let equal = |old: &&Task| same_spec(&old.description, &task.description);
+            let seen = |t: &Task| t.spec_text.as_ref().map(|s| s.seen.clone());
+            let equal = |old: &&Task| {
+                same_spec(&old.description, &task.description)
+                    && (old.spec_text.is_none() || seen(old) == seen(&task))
+            };
             if same.iter().any(equal) {
                 same.retain(equal);
+                other_text = same.iter().any(|old| seen(old) != seen(&task));
             } else {
                 same.retain(|old| !is_finished(old));
                 same.truncate(1);
@@ -130,6 +192,9 @@ pub fn compare(existing: &[Task], wanted: Vec<Task>, next: u32, same_words: bool
         };
         ids.insert(task.id.clone(), first.id.clone());
         again.known += 1;
+        for old in &same {
+            again.pairs.push((old.id.clone(), task.clone()));
+        }
         for old in same.into_iter().filter(|old| !is_finished(old)) {
             let files = &task.locked_files;
             let named = same_words && !files.is_empty();
@@ -138,7 +203,7 @@ pub fn compare(existing: &[Task], wanted: Vec<Task>, next: u32, same_words: bool
                 again.changed.push(Change {
                     id: old.id.clone(),
                     files: other_files.then(|| files.clone()),
-                    text: other_text.then(|| task.description.clone()),
+                    text: other_text.then(|| (task.description.clone(), task.spec_text.clone())),
                 });
             }
             let mut more = old.locked_files.clone();
@@ -148,7 +213,8 @@ pub fn compare(existing: &[Task], wanted: Vec<Task>, next: u32, same_words: bool
             }
         }
     }
-    for task in &mut again.new {
+    let pairs = again.pairs.iter_mut().map(|(_, task)| task);
+    for task in again.new.iter_mut().chain(pairs) {
         for id in &mut task.depends_on {
             if let Some(now) = ids.get(id) {
                 *id = now.clone();
@@ -174,6 +240,25 @@ pub fn compare(existing: &[Task], wanted: Vec<Task>, next: u32, same_words: bool
                 true => again.gone.push(task.id.clone()),
                 false => again.unknown.push(task.id.clone()),
             }
+        }
+        for (id, task) in &again.pairs {
+            let Some(old) = existing.iter().find(|t| t.id == *id) else {
+                continue;
+            };
+            let done = old.status == TaskStatus::Completed;
+            let list = match (&old.spec_text, &task.spec_text) {
+                _ if old.title == WHOLE_SPEC => continue,
+                (Some(old), now) if old.seen == seen(now.as_ref()) => continue,
+                (Some(_), _) if done => &mut again.finished_text,
+                (Some(_), _) => &mut again.other_text,
+                (None, Some(_)) if done => continue,
+                // One that the openai brain made has a text of its own.
+                (None, Some(_)) if old.plan_version.is_some_and(|p| passes.contains(&p)) => {
+                    &mut again.no_text
+                }
+                _ => continue,
+            };
+            list.push(id.clone());
         }
     }
     again
@@ -300,11 +385,38 @@ mod tests {
 
             let result = again(&there, "Build a bakery.");
             assert_eq!(changes(&result), ["T-001"]);
-            assert_eq!(result.changed[0].text, Some("Build a bakery.".into()));
+            assert_eq!(
+                result.changed[0].text,
+                Some(("Build a bakery.".into(), None))
+            );
             assert_eq!(result.changed[0].files, None);
             there[0].status = TaskStatus::Completed;
             assert_eq!(ids(&again(&there, "Build a bakery.").new), ["T-002"]);
         }
+    }
+
+    #[test]
+    fn a_long_spec_without_headings_is_whole_in_its_task() {
+        let long = format!("Build a shop. {}", "word ".repeat(200));
+        let mut there = plan(&long, 1);
+        assert!(
+            there[0].description.len() == 500 && there[0].brief().contains(&long.trim_end()[600..])
+        );
+        assert!(again(&there, &long).changed.is_empty());
+        // Another end is another spec, also where the description does not reach.
+        let other = format!("{long}and more");
+        let result = again(&there, &other);
+        assert_eq!(changes(&result), ["T-001"]);
+        let (_, whole) = result.changed[0].text.clone().unwrap();
+        assert!(whole.unwrap().text.ends_with("and more"));
+        assert!(result.other_text.is_empty() && result.no_text.is_empty());
+        there[0].status = TaskStatus::Completed;
+        assert_eq!(ids(&again(&there, &other).new), ["T-002"]);
+        // A forge up to v1.10.0 cut it off.
+        there[0].spec_text = None;
+        assert!(again(&there, &long).new.is_empty());
+        there[0].status = TaskStatus::Pending;
+        assert_eq!(changes(&again(&there, &long)), ["T-001"]);
     }
 
     #[test]

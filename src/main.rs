@@ -74,11 +74,14 @@ async fn main() -> anyhow::Result<()> {
         } => {
             cli::plan::execute(&project_root, generate, spec, from_findings, add)?;
         }
-        Commands::Task {
-            verb: cli::TaskVerb::Files { task, files },
-        } => {
-            cli::task::files(&project_root, &task, files)?;
-        }
+        Commands::Task { verb } => match verb {
+            cli::TaskVerb::Files { task, files } => {
+                cli::task::files(&project_root, &task, files)?;
+            }
+            cli::TaskVerb::Text { tasks, keep, spec } => {
+                cli::plan::task_text(&project_root, &tasks, keep, spec)?;
+            }
+        },
         Commands::Status {
             events,
             budget,

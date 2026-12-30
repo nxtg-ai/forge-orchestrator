@@ -713,18 +713,53 @@ impl StateManager {
     /// Name the files of a task, or with an empty list only return it. Not while somebody works on it:
     /// what is reserved is what counts then.
     pub fn files_of(&self, task_id: &str, files: Vec<String>) -> anyhow::Result<Task> {
+        let show = files.is_empty();
+        self.by_hand(task_id, "Name its files", |task| {
+            if show {
+                return Ok(false);
+            }
+            anyhow::ensure!(
+                task.status != TaskStatus::Completed,
+                "{task_id} is finished, so it needs no files"
+            );
+            task.locked_files = files;
+            Ok(true)
+        })
+    }
+
+    /// Changes what the spec says about a task that is there, because the user said so. `keep`: the task
+    /// stays as it is, which a finished one can too.
+    pub fn text_of(
+        &self,
+        task_id: &str,
+        keep: bool,
+        change: impl FnOnce(&mut Task) -> anyhow::Result<bool>,
+    ) -> anyhow::Result<Task> {
+        self.by_hand(task_id, "Change its text", |task| {
+            anyhow::ensure!(
+                keep || task.status != TaskStatus::Completed,
+                "{task_id} is finished. Give new work a heading of its own in the spec"
+            );
+            change(task)
+        })
+    }
+
+    /// Changes a task that nobody works on, as its file is at this moment. `change` returns whether there
+    /// is something to write.
+    fn by_hand(
+        &self,
+        task_id: &str,
+        what: &str,
+        change: impl FnOnce(&mut Task) -> anyhow::Result<bool>,
+    ) -> anyhow::Result<Task> {
         let _exclusive = exclusive(&self.forge_dir)?;
         let tasks = TaskManager::new(&self.forge_dir);
         let Some((mut task, before)) = tasks.with_text(task_id)? else {
             anyhow::bail!("there is no task {}", shown(task_id));
         };
-        if files.is_empty() {
+        if !change(&mut task)? {
             return Ok(task);
         }
-        anyhow::ensure!(
-            task.status != TaskStatus::Completed,
-            "{task_id} is finished, so it needs no files"
-        );
         let taken = matches!(task.status, TaskStatus::Assigned | TaskStatus::InProgress);
         let reserved = self
             .load()?
@@ -733,10 +768,9 @@ impl StateManager {
             .is_some_and(|lock| is_live(&self.forge_dir, lock, Some(&task.status)));
         anyhow::ensure!(
             !taken && !reserved,
-            "somebody works on {task_id}. Name its files when it is free again; `forge sync --give-back \
+            "somebody works on {task_id}. {what} when it is free again; `forge sync --give-back \
              {task_id}` gives back one that an agent claimed and will not finish"
         );
-        task.locked_files = files;
         task.updated_at = Utc::now();
         tasks.update_unless_changed(&task, &before)?;
         Ok(task)

@@ -98,7 +98,7 @@ impl CodexAdapter {
                  If tests fail or coverage is missing, report the specific failures.",
                 id = task.id,
                 title = task.title,
-                desc = task.description,
+                desc = task.brief(),
             ),
             "review" => format!(
                 "You are working on task {id}: {title}\n\n\
@@ -109,7 +109,7 @@ impl CodexAdapter {
                  When done, summarize your findings.",
                 id = task.id,
                 title = task.title,
-                desc = task.description,
+                desc = task.brief(),
             ),
             _ => format!(
                 "Complete task {id}: {title}\n\nDescription: {desc}\n\n\
@@ -122,7 +122,7 @@ impl CodexAdapter {
                  When done, summarize what you did.",
                 id = task.id,
                 title = task.title,
-                desc = task.description,
+                desc = task.brief(),
             ),
         }
     }
@@ -158,7 +158,9 @@ impl CodexAdapter {
                     "### {}: {}\n\n{}\n\n",
                     task.id, task.title, task.description
                 ));
-                if !task.acceptance_criteria.is_empty() {
+                if let Some(place) = task.elsewhere() {
+                    content.push_str(&format!("{place}\n\n"));
+                } else if !task.acceptance_criteria.is_empty() {
                     content.push_str("**Acceptance Criteria:**\n");
                     for c in &task.acceptance_criteria {
                         content.push_str(&format!("- [ ] {c}\n"));

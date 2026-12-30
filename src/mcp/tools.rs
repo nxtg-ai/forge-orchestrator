@@ -319,6 +319,7 @@ fn handle_get_tasks(args: &Value, forge_dir: &Path) -> CallToolResult {
             "id": t.id,
             "title": t.title,
             "description": t.description,
+            "spec_text": t.elsewhere(),
             "status": t.status,
             "assigned_to": t.assigned_to,
             "depends_on": t.depends_on,
@@ -476,16 +477,25 @@ fn handle_claim_task(args: &Value, forge_dir: &Path) -> CallToolResult {
         eprintln!("[forge-orchestrator] state summary refresh error: {e}");
     }
 
-    CallToolResult::text(format!(
-        "Task {task_id} claimed by {agent}. Claim mark: {mark}. Keep it, and send it as `claim` when you \
+    CallToolResult::text(
+        format!(
+            "Task {task_id} claimed by {agent}. Claim mark: {mark}. Keep it, and send it as `claim` when you \
          call forge_complete_task. Files locked: {}",
-        if task.locked_files.is_empty() {
-            "none. This task names no files, so forge cannot see whether another one works on the same"
+            if task.locked_files.is_empty() {
+                "none. This task names no files, so forge cannot see whether another one works on the same"
                 .to_string()
-        } else {
-            task.locked_files.join(", ")
-        }
-    ))
+            } else {
+                task.locked_files.join(", ")
+            }
+        ) + &match task.elsewhere() {
+            Some(_) => format!(
+                "\n\n{}\n\nThe same with its acceptance criteria: {}",
+                task.brief(),
+                task.file()
+            ),
+            None => String::new(),
+        },
+    )
 }
 
 fn handle_complete_task(args: &Value, forge_dir: &Path) -> CallToolResult {

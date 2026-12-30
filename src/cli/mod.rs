@@ -252,6 +252,18 @@ pub enum TaskVerb {
         /// Files or folders, as seen from the project's folder. They replace those named before
         files: Vec<String>,
     },
+    /// Take the text that SPEC.md has now into a task that is there, with its acceptance points and its order
+    Text {
+        /// One task or more, such as T-001
+        #[arg(required = true)]
+        tasks: Vec<String>,
+        /// Leave the task as it is, and do not name it again until SPEC.md changes once more
+        #[arg(long)]
+        keep: bool,
+        /// Another file than SPEC.md
+        #[arg(long)]
+        spec: Option<String>,
+    },
 }
 
 /// `forge pod` verbs. Parity surface with cosmux v0.4.2: 11 public + 2 hidden.
