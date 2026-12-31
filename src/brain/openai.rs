@@ -822,12 +822,15 @@ mod tests {
             // It asked once: nobody listens for a second time.
             server.join().unwrap();
         }
-        let nobody = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        // A port that was free a moment ago can become that of the caller itself, so more than one try.
         let mut brain = OpenAIBrain::new("cut", Some("no-key".into()));
-        brain.url = format!("http://{}/", nobody.local_addr().unwrap());
-        drop(nobody);
-        let said = brain.route_knowledge("x").unwrap_err().to_string();
-        assert!(said.contains("cannot reach OpenAI"), "{said}");
+        let mut said = (0..5).map(|_| {
+            let nobody = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            brain.url = format!("http://{}/", nobody.local_addr().unwrap());
+            drop(nobody);
+            brain.route_knowledge("x").unwrap_err().to_string()
+        });
+        assert!(said.any(|said| said.contains("cannot reach OpenAI")));
         // An address for examples: nobody answers there, or the network says at once that it is none.
         let mut brain = brain.wait(6);
         brain.url = "http://192.0.2.1/".into();
