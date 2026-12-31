@@ -1,7 +1,9 @@
 use crate::adapters::ToolAdapter;
 use crate::adapters::claude::ClaudeAdapter;
 use crate::adapters::codex::CodexAdapter;
+use crate::adapters::ending::{self, Ending, Heard, Stream, Together};
 use crate::adapters::gemini::GeminiAdapter;
+use crate::cli::run::{agent_for, not_done};
 use crate::consent::{agent_settings, checks_allowed, is_allowed};
 use crate::core::event::{EventLogger, EventType, ForgeEvent};
 use crate::core::file_name::{file_in, project_file};
@@ -16,8 +18,8 @@ use portable_pty::{CommandBuilder, PtySize};
 use rand::Rng;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::AsyncBufReadExt;
 use tokio::process::Command as TokioCommand;
@@ -187,6 +189,8 @@ struct Piped {
     stop: Option<tokio::sync::oneshot::Sender<()>>,
     /// Finished when the agent has ended.
     agent: tokio::task::AbortHandle,
+    /// What the agent said about its own run.
+    heard: Arc<Mutex<Heard>>,
 }
 
 impl Piped {
@@ -210,6 +214,10 @@ pub struct App {
     waits: HashMap<String, (String, Instant)>,
     /// The agents without a terminal of their own.
     piped: HashMap<String, Piped>,
+    /// The agents of this dashboard, and which tools it found read-only.
+    together: Together,
+    /// The tools the user was told about before their first start.
+    told_read_only: HashSet<AgentType>,
     /// The name each agent program was started with, and the task it was started for.
     pty_started: HashMap<AgentType, (String, Option<String>)>,
     /// Agent programs of an old try, until they have ended.
@@ -317,6 +325,8 @@ impl App {
             running_forge: None,
             waits: HashMap::new(),
             piped: HashMap::new(),
+            together: Together::default(),
+            told_read_only: HashSet::new(),
             pty_started: HashMap::new(),
             ending: Vec::new(),
             last_recovery: Instant::now(),
@@ -424,6 +434,12 @@ impl App {
                     && !self.running_task_ids.contains(&t.id)
                     && t.phase != Some(TaskPhase::Uat) // UAT tasks are human-only
                     && !self.old_try_goes_on(&t.id)
+                    && (self.pty_mode
+                        || !self.together.would_be_refused(
+                            &self.project_root,
+                            t,
+                            &agent_for(t),
+                        ))
             })
             .filter(|t| {
                 // Skip tasks whose agent is in backoff
@@ -555,6 +571,43 @@ impl App {
             .flatten()
     }
 
+    /// How a task ended whose agent said that all went well.
+    fn judge(&self, task_id: &str, piped: &Piped) -> Ending {
+        let Ok(task) = TaskManager::new(&self.forge_dir).get_task(task_id) else {
+            self.together.forget(task_id);
+            return Ending::Done(None);
+        };
+        let heard = piped.heard.lock().unwrap_or_else(|e| e.into_inner());
+        self.together.judge(
+            &self.project_root,
+            &task,
+            &heard,
+            self.running_forge.as_ref(),
+        )
+    }
+
+    /// A text of several sentences, one line each: a line of the log is as wide as the screen.
+    fn push_sentences(&mut self, text: &str) {
+        for sentence in text.split_inclusive(". ") {
+            self.push_event(sentence.trim_end());
+        }
+    }
+
+    /// Before the first start of a tool: say when it cannot do what its tasks need.
+    fn tell_read_only(&mut self, agent: &AgentType) {
+        if !self.told_read_only.insert(agent.clone()) {
+            return;
+        }
+        let ahead = self
+            .tasks
+            .iter()
+            .filter(|t| t.status != TaskStatus::Completed && agent_for(t) == *agent)
+            .map(|t| (t, agent.clone()));
+        for line in ending::read_only_ahead(&self.project_root, ahead) {
+            self.push_sentences(&line);
+        }
+    }
+
     /// Whether the agent of an old try may still work.
     fn old_try_goes_on(&self, task_id: &str) -> bool {
         let piped = self.piped.get(task_id);
@@ -662,7 +715,13 @@ impl App {
                 let Some((task_id, success)) = self.reported_task(task_id, &agent, success) else {
                     return Ok(());
                 };
-                self.piped.remove(&task_id);
+                let ending = match self.piped.remove(&task_id) {
+                    Some(piped) if success => self.judge(&task_id, &piped),
+                    _ => {
+                        self.together.forget(&task_id);
+                        Ending::Done(None)
+                    }
+                };
                 self.running_task_ids.remove(&task_id);
                 self.agent_running_task.remove(&agent);
 
@@ -737,7 +796,24 @@ impl App {
                     save_pty_result(&self.forge_dir, &task_id, &output_text);
                 }
 
-                if success {
+                if let Ending::NotDone { why, read_only } = ending {
+                    self.end(&task_id, not_done);
+                    let event_msg = format!("{task_id} not completed: {why}");
+                    self.push_sentences(&event_msg);
+                    if read_only {
+                        self.push_event(&format!(
+                            "{agent} gets no further task that has to write, until this is changed (r: try again)"
+                        ));
+                    }
+                    let event = ForgeEvent::new(EventType::TaskFailed, event_msg)
+                        .with_task(&task_id)
+                        .with_agent(agent)
+                        .with_exit_code(exit_code);
+                    event_logger.log(&event).ok();
+                } else if success {
+                    if let Ending::Done(Some(note)) = &ending {
+                        self.push_event(&format!("{task_id}: {note}"));
+                    }
                     // Reset backoff on success
                     self.agent_backoff.remove(&agent);
 
@@ -907,6 +983,7 @@ impl App {
                     return Ok(());
                 };
                 self.piped.remove(&task_id);
+                self.together.forget(&task_id);
                 self.running_task_ids.remove(&task_id);
                 self.agent_running_task.remove(&agent);
                 self.end(&task_id, |task| task.status = TaskStatus::Failed);
@@ -1856,6 +1933,8 @@ impl App {
                     t.updated_at = chrono::Utc::now();
                     task_mgr.update_task(&t).ok();
                 }
+                self.together
+                    .try_again(&agent_for(&self.tasks[self.selected_index]));
                 self.push_event(&format!("Retrying {} (was failed)", task_id));
                 self.reload_tasks().ok();
                 self.schedule_unblocked_tasks(tx);
@@ -1912,6 +1991,11 @@ impl App {
     /// The transition runs the project's own checks. Watch mode only shows, so it has none.
     fn check_phase_transition(&mut self) -> bool {
         if self.watch_mode {
+            return false;
+        }
+        // A task that was refused what it needs is not done: this phase goes on when it was tried again.
+        let refused = |t: &Task| t.status == TaskStatus::Failed && self.together.was_refused(&t.id);
+        if self.tasks.iter().any(refused) {
             return false;
         }
         match self.phase {
@@ -2021,6 +2105,24 @@ impl App {
             DashboardPhase::Complete => {
                 // Complete→Ship: wait for ALL tasks (including UAT) to finish
                 if self.is_all_done() {
+                    // The archive takes the tasks away. One that failed is still to be done. (A check
+                    // that failed is not: a repair and a second check came after it.)
+                    let failed: Vec<&str> = self
+                        .tasks
+                        .iter()
+                        .filter(|t| t.phase.is_none() || t.phase == Some(TaskPhase::Build))
+                        .filter(|t| t.status == TaskStatus::Failed)
+                        .map(|t| t.id.as_str())
+                        .collect();
+                    if !failed.is_empty() {
+                        let waits =
+                            format!("SHIP waits: {} failed (r: try again)", failed.join(", "));
+                        if self.waits.get("ship").map(|(said, _)| said) != Some(&waits) {
+                            self.push_event(&waits);
+                        }
+                        self.waits.insert("ship".into(), (waits, Instant::now()));
+                        return false;
+                    }
                     // An agent can still work on a task it reported as done. Then again at the next look.
                     if let Err(e) = StateManager::new(&self.forge_dir).nobody_works() {
                         let waits = format!("SHIP waits: {e}");
@@ -2684,6 +2786,10 @@ impl App {
             }
         };
 
+        self.tell_read_only(agent);
+        self.together
+            .begin(&self.project_root, task, agent, &permissions);
+
         let mut tokio_cmd = TokioCommand::from(std_cmd);
         tokio_cmd
             .stdout(std::process::Stdio::piped())
@@ -2705,23 +2811,31 @@ impl App {
                 let tx2 = tx.clone();
                 let tx3 = tx.clone();
 
+                let heard = Arc::new(Mutex::new(Heard::new(agent)));
+                let mut reading = Vec::new();
+
                 if let Some(stdout) = child.stdout.take() {
                     let tx_out = tx.clone();
                     let tid = task_id.clone();
                     let ag = agent.clone();
+                    let heard = Arc::clone(&heard);
                     // Use JSON parser for Claude (stream-json output), plain lines for others
                     match agent {
                         AgentType::Claude | AgentType::Any => {
-                            tokio::spawn(stream_claude_json(stdout, tid, ag, tx_out));
+                            let read = stream_claude_json(stdout, tid, ag, tx_out, heard);
+                            reading.push(tokio::spawn(read));
                         }
                         _ => {
-                            tokio::spawn(stream_lines(stdout, tid, ag, tx_out));
+                            let read = stream_lines(stdout, tid, ag, tx_out, None);
+                            reading.push(tokio::spawn(read));
                         }
                     }
                 }
 
                 if let Some(stderr) = child.stderr.take() {
-                    tokio::spawn(stream_lines(stderr, task_id2, agent2, tx2));
+                    let heard = Some(Arc::clone(&heard));
+                    let read = stream_lines(stderr, task_id2, agent2, tx2, heard);
+                    reading.push(tokio::spawn(read));
                 }
 
                 let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
@@ -2733,6 +2847,15 @@ impl App {
                             return;
                         }
                     };
+                    // Its last words count. A program that it left behind can keep the line open.
+                    let read = async {
+                        for read in reading {
+                            read.await.ok();
+                        }
+                    };
+                    tokio::time::timeout(Duration::from_secs(2), read)
+                        .await
+                        .ok();
                     match status {
                         Ok(status) => {
                             let code = status.code().unwrap_or(-1);
@@ -2757,6 +2880,7 @@ impl App {
                     start,
                     stop: Some(stop),
                     agent: waiting.abort_handle(),
+                    heard,
                 };
                 self.piped.insert(task.id.clone(), piped);
 
@@ -2787,6 +2911,10 @@ impl App {
         self.running_task_ids.insert(task.id.clone());
         self.agent_running_task
             .insert(agent.clone(), task.id.clone());
+        if !self.piped.contains_key(&task.id) {
+            // In a terminal: it has full permissions, and can write beside the others.
+            self.together.begin(&self.project_root, task, agent, "yolo");
+        }
 
         // DX-037: Track quota usage
         let quota = self
@@ -2977,9 +3105,13 @@ async fn stream_lines(
     task_id: String,
     agent: AgentType,
     tx: mpsc::UnboundedSender<AgentEvent>,
+    heard: Option<Arc<Mutex<Heard>>>,
 ) {
     let mut lines = tokio::io::BufReader::new(reader).lines();
     while let Ok(Some(line)) = lines.next_line().await {
+        if let Some(Ok(mut heard)) = heard.as_ref().map(|heard| heard.lock()) {
+            heard.hear(&line, Stream::Stderr);
+        }
         if tx
             .send(AgentEvent::Output {
                 task_id: task_id.clone(),
@@ -2999,9 +3131,13 @@ async fn stream_claude_json(
     task_id: String,
     agent: AgentType,
     tx: mpsc::UnboundedSender<AgentEvent>,
+    heard: Arc<Mutex<Heard>>,
 ) {
     let mut lines = tokio::io::BufReader::new(reader).lines();
     while let Ok(Some(line)) = lines.next_line().await {
+        if let Ok(mut heard) = heard.lock() {
+            heard.hear(&line, Stream::Stdout);
+        }
         let display_lines = parse_stream_json_line(&line);
         for display_line in display_lines {
             if tx
@@ -4819,6 +4955,7 @@ mod tests {
             start: start.into(),
             stop,
             agent,
+            heard: Arc::new(Mutex::new(Heard::new(&AgentType::Claude))),
         };
         let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
         let old = tokio::spawn(async move { stopped.await.is_err() });
@@ -4904,6 +5041,71 @@ mod tests {
         assert!(app.check_phase_transition());
         assert!(app.phase == DashboardPhase::Ship);
         assert!(app.events.iter().any(|e| e.contains("SHIP: Archived")));
+    }
+
+    /// A failed task is still to be done, and the archive would take it away.
+    #[test]
+    fn a_failed_task_is_not_shipped() {
+        let (_tmp, mut app, tx, _rx) = with_a_running_task();
+        app.end("T-001", |task| task.status = TaskStatus::Failed);
+        app.running_task_ids.clear();
+        app.agent_running_task.clear();
+        app.phase = DashboardPhase::Complete;
+        app.reload_tasks().unwrap();
+        for _ in 0..2 {
+            app.handle_tick(&tx).unwrap();
+        }
+        let waits = |e: &&String| e.contains("SHIP waits: T-001 failed");
+        assert_eq!(app.events.iter().filter(waits).count(), 1, "said once");
+        assert!(app.phase == DashboardPhase::Complete && !app.all_complete);
+        assert_eq!(status_of(&app), TaskStatus::Failed, "still there");
+    }
+
+    /// The agent ended with 0, and said that it was refused the file. It may even have reported the task as
+    /// done through MCP.
+    #[test]
+    fn a_refused_task_is_failed_and_nothing_goes_on_without_it() {
+        let (tmp, mut app, tx, _rx) = with_a_running_task();
+        let (running, agent) = (TaskManager::new(&app.forge_dir), AgentType::Claude);
+        let mut task = running.get_task("T-001").unwrap();
+        app.together.begin(tmp.path(), &task, &agent, "safe");
+        let mut heard = Heard::new(&agent);
+        heard.hear(
+            r#"{"type":"result","permission_denials":[{"tool_name":"Write","tool_input":{"file_path":"a.rs"}}]}"#,
+            Stream::Stdout,
+        );
+        let (stop, _stopped) = tokio::sync::oneshot::channel();
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let piped = Piped {
+            start: "piped-1".into(),
+            stop: Some(stop),
+            agent: runtime.spawn(async {}).abort_handle(),
+            heard: Arc::new(Mutex::new(heard)),
+        };
+        app.piped.insert("T-001".into(), piped);
+        task.status = TaskStatus::Completed;
+        task.completed_at = Some(chrono::Utc::now());
+        running.update_task(&task).unwrap();
+
+        app.handle_agent_event(ended("piped-1"), &tx).unwrap();
+        let task = running.get_task("T-001").unwrap();
+        assert_eq!((task.status, task.completed_at), (TaskStatus::Failed, None));
+        assert!(
+            app.phase == DashboardPhase::Build,
+            "no check of what is not there"
+        );
+        let said = app
+            .events
+            .iter()
+            .any(|e| e.contains("claude.permissions yolo"));
+        assert!(said, "{:?}", app.events);
+        let mut next = Task::new("T-002", "More", "Do it");
+        assert!(app.together.would_be_refused(tmp.path(), &next, &agent));
+        next.task_type = Some("review".into());
+        assert!(!app.together.would_be_refused(tmp.path(), &next, &agent));
+        app.together.try_again(&agent);
+        next.task_type = None;
+        assert!(!app.together.would_be_refused(tmp.path(), &next, &agent));
     }
 
     #[test]

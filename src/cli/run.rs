@@ -1,7 +1,8 @@
 use crate::adapters::claude::ClaudeAdapter;
 use crate::adapters::codex::CodexAdapter;
+use crate::adapters::ending::{self, Ending, Heard, Together};
 use crate::adapters::gemini::GeminiAdapter;
-use crate::adapters::{ToolAdapter, execute_command_async};
+use crate::adapters::{ExecutionResult, ToolAdapter};
 use crate::consent::agent_settings;
 use crate::core::event::{EventLogger, EventType, ForgeEvent};
 use crate::core::file_name::file_in;
@@ -89,6 +90,10 @@ pub async fn execute(project_root: &Path, task_id: &str, agent_name: &str) -> an
             .with_agent(agent_type.clone()),
     )?;
 
+    for line in ending::read_only_ahead(project_root, [(&task, agent_type.clone())]) {
+        println!("  {} {line}", "!".yellow());
+    }
+
     // Build command via adapter, execute asynchronously with spinner
     let sp = ProgressBar::new_spinner();
     sp.set_style(spinner_style());
@@ -97,8 +102,10 @@ pub async fn execute(project_root: &Path, task_id: &str, agent_name: &str) -> an
 
     let mut cmd = build_adapter_command(&task, project_root, &agent_type, &auth_mode, &permissions);
     running.hand_to(&mut cmd);
-    let result = match execute_command_async(cmd).await {
-        Ok(result) => result,
+    let together = Together::default();
+    together.begin(project_root, &task, &agent_type, &permissions);
+    let (result, heard) = match ending::run(cmd, &agent_type).await {
+        Ok(ended) => ended,
         Err(e) => {
             state_mgr.end(task_id, Some(&running), |t| t.status = TaskStatus::Failed)?;
             return Err(e);
@@ -110,26 +117,47 @@ pub async fn execute(project_root: &Path, task_id: &str, agent_name: &str) -> an
     std::fs::create_dir_all(&results_dir)?;
     std::fs::write(file_in(&results_dir, task_id, "txt")?, &result.output)?;
 
+    let ending = result
+        .success
+        .then(|| together.judge(project_root, &task, &heard, Some(&running)));
+    let done = matches!(ending, Some(Ending::Done(_)));
+
     // Update task status based on result, and unlock its files
     let by = agent_type.clone();
     state_mgr.end(task_id, Some(&running), |task| {
-        if result.success {
+        if done {
             task.status = TaskStatus::Completed;
             task.completed_at = Some(chrono::Utc::now());
             task.completed_by = Some(by);
             task.completed_by_source = Some(CompletedBySource::Engine);
         } else {
-            task.status = TaskStatus::Failed;
+            not_done(task);
         }
     })?;
-    if result.success {
+    if let Some(Ending::Done(note)) = &ending {
         sp.finish_and_clear();
         println!("  {} {} completed", "✓".green(), task_id);
+        if let Some(note) = note {
+            println!("  {} {note}", "!".yellow());
+        }
 
         event_logger.log(
             &ForgeEvent::new(
                 EventType::TaskCompleted,
                 format!("Task {task_id} completed (exit code: {})", result.exit_code),
+            )
+            .with_task(task_id)
+            .with_agent(agent_type),
+        )?;
+    } else if let Some(Ending::NotDone { why, .. }) = &ending {
+        sp.finish_and_clear();
+        println!("  {} {} not completed: {why}", "✗".red(), task_id);
+        println!("  Then: forge run --task {task_id} --agent {agent_type}");
+
+        event_logger.log(
+            &ForgeEvent::new(
+                EventType::TaskFailed,
+                format!("Task {task_id} not completed: {why}"),
             )
             .with_task(task_id)
             .with_agent(agent_type),
@@ -164,7 +192,15 @@ pub async fn execute(project_root: &Path, task_id: &str, agent_name: &str) -> an
         format!(".forge/results/{task_id}.txt").cyan()
     );
 
-    Ok(if result.success { 0 } else { EXIT_NOT_DONE })
+    Ok(if done { 0 } else { EXIT_NOT_DONE })
+}
+
+/// A task that an agent ended without doing it. The agent can have reported it as done through MCP.
+pub(crate) fn not_done(task: &mut Task) {
+    task.status = TaskStatus::Failed;
+    task.completed_at = None;
+    task.completed_by = None;
+    task.completed_by_source = None;
 }
 
 /// Build the adapter command for a given agent type.
@@ -185,6 +221,9 @@ fn build_adapter_command(
         }
     }
 }
+
+/// The end of an agent: its task, and what it said, unless it could not start.
+type Ended = (String, AgentType, Option<(ExecutionResult, Heard)>);
 
 /// What one auto-commit attempt did.
 #[derive(Debug, PartialEq)]
@@ -374,10 +413,18 @@ pub async fn execute_all(
         return Ok(0);
     }
 
+    let ahead = tasks
+        .iter()
+        .filter(|task| task.status == TaskStatus::Pending)
+        .map(|task| (task, agent_for(task)));
+    for line in ending::read_only_ahead(project_root, ahead) {
+        println!("  {} {line}", "!".yellow());
+    }
+
     // Main loop: keep going until all done or stuck
     let start_time = Instant::now();
-    let mut running: HashMap<String, tokio::task::JoinHandle<(String, AgentType, bool, i32)>> =
-        HashMap::new();
+    let together = Together::default();
+    let mut running: HashMap<String, tokio::task::JoinHandle<Ended>> = HashMap::new();
     // What each waiting task was last said to wait for, and since when only claims are in the way.
     let mut said: HashMap<String, String> = HashMap::new();
     let mut only_claims_since: Option<Instant> = None;
@@ -411,12 +458,10 @@ pub async fn execute_all(
             if running.len() >= parallel_limit.max(1) {
                 break;
             }
-            let agent = task.assigned_to.clone().unwrap_or(AgentType::Claude);
-            let agent = if agent == AgentType::Any {
-                AgentType::Claude
-            } else {
-                agent
-            };
+            let agent = agent_for(task);
+            if together.would_be_refused(project_root, task, &agent) {
+                continue;
+            }
 
             let (auth_mode, permissions) = agent_settings(project_root, &agent.to_string())?;
 
@@ -443,14 +488,11 @@ pub async fn execute_all(
             let mut cmd =
                 build_adapter_command(task, project_root, &agent, &auth_mode, &permissions);
             running_forge.hand_to(&mut cmd);
+            together.begin(project_root, task, &agent, &permissions);
 
             let handle = tokio::spawn(async move {
-                let result = execute_command_async(cmd).await;
-
-                match result {
-                    Ok(r) => (task_clone.id.clone(), agent_clone, r.success, r.exit_code),
-                    Err(_) => (task_clone.id.clone(), agent_clone, false, -1),
-                }
+                let ended = ending::run(cmd, &agent_clone).await.ok();
+                (task_clone.id, agent_clone, ended)
             });
 
             running.insert(task.id.clone(), handle);
@@ -468,10 +510,23 @@ pub async fn execute_all(
         for task_id in finished {
             if let Some(handle) = running.remove(&task_id) {
                 match handle.await {
-                    Ok((tid, agent, success, exit_code)) => {
+                    Ok((tid, agent, ended)) => {
+                        let exit_code = ended.as_ref().map_or(-1, |(r, _)| r.exit_code);
                         if let Ok(task) = task_mgr.get_task(&tid) {
+                            let ending = match &ended {
+                                Some((result, heard)) if result.success => Some(together.judge(
+                                    project_root,
+                                    &task,
+                                    heard,
+                                    Some(&running_forge),
+                                )),
+                                _ => {
+                                    together.forget(&tid);
+                                    None
+                                }
+                            };
                             let mut updated = task;
-                            if success {
+                            if let Some(Ending::Done(note)) = ending {
                                 updated.status = TaskStatus::Completed;
                                 updated.completed_at = Some(chrono::Utc::now());
                                 println!(
@@ -480,6 +535,9 @@ pub async fn execute_all(
                                     tid,
                                     exit_code
                                 );
+                                if let Some(note) = note {
+                                    println!("    {} {note}", "!".yellow());
+                                }
                                 git_auto_commit_headless(
                                     &forge_dir,
                                     project_root,
@@ -487,10 +545,24 @@ pub async fn execute_all(
                                     &agent,
                                 );
                             } else {
-                                updated.status = TaskStatus::Failed;
-                                println!("  {} {} failed (exit {})", "✗".red(), tid, exit_code);
+                                not_done(&mut updated);
+                                match ending {
+                                    Some(Ending::NotDone { why, read_only }) => {
+                                        println!("  {} {} not completed: {why}", "✗".red(), tid);
+                                        say_no_more(&agent, read_only);
+                                    }
+                                    _ => println!(
+                                        "  {} {} failed (exit {})",
+                                        "✗".red(),
+                                        tid,
+                                        exit_code
+                                    ),
+                                }
                             }
                             let end = |t: &mut Task| {
+                                if updated.status == TaskStatus::Failed {
+                                    return not_done(t);
+                                }
                                 t.status = updated.status;
                                 t.completed_at = updated.completed_at.or(t.completed_at);
                             };
@@ -511,15 +583,17 @@ pub async fn execute_all(
             // One look, which also takes over what a forge that ended has left. Everything below goes by
             // it: a task that ends in the meantime is for the next look.
             let look = state_mgr.look()?;
-            if look.can_start(|_| true) {
+            let refused =
+                |task: &Task| together.would_be_refused(project_root, task, &agent_for(task));
+            if look.can_start(|task| !refused(task)) {
                 tokio::time::sleep(std::time::Duration::from_millis(50)).await;
                 continue;
             }
-            let pending: Vec<_> = look
+            let (not_started, pending): (Vec<_>, Vec<_>) = look
                 .tasks
                 .iter()
                 .filter(|t| t.status == TaskStatus::Pending)
-                .collect();
+                .partition(|t| refused(t));
             let with_others: Vec<_> = look
                 .tasks
                 .iter()
@@ -533,6 +607,15 @@ pub async fn execute_all(
             if way.forge {
                 only_claims_since = None;
             } else if with_others.is_empty() {
+                if !not_started.is_empty() {
+                    let ids: Vec<_> = not_started.iter().map(|t| reserve::shown(&t.id)).collect();
+                    println!();
+                    println!(
+                        "  {} not started, because their tool is read-only: {}",
+                        "!".yellow(),
+                        ids.join(", ")
+                    );
+                }
                 if !pending.is_empty() {
                     println!();
                     println!(
@@ -610,6 +693,24 @@ pub async fn execute_all(
     println!();
 
     Ok(exit_code(&tasks, left_to_others))
+}
+
+/// The agent a task goes to.
+pub(crate) fn agent_for(task: &Task) -> AgentType {
+    match &task.assigned_to {
+        None | Some(AgentType::Any) => AgentType::Claude,
+        Some(agent) => agent.clone(),
+    }
+}
+
+/// After a refusal of the tool as a whole.
+pub(crate) fn say_no_more(agent: &AgentType, read_only: bool) {
+    if read_only {
+        println!(
+            "    {} {agent} gets no further task that has to write, until this is changed",
+            "!".yellow()
+        );
+    }
 }
 
 /// A task failed, or could not start because of one that failed.

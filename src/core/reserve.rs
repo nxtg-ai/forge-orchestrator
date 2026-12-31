@@ -269,8 +269,13 @@ impl Look {
 
     /// Whether this is the end: nobody works on a task, and none can start.
     pub fn is_over(&self) -> bool {
+        self.is_over_without(|_| false)
+    }
+
+    /// [`Look::is_over`], where some tasks will not be started.
+    pub(crate) fn is_over_without(&self, left_out: impl Fn(&Task) -> bool) -> bool {
         let taken = |t: &Task| matches!(t.status, TaskStatus::Assigned | TaskStatus::InProgress);
-        self.locks.is_empty() && !self.tasks.iter().any(taken) && !self.can_start(|_| true)
+        self.locks.is_empty() && !self.tasks.iter().any(taken) && !self.can_start(|t| !left_out(t))
     }
 
     /// What keeps the pending ones of these tasks from starting: a task they need, directly or through

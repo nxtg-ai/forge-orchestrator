@@ -126,7 +126,7 @@ pub fn execute(project_root: &Path, key: &str, value: &str) -> anyhow::Result<()
                     match value {
                         "safe" => {
                             println!(
-                                "  → Read-only mode (agent cannot write files or run commands)"
+                                "  → Read-only mode (agent cannot write files or run commands): a task that has to is not done"
                             );
                         }
                         "yolo" => {

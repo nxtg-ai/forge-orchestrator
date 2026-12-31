@@ -152,10 +152,10 @@ impl ToolAdapter for ClaudeAdapter {
         // Smart permissions: scoped --allowedTools instead of blunt --dangerously-skip-permissions
         if permissions == "yolo" {
             match task_type {
-                "implement" => {
+                "implement" | "test" => {
                     cmd.args(["--allowedTools", "Write,Edit,Read,Glob,Grep,Bash"]);
                 }
-                "review" | "test" | "verify" => {
+                "review" | "verify" => {
                     cmd.args(["--allowedTools", "Read,Glob,Grep,Bash"]);
                 }
                 "document" => {
@@ -345,6 +345,24 @@ pub(crate) fn build_prompt(task: &Task, task_type: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn with_full_permissions_a_task_gets_the_tools_it_needs() {
+        let allowed = |kind: &str| {
+            let mut task = Task::new("T-001", "Tests for calc.py", "Implement it");
+            task.task_type = Some(kind.into());
+            let cmd = ClaudeAdapter.build_command(&task, Path::new("."), "api", "yolo");
+            let args: Vec<_> = cmd.get_args().map(|a| a.to_string_lossy()).collect();
+            let tools = args.iter().position(|a| a == "--allowedTools");
+            tools.map(|i| args[i + 1].to_string()).unwrap_or_default()
+        };
+        for kind in ["implement", "test"] {
+            assert!(allowed(kind).contains("Write") && allowed(kind).contains("Bash"));
+        }
+        for kind in ["review", "verify"] {
+            assert!(!allowed(kind).contains("Write") && allowed(kind).contains("Bash"));
+        }
+    }
 
     fn make_task(task_type: &str) -> Task {
         let mut task = Task::new("T-001", "Add login form", "Implement the login UI");

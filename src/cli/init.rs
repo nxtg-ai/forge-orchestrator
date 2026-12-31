@@ -204,6 +204,16 @@ pub fn execute(project_root: &Path, name: Option<String>) -> anyhow::Result<()> 
         "forge plan --generate".cyan()
     );
     println!("  {} — see the task board", "forge status".cyan());
+    println!(
+        "  {} — let Claude Code write files and run commands without asking",
+        "forge config claude.permissions yolo".cyan()
+    );
+    println!(
+        "      The same for {} and {} (agy). Without it forge starts them read-only,",
+        "codex.permissions".cyan(),
+        "gemini.permissions".cyan()
+    );
+    println!("      and a task that has to write is not done. Only in a project you trust.");
     println!();
 
     Ok(())

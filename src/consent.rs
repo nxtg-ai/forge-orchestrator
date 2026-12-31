@@ -339,6 +339,8 @@ fn describe(wanted: &Allowed, start: &Start) -> String {
             "its own program, acts without asking you (pty)".to_string()
         } else if permissions == "yolo" {
             "permissions yolo, acts without asking you".to_string()
+        } else if permissions == "safe" {
+            "permissions safe, read-only".to_string()
         } else {
             format!("permissions {permissions}")
         };

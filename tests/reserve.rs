@@ -84,6 +84,8 @@ impl World {
             &["init"][..],
             &["config", "claude.auth", "api"],
             &["config", "codex.auth", "api"],
+            &["config", "claude.permissions", "yolo"],
+            &["config", "codex.permissions", "yolo"],
             &["allow"],
         ] {
             let output = world.run(args);

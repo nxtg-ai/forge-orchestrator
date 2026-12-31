@@ -114,12 +114,14 @@ pub fn classify_task_type(title: &str, description: &str) -> Option<String> {
         return Some("design".into());
     }
 
-    if text.contains("review")
-        || text.contains("audit")
-        || text.contains("analyze")
-        || text.contains("evaluate")
-        || text.contains("inspect")
-    {
+    // Only what begins with it or ends in it is one: "Customer reviews page" is to be built.
+    let words = words(title);
+    let asks = |word: Option<&String>| {
+        word.is_some_and(|word| {
+            ["review", "audit", "analyze", "evaluate", "inspect"].contains(&word.as_str())
+        })
+    };
+    if asks(words.first()) || asks(words.last()) || description.starts_with("Review existing ") {
         return Some("review".into());
     }
 
@@ -209,6 +211,21 @@ fn has_word(text: &str, any_of: &[&str]) -> bool {
     })
 }
 
+/// Whether the source files have this feature under its own name: "User accounts" in `user_accounts.rs`
+/// or `user-accounts/`. Tests, documentation and "Add …" ask for something new, also when the file they are
+/// about is there; so does "Login with Google" beside `login.py`.
+fn is_there_already(title: &str, files: &[String]) -> bool {
+    if has_word(title, TEST_AND_DOC_WORDS) || has_word(title, BUILD_WORDS) {
+        return false;
+    }
+    let plain = |name: &str| name.trim().to_lowercase().replace([' ', '-'], "_");
+    let title = plain(title);
+    files.iter().any(|file| {
+        file.split(['/', '\\'])
+            .any(|part| plain(part.split('.').next().unwrap_or_default()) == title)
+    })
+}
+
 impl ForgeBrain for RuleBasedBrain {
     fn decompose_plan(
         &self,
@@ -226,16 +243,7 @@ impl ForgeBrain for RuleBasedBrain {
         let mut tasks: Vec<Task> = Vec::new();
         for (i, section) in sections.into_iter().enumerate() {
             let title = section.title;
-            // If we have an inventory, check if this feature already exists
-            let title_lower = title.to_lowercase().replace([' ', '-'], "_");
-            let already_exists = inventory_files.iter().any(|f| {
-                let f_lower = f.to_lowercase();
-                // Check if any source file name matches the heading
-                f_lower.contains(&title_lower)
-                    || title_lower
-                        .split('_')
-                        .any(|word| word.len() > 3 && f_lower.contains(word))
-            });
+            let already_exists = is_there_already(&title, &inventory_files);
             let (desc, task_type) = if already_exists {
                 // Create a review task instead of implement
                 let desc = format!("Review existing implementation of: {title}");
@@ -383,6 +391,28 @@ fn extract_inventory_files(spec: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_heading_that_asks_for_something_new_is_no_review_of_the_old() {
+        let files = "\n\n---\n\nEXISTING CODEBASE INVENTORY:\n\n## Source Files\n\n- calc.py (3 lines)\n- tests/test_old.py (3 lines)\n- src/login.py (9 lines)\n- src/user-accounts/mod.rs (5 lines)\n";
+        for (heading, kind) in [
+            ("Tests for calc.py", "test"),
+            ("Tests", "test"),
+            ("Documentation of calc", "document"),
+            ("Add a calc history", "implement"),
+            ("Login with Google", "implement"),
+            ("Customer reviews page", "implement"),
+            ("Login", "review"),
+            ("User accounts", "review"),
+            ("Review the login", "review"),
+            ("Security audit", "review"),
+        ] {
+            let spec = format!("# P\n\n## {heading}\n\nAs described.\n{files}");
+            let tasks = RuleBasedBrain.decompose_plan(&spec, &[], 1).unwrap();
+            assert_eq!(tasks[0].title, heading);
+            assert_eq!(tasks[0].task_type.as_deref(), Some(kind), "{heading}");
+        }
+    }
 
     #[test]
     fn test_assign_architecture_to_claude() {

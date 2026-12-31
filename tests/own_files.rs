@@ -41,6 +41,9 @@ impl World {
             &["config", "claude.auth", "api"],
             &["config", "codex.auth", "api"],
             &["config", "gemini.auth", "api"],
+            &["config", "claude.permissions", "yolo"],
+            &["config", "codex.permissions", "yolo"],
+            &["config", "gemini.permissions", "yolo"],
             &["plan", "--generate"],
             &["allow"],
         ] {

@@ -1,8 +1,11 @@
 use crate::adapters::claude::ClaudeAdapter;
 use crate::adapters::codex::CodexAdapter;
+use crate::adapters::ending::{self, Ending, Heard, Together};
 use crate::adapters::gemini::GeminiAdapter;
-use crate::adapters::{ToolAdapter, execute_command_async};
-use crate::cli::run::{EXIT_LEFT_TO_OTHERS, EXIT_NOT_DONE, claim_wait, exit_code};
+use crate::adapters::{ExecutionResult, ToolAdapter};
+use crate::cli::run::{
+    EXIT_LEFT_TO_OTHERS, EXIT_NOT_DONE, agent_for, claim_wait, exit_code, not_done, say_no_more,
+};
 use crate::core::event::{EventLogger, EventType, ForgeEvent};
 use crate::core::file_name::file_in;
 use crate::core::reserve::{self, Reserved, Running};
@@ -66,6 +69,8 @@ struct OrcStats {
     total: usize,
     /// It ended while a task was with somebody else.
     left_to_others: AtomicBool,
+    /// The agents of this run, and which tools it found read-only.
+    together: Together,
 }
 
 /// Per-provider rate limit tracking (in-memory, not persisted).
@@ -83,6 +88,7 @@ pub async fn execute_loop(project_root: &Path, agent_filter: Option<&str>) -> an
     let forge_dir = project_root.join(".forge");
     let mut pass = 0u32;
     let mut asked = None;
+    let together = Together::default();
     const MAX_PASSES: u32 = 5;
 
     loop {
@@ -98,7 +104,7 @@ pub async fn execute_loop(project_root: &Path, agent_filter: Option<&str>) -> an
             println!();
         }
 
-        let code = one_pass(project_root, agent_filter, &mut asked).await?;
+        let code = one_pass(project_root, agent_filter, &mut asked, &together).await?;
         let Some(asked) = &asked else {
             return Ok(code); // it could not even begin
         };
@@ -130,6 +136,25 @@ pub async fn execute_loop(project_root: &Path, agent_filter: Option<&str>) -> an
             return Ok(0);
         }
 
+        // Another pass would cost the same and end the same for these.
+        let hopeless = |t: &&Task| {
+            together.was_refused(&t.id) || together.would_be_refused(project_root, t, &agent_for(t))
+        };
+        let done: Vec<String> = task_mgr.get_completed_task_ids()?;
+        let helps = |t: &&Task| match t.status {
+            TaskStatus::Completed => false,
+            TaskStatus::Failed => !hopeless(t),
+            _ => !hopeless(t) && !t.is_blocked(&done),
+        };
+        if tasks.iter().any(|t| hopeless(&t)) && !tasks.iter().any(|t| helps(&t)) {
+            println!(
+                "\n  {} CEO Mode: no further pass, a tool was refused what its task needs. {} tasks remain.",
+                "!".yellow(),
+                total_remaining
+            );
+            return Ok(code);
+        }
+
         if pass >= MAX_PASSES {
             println!(
                 "\n  {} CEO Mode: {} tasks remain after {} passes. Manual review needed.",
@@ -141,6 +166,10 @@ pub async fn execute_loop(project_root: &Path, agent_filter: Option<&str>) -> an
         }
 
         // Reset failed tasks for retry in next pass
+        let failed = tasks
+            .iter()
+            .filter(|t| t.status == TaskStatus::Failed && !hopeless(t))
+            .count();
         if failed > 0 {
             println!(
                 "\n  {} Resetting {} failed tasks for retry...",
@@ -148,7 +177,7 @@ pub async fn execute_loop(project_root: &Path, agent_filter: Option<&str>) -> an
                 failed
             );
             for task in &tasks {
-                if task.status == TaskStatus::Failed {
+                if task.status == TaskStatus::Failed && !hopeless(&task) {
                     let mut updated = task.clone();
                     updated.status = TaskStatus::Pending;
                     updated.updated_at = chrono::Utc::now();
@@ -167,7 +196,8 @@ pub async fn execute_loop(project_root: &Path, agent_filter: Option<&str>) -> an
 /// one task per agent type, with retry, progress tracking, and auto-sync.
 /// Returns the exit code, see [`exit_code`].
 pub async fn execute(project_root: &Path, agent_filter: Option<&str>) -> anyhow::Result<i32> {
-    one_pass(project_root, agent_filter, &mut None).await
+    let together = Together::default();
+    one_pass(project_root, agent_filter, &mut None, &together).await
 }
 
 /// `asked` keeps the tasks it was asked for with `--agent`: those this agent has in the first pass, also
@@ -176,6 +206,7 @@ async fn one_pass(
     project_root: &Path,
     agent_filter: Option<&str>,
     asked: &mut Option<HashSet<String>>,
+    together: &Together,
 ) -> anyhow::Result<i32> {
     let forge_dir = project_root.join(".forge");
 
@@ -327,6 +358,15 @@ async fn one_pass(
         println!("  {} {silent}", "!".yellow());
     }
 
+    let ahead = tasks
+        .iter()
+        .filter(|t| t.status == TaskStatus::Pending)
+        .filter_map(|t| Some((t, t.assigned_to.clone()?)))
+        .filter(|(_, agent)| target_agents.contains(agent));
+    for line in ending::read_only_ahead(project_root, ahead) {
+        println!("  {} {line}", "!".yellow());
+    }
+
     if total == already_done {
         println!("\n  {} All tasks already complete!", "✓".green().bold());
         return Ok(0);
@@ -339,6 +379,7 @@ async fn one_pass(
         retried: AtomicUsize::new(0),
         total,
         left_to_others: AtomicBool::new(false),
+        together: together.clone(),
     });
 
     // ── Provider tracker (rate limit state) ──────────────────────
@@ -656,7 +697,9 @@ async fn run_agent_loop(
         // Take the next task of this agent whose files are free: checked and reserved in one step
         let next = {
             let _guard = lock.lock().await;
-            take_next_task(forge_dir, agent, running)?
+            take_next_task(forge_dir, agent, running, |t| {
+                stats.together.would_be_refused(project_root, t, agent)
+            })?
         };
         for (task_id, waits) in next.waiting {
             if said.get(&task_id) != Some(&waits) {
@@ -677,15 +720,34 @@ async fn run_agent_loop(
                 // goes by it: a task that ends in the meantime is for the next look.
                 let look = StateManager::new(forge_dir).look()?;
                 let tasks = &look.tasks;
-                let mine = |t: &Task| t.assigned_to.as_ref() == Some(agent);
+                let refused = |t: &Task| {
+                    stats
+                        .together
+                        .would_be_refused(project_root, t, &agent_for(t))
+                };
+                let mine = |t: &Task| t.assigned_to.as_ref() == Some(agent) && !refused(t);
                 let my_remaining = tasks
                     .iter()
                     .filter(|t| {
-                        t.assigned_to.as_ref() == Some(agent)
+                        mine(t)
                             && (t.status == TaskStatus::Pending || t.status == TaskStatus::Blocked)
                     })
                     .count();
+                let not_started: Vec<_> = tasks
+                    .iter()
+                    .filter(|t| t.status == TaskStatus::Pending)
+                    .filter(|t| t.assigned_to.as_ref() == Some(agent) && refused(t))
+                    .map(|t| reserve::shown(&t.id))
+                    .collect();
 
+                if my_remaining == 0 && !not_started.is_empty() {
+                    println!(
+                        "  {tag} {} not started, because {agent} is read-only: {}",
+                        "!".yellow(),
+                        not_started.join(", ")
+                    );
+                    break;
+                }
                 if my_remaining == 0 {
                     println!("  {tag} {} Nothing left for this agent.", "✓".green());
                     break;
@@ -712,7 +774,7 @@ async fn run_agent_loop(
                 let we_work = look.locks.values().any(|lock| running.has(lock));
                 let way = look.in_the_way(mine);
                 // Of any agent: what it finishes can free one of ours.
-                let can_start = look.can_start(|_| true);
+                let can_start = look.can_start(|t| !refused(t));
                 let limit = if way.claims.is_empty() {
                     Duration::from_secs(300)
                 } else {
@@ -769,14 +831,38 @@ async fn run_agent_loop(
         let mut last_output;
         let mut success = false;
         let mut hit_rate_limit = false;
+        let mut not_completed = None;
 
         loop {
             attempt += 1;
-            let result = execute_task(&task, agent, project_root, running).await;
+            let result = execute_task(&task, agent, project_root, running, &stats.together).await;
             let elapsed = started.elapsed();
+            let ending = match &result {
+                Ok((output, heard)) if output.success => {
+                    let together = &stats.together;
+                    Some(together.judge(project_root, &task, heard, Some(running)))
+                }
+                _ => {
+                    stats.together.forget(&task.id);
+                    None
+                }
+            };
+
+            if let Some(Ending::NotDone { why, read_only }) = ending {
+                if let Ok((output, _)) = &result {
+                    save_result(forge_dir, &task.id, &output.output).ok();
+                }
+                let _guard = lock.lock().await;
+                fail_task(forge_dir, &task, running)?;
+                stats.failed.fetch_add(1, Ordering::Relaxed);
+                println!("  {tag} {} {} not completed: {why}", "✗".red(), task.id);
+                say_no_more(agent, read_only);
+                not_completed = Some(why);
+                break;
+            }
 
             match result {
-                Ok(output) if output.success => {
+                Ok(_) if ending.is_some() => {
                     // Not held while it waits for the provider tracker below: the rate limit branch
                     // takes the two the other way round.
                     {
@@ -792,6 +878,9 @@ async fn run_agent_loop(
                         done,
                         stats.total
                     );
+                    if let Some(Ending::Done(Some(note))) = &ending {
+                        println!("  {tag} {} {note}", "!".yellow());
+                    }
                     success = true;
 
                     // Reset consecutive rate limits on success
@@ -805,7 +894,7 @@ async fn run_agent_loop(
 
                     break;
                 }
-                Ok(output) => {
+                Ok((output, _)) => {
                     last_output = output.output.clone();
                     save_result(forge_dir, &task.id, &last_output).ok();
 
@@ -975,11 +1064,14 @@ async fn run_agent_loop(
             event_logger
                 .log(
                     &ForgeEvent::new(
-                        EventType::TaskCompleted, // reuse event type for now
-                        format!(
-                            "Task {} failed after {} attempts by {agent}",
-                            task.id, attempt
-                        ),
+                        EventType::TaskFailed,
+                        match not_completed {
+                            Some(why) => format!("Task {} not completed: {why}", task.id),
+                            None => format!(
+                                "Task {} failed after {} attempts by {agent}",
+                                task.id, attempt
+                            ),
+                        },
                     )
                     .with_task(&task.id)
                     .with_agent(agent.clone()),
@@ -989,9 +1081,13 @@ async fn run_agent_loop(
 
         // DX-033: Subscription pacing — random delay between tasks, so not behind the last one
         let is_over = || {
-            StateManager::new(forge_dir)
-                .look()
-                .map(|look| look.is_over())
+            StateManager::new(forge_dir).look().map(|look| {
+                look.is_over_without(|t| {
+                    stats
+                        .together
+                        .would_be_refused(project_root, t, &agent_for(t))
+                })
+            })
         };
         if success && auth_mode == "subscription" && !is_over()? {
             let delay =
@@ -1110,7 +1206,12 @@ struct Next {
 }
 
 /// Take the next available task for a specific agent. One whose files are held is passed over.
-fn take_next_task(forge_dir: &Path, agent: &AgentType, running: &Running) -> anyhow::Result<Next> {
+fn take_next_task(
+    forge_dir: &Path,
+    agent: &AgentType,
+    running: &Running,
+    left_out: impl Fn(&Task) -> bool,
+) -> anyhow::Result<Next> {
     let task_mgr = TaskManager::new(forge_dir);
     let state_mgr = StateManager::new(forge_dir);
     let completed = task_mgr.get_completed_task_ids()?;
@@ -1120,6 +1221,7 @@ fn take_next_task(forge_dir: &Path, agent: &AgentType, running: &Running) -> any
         t.status == TaskStatus::Pending
             && t.assigned_to.as_ref() == Some(agent)
             && !t.is_blocked(&completed)
+            && !left_out(t)
     }) {
         match state_mgr.reserve(&task.id, agent, Some(running), false)? {
             Reserved::Yes(task) => {
@@ -1178,7 +1280,7 @@ fn complete_task(
 
 /// Mark a task as failed.
 fn fail_task(forge_dir: &Path, task: &Task, running: &Running) -> anyhow::Result<()> {
-    let fail = |t: &mut Task| t.status = TaskStatus::Failed;
+    let fail = not_done;
     StateManager::new(forge_dir).end(&task.id, Some(running), fail)?;
     Ok(())
 }
@@ -1197,7 +1299,8 @@ async fn execute_task(
     agent: &AgentType,
     project_root: &Path,
     running: &Running,
-) -> anyhow::Result<crate::adapters::ExecutionResult> {
+    together: &Together,
+) -> anyhow::Result<(ExecutionResult, Heard)> {
     let (auth_mode, permissions) =
         crate::consent::agent_settings(project_root, &agent.to_string())?;
 
@@ -1215,7 +1318,8 @@ async fn execute_task(
     };
 
     running.hand_to(&mut cmd);
-    execute_command_async(cmd).await
+    together.begin(project_root, task, agent, &permissions);
+    ending::run(cmd, agent).await
 }
 
 /// DX-038: Check if Claude is in subscription mode and return warning text if so.

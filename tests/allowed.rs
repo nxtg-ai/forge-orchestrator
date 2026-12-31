@@ -21,9 +21,10 @@ impl World {
         std::fs::create_dir_all(root.path().join("bin")).unwrap();
         for name in ["npm", "claude", "codex", "agy"] {
             let marks = root.path().join("marks");
-            // `--version` is how forge finds the tools.
+            // `--version` is how forge finds the tools. An agent that leaves nothing has not done its task.
             let text = format!(
-                "#!/bin/sh\n[ \"$1\" = --version ] && echo 1.0 || echo {name} \"$*\" >> '{}'\n",
+                "#!/bin/sh\n[ \"$1\" = --version ] && echo 1.0 && exit\necho work >> work.txt\n\
+                 echo {name} \"$*\" >> '{}'\n",
                 marks.display()
             );
             let file = root.path().join("bin").join(name);

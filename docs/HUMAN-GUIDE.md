@@ -143,6 +143,18 @@ agy --version
 
 ## Step 7: Run Everything
 
+**First decide whether the tools may write.** Until you change it, `forge run`, `forge start` and `forge dashboard` start Claude Code, Codex and Antigravity (agy) read-only, unless the tool's own settings allow more. That is enough for a review. A task that has to write a file or run your tests needs this, in a project you trust:
+
+```bash
+forge config claude.permissions yolo   # Claude Code
+forge config codex.permissions yolo    # Codex
+forge config gemini.permissions yolo   # Antigravity (agy)
+```
+
+The tool then writes files and runs commands without asking you, so keep the project in git and look at what it did. `safe` in place of `yolo` takes it back. `forge dashboard --pty` always starts the tools with full permissions.
+
+From v1.11.1 on, forge says before the start which tasks a read-only tool cannot do. It calls such a task "not completed", names the command above, and gives that tool no further task that has to write. In v1.11.0 and older the task was called completed although no file was there.
+
 Forge asks before it runs a project from v1.8.9 on. With an older version (`forge --version`), update first: earlier versions run a project's tasks and checks without asking.
 
 A project you made with `forge init` can start its agents right away; checks that were in the folder already, such as a test script, are shown to you once. A project that came with a `.forge/` folder of its own, from a clone for example, cannot: its tasks, its settings and its scripts were written by someone else. `forge run`, `forge start` and `forge dashboard` then show what would start and ask you once. Forge keeps your answer in `~/.forge/allowed/`, not in the project. It belongs to the folder: before you put another project in the same place, take it back with `forge allow --remove`. It asks again when the project wants more than you allowed: `yolo` permissions, `api` auth, the `pty` dashboard or another check script. New tasks alone are no new question. Only the dashboard runs checks, so it asks about a changed one when you open it, but not with `--watch`. Once it has given an agent a task, it runs the checks as they then are.

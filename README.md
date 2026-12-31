@@ -239,6 +239,8 @@ The orchestrator holds Forge's shared state: tasks, file locks, knowledge and th
 
 Up to v1.8.9 they ended with 0 in all three cases.
 
+Until you change it, forge starts the tools read-only, unless their own settings allow more. A task that has to write a file or run something then ends with 1 (from v1.11.1 on; before, it was called completed with nothing written). Let a tool write, in a project you trust: `forge config claude.permissions yolo`, or `codex.permissions`, or `gemini.permissions` for `agy`.
+
 ## How File Locking Works
 
 File locking exists because I've watched teams lose days to conflicting edits.
