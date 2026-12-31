@@ -303,6 +303,27 @@ impl PtySession {
         }
     }
 
+    /// The rows of the screen as text.
+    pub fn rows(&self) -> Vec<String> {
+        let Ok(guard) = self.parser.lock() else {
+            return Vec::new();
+        };
+        let screen = guard.screen();
+        screen.rows(0, screen.size().1).collect()
+    }
+
+    /// Stands for all that the screen shows, with colours and the cursor. It stays the same when the
+    /// program writes something that nobody sees: agy at its prompt repeats the modes of its terminal
+    /// every two seconds.
+    pub fn looks(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut hash = std::hash::DefaultHasher::new();
+        if let Ok(guard) = self.parser.lock() {
+            guard.screen().contents_formatted().hash(&mut hash);
+        }
+        hash.finish()
+    }
+
     /// Check if a pattern appears in the last N lines of PTY output.
     pub fn has_pattern_in_last_n(&self, pattern: &str, n: usize) -> bool {
         if let Ok(guard) = self.parser.lock() {

@@ -1,7 +1,7 @@
 use crate::adapters::claude::ClaudeAdapter;
 use crate::adapters::codex::CodexAdapter;
 use crate::adapters::ending::{self, Ending, Heard, Together};
-use crate::adapters::gemini::GeminiAdapter;
+use crate::adapters::gemini::{GeminiAdapter, key_not_used};
 use crate::adapters::{ExecutionResult, ToolAdapter};
 use crate::cli::run::{
     EXIT_LEFT_TO_OTHERS, EXIT_NOT_DONE, agent_for, claim_wait, exit_code, not_done, say_no_more,
@@ -960,6 +960,9 @@ async fn run_agent_loop(
                         snippet.dimmed(),
                         format_duration(elapsed).dimmed()
                     );
+                    if let Some(key) = key_not_used(project_root, agent) {
+                        println!("  {tag} {} {key}", "!".yellow());
+                    }
                     break;
                 }
                 Err(e) => {

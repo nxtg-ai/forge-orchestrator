@@ -139,6 +139,13 @@ codex login
 agy --version
 ```
 
+**Antigravity (agy) with a key instead of a sign-in.** Forge assumes a sign-in and does not pass a key on until you say so. To use a Gemini API key, set `GEMINI_API_KEY`, and do both of these:
+
+1. Tell forge, in the project: `forge config gemini.auth api`
+2. Tell agy, once for all projects: put `"modelProvider": "gemini"` into `~/.gemini/antigravity-cli/settings.json`
+
+With only one of the two, agy still asks for a sign-in or says that the key is missing. From v1.11.1 on, forge names the step that is missing when a task of agy fails.
+
 **Important:** Do NOT set `ANTHROPIC_API_KEY` in your environment — it overrides subscription auth and routes to API billing. All three CLIs use their respective subscriptions for headless execution.
 
 ## Step 7: Run Everything
@@ -329,7 +336,7 @@ Forge itself is free to use and open source under the Apache License, Version 2.
 - Plan generation requires an `OPENAI_API_KEY` (or use the free rule-based brain)
 - Claude headless mode uses your Max subscription (do NOT set `ANTHROPIC_API_KEY`)
 - Codex requires a ChatGPT Pro subscription
-- Antigravity CLI (`agy`) requires a Google account sign-in; see its docs for plans and limits
+- Antigravity CLI (`agy`) works with a Google account sign-in or a Gemini API key (Step 6); see its docs for plans and limits
 
 **Q: Can I edit the plan manually?**
 Yes. Tasks are JSON files in `.forge/tasks/`. Edit `assigned_to`, `depends_on`, `status`, or anything else. Forge reads them fresh each time.

@@ -2,7 +2,7 @@ use crate::adapters::claude::ClaudeAdapter;
 use crate::adapters::codex::CodexAdapter;
 use crate::adapters::context_file::without_forge;
 use crate::adapters::ending::{self, Ending, Heard, Together};
-use crate::adapters::gemini::GeminiAdapter;
+use crate::adapters::gemini::{GeminiAdapter, key_not_used};
 use crate::adapters::{ExecutionResult, ToolAdapter};
 use crate::consent::agent_settings;
 use crate::core::event::{EventLogger, EventType, ForgeEvent};
@@ -175,6 +175,9 @@ pub async fn execute(project_root: &Path, task_id: &str, agent_name: &str) -> an
             task_id,
             result.exit_code
         );
+        if let Some(key) = key_not_used(project_root, &agent_type) {
+            println!("  {} {key}", "!".yellow());
+        }
 
         event_logger.log(
             &ForgeEvent::new(
@@ -608,12 +611,17 @@ pub async fn execute_all(
                                         println!("  {} {} not completed: {why}", "✗".red(), tid);
                                         say_no_more(&agent, read_only);
                                     }
-                                    _ => println!(
-                                        "  {} {} failed (exit {})",
-                                        "✗".red(),
-                                        tid,
-                                        exit_code
-                                    ),
+                                    _ => {
+                                        println!(
+                                            "  {} {} failed (exit {})",
+                                            "✗".red(),
+                                            tid,
+                                            exit_code
+                                        );
+                                        if let Some(key) = key_not_used(project_root, &agent) {
+                                            println!("    {} {key}", "!".yellow());
+                                        }
+                                    }
                                 }
                             }
                             let end = |t: &mut Task| {

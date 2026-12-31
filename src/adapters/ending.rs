@@ -36,6 +36,10 @@ pub(crate) struct Heard {
     refused: Vec<Refused>,
     /// The tool gave up where it was refused.
     stopped: bool,
+    /// Why the tool gave up although nothing was refused: no key, no model.
+    failed: Option<String>,
+    /// It was asked to say when the task is done, and is back at its prompt without that.
+    no_word: bool,
     wrote: Vec<String>,
     ran: Vec<String>,
     /// The tool names all it does, and there was nothing that can change a file. So a file that changed
@@ -63,6 +67,8 @@ impl Heard {
             can_write: None,
             refused: Vec::new(),
             stopped: false,
+            failed: None,
+            no_word: false,
             wrote: Vec::new(),
             ran: Vec::new(),
             did_nothing: false,
@@ -70,6 +76,15 @@ impl Heard {
             calls: HashMap::new(),
             before: Default::default(),
             rules: 0,
+        }
+    }
+
+    /// An agent in a terminal, which says nothing about its run but what its screen shows.
+    pub fn at_its_prompt(agent: &AgentType, failed: Option<String>) -> Self {
+        Self {
+            failed,
+            no_word: true,
+            ..Self::new(agent)
         }
     }
 
@@ -179,6 +194,20 @@ impl Heard {
             self.refused.push(Refused::Command(name.into()));
         }
     }
+}
+
+/// How agy 1.6.7 says in a terminal that it cannot go on; without one it ends with 3. `⚠ agent executor error: generating and executing: Error 400,
+/// Message: API key not valid., Status: INVALID_ARGUMENT, Details: []`
+pub(crate) const GAVE_UP: &str = "agent executor error:";
+
+pub(crate) fn why_gave_up(text: &str) -> Option<String> {
+    let (_, why) = text.split_once(GAVE_UP)?;
+    let why = why.split(", Status:").next().unwrap_or(why).trim();
+    let why = why
+        .strip_prefix("generating and executing:")
+        .unwrap_or(why)
+        .trim();
+    Some(short(why, Path::new("")))
 }
 
 /// Whether the task is to leave something in the project. A review and a check may not.
@@ -373,6 +402,17 @@ impl Started {
             why: format!("{why}. {}", self.way_out("run commands")),
             read_only: false,
         };
+        if let Some(error) = &heard.failed {
+            let key = super::gemini::key_not_used(project_root, &self.agent);
+            return Ending::NotDone {
+                why: format!(
+                    "{tool} gave up: {error}{}{}",
+                    if error.ends_with('.') { "" } else { "." },
+                    key.map(|key| format!(" {key}")).unwrap_or_default()
+                ),
+                read_only: false,
+            };
+        }
         let inside = |file: &str| is_inside(project_root, file);
         // With a shell command, say. Beside others that is no proof, unless the file was reserved.
         let came = |file: &str| {
@@ -436,6 +476,15 @@ impl Started {
             && self.alone
             && !self.left_something(project_root, task, heard, wrote_here)
         {
+            if heard.no_word {
+                return Ending::NotDone {
+                    why: format!(
+                        "{tool} is back at its prompt without a word that the task is done, and no file \
+                         changed. Its pane shows what it said."
+                    ),
+                    read_only: false,
+                };
+            }
             return Ending::Empty;
         }
         Ending::Done(None)
@@ -789,6 +838,20 @@ mod tests {
         let ending = project.judge(&review, &silent(AgentType::Codex));
         assert_eq!(ending, Ending::Done(None));
         std::thread::sleep(std::time::Duration::from_millis(30));
+        // One in a terminal was asked to say when it is done.
+        for (failed, said) in [
+            (
+                None,
+                "is back at its prompt without a word that the task is done",
+            ),
+            (Some("Error 500.".to_string()), "gave up: Error 500."),
+        ] {
+            let seen = Heard::at_its_prompt(&AgentType::Gemini, failed);
+            let (why, read_only) = why(project.one("implement", "yolo", &seen));
+            assert!(why.contains(said) && !read_only, "{why}");
+        }
+        let seen = Heard::at_its_prompt(&AgentType::Gemini, None);
+        assert_eq!(project.one("review", "yolo", &seen), Ending::Read(None));
         // Beside others forge cannot know, so it says nothing.
         let (mine, other) = (task("T-001", "implement"), task("T-002", "implement"));
         project.begin(&mine, &AgentType::Codex, "yolo");

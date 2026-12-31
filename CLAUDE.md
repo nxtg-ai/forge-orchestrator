@@ -119,7 +119,7 @@ Every adapter's `build_command_interactive()` MUST pass the tool's auto-approve 
 `--pty` flag launches native agent TUIs inside the dashboard:
 - **vt100 crate** for full terminal emulation (cursor, scroll, alt-screen)
 - **Ready-pattern detection** polls every 200ms, 300ms grace, text→500ms→Enter
-- **Completion detection:** signal file (`.forge/signals/T-xxx-<random>.complete`, a new name for each hand-out) or heuristic (pattern disappear→reappear + 10s min + 3s quiet)
+- **Completion detection:** signal file (`.forge/signals/T-xxx-<random>.complete`, a new name for each hand-out) or heuristic (pattern disappear→reappear + 10s min + 3s without a change on the screen, and no command in the background)
 - Text and Enter MUST be separate PTY writes
 
 ## .forge/ Directory

@@ -156,6 +156,50 @@ impl ToolAdapter for GeminiAdapter {
     }
 }
 
+/// agy ended badly, and the user has a key that it did not use. `None` when that is not so.
+pub(crate) fn key_not_used(project_root: &Path, agent: &AgentType) -> Option<String> {
+    if *agent != AgentType::Gemini {
+        return None;
+    }
+    let auth = crate::consent::agent_settings(project_root, "gemini")
+        .ok()?
+        .0;
+    let has = |key: &str| std::env::var_os(key).is_some_and(|value| !value.is_empty());
+    let home = std::env::var_os("HOME").unwrap_or_default();
+    let settings = Path::new(&home).join(".gemini/antigravity-cli/settings.json");
+    let settings = std::fs::read_to_string(settings).unwrap_or_default();
+    how_to_use_the_key(has, &auth, &settings)
+}
+
+/// Two switches have to be right: that of forge, and that of agy 1.6.7, which without its own asks for a
+/// sign-in even when the key is there.
+fn how_to_use_the_key(has: impl Fn(&str) -> bool, auth: &str, settings: &str) -> Option<String> {
+    // The only one that agy names.
+    let key = "GEMINI_API_KEY";
+    if !has(key) {
+        return None;
+    }
+    let settings: serde_json::Value = serde_json::from_str(settings).unwrap_or_default();
+    let kept = auth == "subscription";
+    let asks = settings["modelProvider"] != "gemini";
+    let forge = "forge config gemini.auth api";
+    let agy = "put \"modelProvider\": \"gemini\" into ~/.gemini/antigravity-cli/settings.json";
+    Some(match (kept, asks) {
+        (true, true) => format!(
+            "{key} is set, but forge does not pass it on and agy would not use it. To work with the key \
+             instead of a sign-in: {forge}, and {agy}"
+        ),
+        (true, false) => {
+            format!("{key} is set, but forge does not pass it on. To work with the key: {forge}")
+        }
+        (false, true) => format!(
+            "{key} is set, but agy does not use it before you say so. To work with the key instead of a \
+             sign-in: {agy}"
+        ),
+        (false, false) => return None,
+    })
+}
+
 /// Registers `project_root` as a trusted workspace, so that agy's own program does not block on the
 /// folder-trust dialog (`--dangerously-skip-permissions` does not skip it).
 pub fn trust(project_root: &Path) -> anyhow::Result<()> {
@@ -308,6 +352,28 @@ mod tests {
         task.task_type = Some(task_type.to_string());
         task.acceptance_criteria = vec!["Form validates email".to_string()];
         task
+    }
+
+    #[test]
+    fn a_key_that_was_not_used_is_named_with_each_switch_that_is_wrong() {
+        let forge = "forge config gemini.auth api";
+        let agy = r#""modelProvider": "gemini""#;
+        let own = r#"{"modelProvider": "gemini"}"#;
+        for (keys, auth, settings, wanted) in [
+            (&["GEMINI_API_KEY"][..], "subscription", own, &[forge][..]),
+            (&["GEMINI_API_KEY"], "subscription", "{}", &[forge, agy]),
+            (&["GEMINI_API_KEY"], "subscription", "", &[forge, agy]),
+            (&["GEMINI_API_KEY"], "api", "{}", &[agy]),
+        ] {
+            let how = how_to_use_the_key(|key| keys.contains(&key), auth, settings).unwrap();
+            assert!(how.starts_with(keys[0]), "{how}");
+            for text in [forge, agy] {
+                assert_eq!(how.contains(text), wanted.contains(&text), "{how}");
+            }
+        }
+        assert_eq!(how_to_use_the_key(|_| true, "api", own), None);
+        let other = |key: &str| key == "GOOGLE_API_KEY";
+        assert_eq!(how_to_use_the_key(other, "subscription", ""), None);
     }
 
     // ── existing prompt tests (unchanged) ──────────────────────────────────

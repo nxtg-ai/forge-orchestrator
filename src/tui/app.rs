@@ -2,7 +2,7 @@ use crate::adapters::ToolAdapter;
 use crate::adapters::claude::ClaudeAdapter;
 use crate::adapters::codex::CodexAdapter;
 use crate::adapters::ending::{self, Ending, Heard, Stream, Together};
-use crate::adapters::gemini::GeminiAdapter;
+use crate::adapters::gemini::{GeminiAdapter, key_not_used};
 use crate::cli::run::{agent_for, but_empty, not_done, only_forges_own};
 use crate::consent::{agent_settings, checks_allowed, is_allowed};
 use crate::core::event::{EventLogger, EventType, ForgeEvent};
@@ -13,6 +13,7 @@ use crate::core::reserve::{Reserved, Running, waits_for, without_files};
 use crate::core::state::StateManager;
 use crate::core::task::{AgentType, CompletedBySource, Task, TaskManager, TaskPhase, TaskStatus};
 use crate::tui::pty_session::{PtySession, key_event_to_bytes};
+use crate::tui::screen::{at_work, bottom, gave_up, in_background};
 use crossterm::event::{KeyCode, KeyEvent};
 use portable_pty::{CommandBuilder, PtySize};
 use rand::Rng;
@@ -56,7 +57,12 @@ pub struct AwaitingCompletion {
     /// The file by which the agent says that it is done, when it was asked to.
     pub signal: Option<PathBuf>,
     pub dispatched_at: Instant,
+    /// When its screen last looked different.
     pub last_output_at: Instant,
+    /// How the screen looked then.
+    pub looks: Option<u64>,
+    /// The user knows that a command in the background holds up the end.
+    pub told_background: bool,
     /// The ready-pattern must disappear (agent started working) before reappearance
     /// counts as completion. Prevents false positives when prompt text sits unsubmitted.
     pub pattern_disappeared: bool,
@@ -103,9 +109,6 @@ impl Reported {
             || waits >= Duration::from_secs(10)
     }
 }
-
-/// What the agents show while they work.
-const AT_WORK: [&str; 2] = ["esc to interrupt", "esc to cancel"];
 
 /// Per-agent rate limit backoff tracking.
 pub struct BackoffState {
@@ -216,6 +219,8 @@ pub struct App {
     piped: HashMap<String, Piped>,
     /// The agents of this dashboard, and which tools it found read-only.
     together: Together,
+    /// What the screen said about the agent whose end is handled right now.
+    seen: Option<Heard>,
     /// The tools the user was told about before their first start.
     told_read_only: HashSet<AgentType>,
     /// The name each agent program was started with, and the task it was started for.
@@ -326,6 +331,7 @@ impl App {
             waits: HashMap::new(),
             piped: HashMap::new(),
             together: Together::default(),
+            seen: None,
             told_read_only: HashSet::new(),
             pty_started: HashMap::new(),
             ending: Vec::new(),
@@ -673,7 +679,11 @@ impl App {
                 if self.pty_mode && self.pty_sessions.contains_key(&agent) {
                     // DX-050: Update last_output_at for completion detection
                     if let Some(awaiting) = self.awaiting_completion.get_mut(&agent) {
-                        awaiting.last_output_at = Instant::now();
+                        let looks = self.pty_sessions.get(&agent).map(PtySession::looks);
+                        if awaiting.looks != looks {
+                            awaiting.looks = looks;
+                            awaiting.last_output_at = Instant::now();
+                        }
                     }
                     return Ok(());
                 }
@@ -719,7 +729,8 @@ impl App {
                     Some(piped) if success => self.judge(&task_id, &piped.heard),
                     // One in a terminal has full permissions, and tells nothing about its run.
                     None if success => {
-                        self.judge(&task_id, &Arc::new(Mutex::new(Heard::new(&agent))))
+                        let seen = self.seen.take().unwrap_or_else(|| Heard::new(&agent));
+                        self.judge(&task_id, &Mutex::new(seen))
                     }
                     _ => {
                         self.together.forget(&task_id);
@@ -951,6 +962,9 @@ impl App {
                         let event_msg =
                             format!("{} failed by {} (exit {})", task_id, agent, exit_code);
                         self.push_event(&event_msg);
+                        if let Some(key) = key_not_used(&self.project_root, &agent) {
+                            self.push_sentences(&key);
+                        }
                         // Log captured PTY output for crash diagnosis
                         if let Some(ref output) = crash_output {
                             let truncated = if output.len() > 200 {
@@ -1337,8 +1351,9 @@ impl App {
     /// 2. **Heuristic** (fallback): ready-pattern reappears + 10s min work + 3s quiet
     fn check_pty_completion(&mut self, tx: &mpsc::UnboundedSender<AgentEvent>) {
         let now = Instant::now();
-        let mut completed: Vec<AgentType> = Vec::new();
-        let mut said_done: Vec<String> = Vec::new();
+        // With what its screen says, when the agent itself said nothing.
+        let mut completed: Vec<(AgentType, Option<Heard>)> = Vec::new();
+        let mut said: Vec<String> = Vec::new();
 
         for (agent, awaiting) in &mut self.awaiting_completion {
             // Get the agent's ready pattern
@@ -1354,7 +1369,7 @@ impl App {
                     std::fs::remove_file(signal).ok();
                 }
                 awaiting.reported = Some(Reported::default());
-                said_done.push(format!(
+                said.push(format!(
                     "{} is done, says {agent}; its files stay reserved until it has stopped",
                     awaiting.task_id
                 ));
@@ -1363,11 +1378,11 @@ impl App {
                 let quiet = now.saturating_duration_since(awaiting.last_output_at);
                 let has_ended = self.pty_sessions.get(agent).is_none_or(|session| {
                     let shows = |text| session.has_pattern_in_last_n(text, usize::MAX);
-                    let waits = pattern.is_none_or(shows) && !AT_WORK.into_iter().any(shows);
+                    let waits = pattern.is_none_or(shows) && !at_work(&session.rows());
                     session.ended() || reported.has_ended(waits, quiet, now)
                 });
                 if has_ended {
-                    completed.push(agent.clone());
+                    completed.push((agent.clone(), None));
                 }
                 continue;
             }
@@ -1376,7 +1391,7 @@ impl App {
             if !awaiting.pattern_disappeared {
                 if let Some(session) = self.pty_sessions.get(agent)
                     && let Some(pat) = pattern
-                    && !session.has_pattern_in_last_n(pat, 10)
+                    && !bottom(&session.rows()).iter().any(|row| row.contains(pat))
                 {
                     awaiting.pattern_disappeared = true;
                 }
@@ -1396,23 +1411,36 @@ impl App {
             // Check if ready-pattern reappears (agent returned to prompt)
             if let Some(session) = self.pty_sessions.get(agent)
                 && let Some(pat) = pattern
-                && session.has_pattern_in_last_n(pat, 10)
+                && let rows = session.rows()
+                && bottom(&rows).iter().any(|row| row.contains(pat))
             {
-                completed.push(agent.clone());
+                if in_background(bottom(&rows)) {
+                    let quiet = now.duration_since(awaiting.last_output_at);
+                    if quiet >= Duration::from_secs(60) && !awaiting.told_background {
+                        awaiting.told_background = true;
+                        said.push(format!(
+                            "{} waits: {agent} still runs a command in the background",
+                            awaiting.task_id
+                        ));
+                    }
+                } else if !at_work(bottom(&rows)) {
+                    let seen = Heard::at_its_prompt(agent, gave_up(&rows));
+                    completed.push((agent.clone(), Some(seen)));
+                }
             }
         }
 
-        for text in said_done {
+        for text in said {
             self.push_event(&text);
         }
 
         // Process completions
-        for agent in completed {
+        for (agent, seen) in completed {
             if let Some(awaiting) = self.awaiting_completion.remove(&agent) {
                 let duration = now.duration_since(awaiting.dispatched_at);
                 let secs = duration.as_secs();
                 self.push_event(&format!(
-                    "{} completed by {} ({}s, builder mode)",
+                    "{}: {} has stopped ({}s, builder mode)",
                     awaiting.task_id, agent, secs
                 ));
                 // At once, not through the queue: a retry in between would make it a word about the
@@ -1423,9 +1451,11 @@ impl App {
                     success: true,
                     exit_code: 0,
                 };
+                self.seen = seen;
                 if let Err(e) = self.handle_agent_event(done, tx) {
                     self.push_event(&format!("Error: {e}"));
                 }
+                self.seen = None;
             }
         }
     }
@@ -1884,6 +1914,8 @@ impl App {
                 signal: signal_file,
                 dispatched_at: now,
                 last_output_at: now,
+                looks: None,
+                told_background: false,
                 pattern_disappeared: false,
                 reported: None,
             },
@@ -2494,6 +2526,8 @@ impl App {
                 signal: signal_file,
                 dispatched_at: now,
                 last_output_at: now,
+                looks: None,
+                told_background: false,
                 pattern_disappeared: false,
                 reported: None,
             },
@@ -2756,6 +2790,8 @@ impl App {
                         signal: signal_file,
                         dispatched_at: Instant::now(),
                         last_output_at: Instant::now(),
+                        looks: None,
+                        told_background: false,
                         pattern_disappeared: false,
                         reported: None,
                     },
@@ -4585,6 +4621,8 @@ mod tests {
                 signal,
                 dispatched_at: Instant::now(),
                 last_output_at: Instant::now(),
+                looks: None,
+                told_background: false,
                 pattern_disappeared: false,
                 reported: None,
             },
@@ -4613,6 +4651,8 @@ mod tests {
             signal: None,
             dispatched_at: Instant::now(),
             last_output_at: Instant::now(),
+            looks: None,
+            told_background: false,
             pattern_disappeared: false,
             reported,
         };
@@ -4677,6 +4717,8 @@ mod tests {
                 signal: None,
                 dispatched_at: Instant::now(),
                 last_output_at: Instant::now(),
+                looks: None,
+                told_background: false,
                 pattern_disappeared: false,
                 reported: None,
             },
@@ -4705,6 +4747,8 @@ mod tests {
                 signal: None,
                 dispatched_at: now - Duration::from_secs(15),
                 last_output_at: now - Duration::from_secs(5),
+                looks: None,
+                told_background: false,
                 pattern_disappeared: true,
                 reported: None,
             },
@@ -4729,6 +4773,8 @@ mod tests {
                 signal: None,
                 dispatched_at: Instant::now(),
                 last_output_at: Instant::now(),
+                looks: None,
+                told_background: false,
                 pattern_disappeared: false,
                 reported: None,
             },
@@ -5148,6 +5194,133 @@ mod tests {
             let said = |what: &str| app.events.iter().any(|e| e.contains(what));
             assert_eq!(said("but no file changed"), !wrote, "{:?}", app.events);
             assert_eq!(said("T-001 auto-committed"), wrote, "{:?}", app.events);
+        }
+    }
+
+    /// agy 1.6.7 in a terminal. At its prompt it repeats the modes of its terminal, which changes nothing on
+    /// the screen, and it gives the prompt back also after an error and while a command still runs.
+    #[cfg(unix)]
+    #[test]
+    fn an_agy_that_waits_has_ended_and_one_that_works_has_not() {
+        const LAST: &str = "\\r\\n>\\r\\n? for shortcuts   Gemini 4 Neon";
+        const IDLE: &str = "\\033[?2004h\\033[>4;2m";
+        const ERROR: &str =
+            "⚠ agent executor error: Error 500, Message: internal, Status: INTERNAL,";
+        let running = "  done\\r\\n>\\r\\n  ● [12:20:20] sleep 20 running";
+        let failed = TaskStatus::Failed;
+        for (screen, after, wrote, wanted, said) in [
+            (
+                "  done",
+                IDLE,
+                true,
+                TaskStatus::Completed,
+                "completed by gemini",
+            ),
+            (
+                "  done",
+                IDLE,
+                false,
+                failed.clone(),
+                "without a word that the task is done",
+            ),
+            // It wrote one file, and then it could not go on.
+            (
+                ERROR,
+                IDLE,
+                true,
+                failed,
+                "gave up: Error 500, Message: internal.",
+            ),
+            (
+                running,
+                IDLE,
+                true,
+                TaskStatus::InProgress,
+                "runs a command in the background",
+            ),
+            ("esc to cancel", IDLE, true, TaskStatus::InProgress, ""),
+            (
+                "  done",
+                "\\0337\\033[1;1H$i\\0338",
+                true,
+                TaskStatus::InProgress,
+                "",
+            ),
+        ] {
+            let (tmp, mut app, tx, mut events) = with_a_running_task();
+            let agent = AgentType::Gemini;
+            app.pty_mode = true;
+            app.agent_running_task = [(agent.clone(), "T-001".into())].into();
+            let task = TaskManager::new(&app.forge_dir).get_task("T-001").unwrap();
+            app.together.begin(tmp.path(), &task, &agent, "yolo");
+            if wrote {
+                std::fs::write(tmp.path().join("work.txt"), "work").unwrap();
+            }
+            let mut cmd = CommandBuilder::new("sh");
+            let script = format!(
+                "printf '%b' '\\033[3;1H> Do it\\r\\n{screen}{LAST}'; for i in $(seq 400); do sleep 0.05; printf \
+                 \"{after}\"; done"
+            );
+            cmd.args(["-c", &script]);
+            let size = PtySize {
+                rows: 24,
+                cols: 100,
+                pixel_width: 0,
+                pixel_height: 0,
+            };
+            let start = "pty-1".to_string();
+            let session = PtySession::spawn(cmd, size, tx.clone(), start, agent.clone(), 500);
+            app.pty_sessions.insert(agent.clone(), session.unwrap());
+            let long_ago = Instant::now() - Duration::from_secs(90);
+            app.awaiting_completion.insert(
+                agent.clone(),
+                AwaitingCompletion {
+                    task_id: "T-001".into(),
+                    signal: None,
+                    dispatched_at: long_ago,
+                    last_output_at: long_ago,
+                    looks: None,
+                    told_background: false,
+                    pattern_disappeared: true,
+                    reported: None,
+                },
+            );
+            let mut listen = |app: &mut App, how_long| {
+                let end = Instant::now() + Duration::from_millis(how_long);
+                while Instant::now() < end {
+                    while let Ok(event) = events.try_recv() {
+                        app.handle_agent_event(event, &tx).unwrap();
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            };
+            for _ in 0..200 {
+                listen(&mut app, 20);
+                if app.pty_sessions[&agent].has_pattern_in_last_n("? for shortcuts", 24) {
+                    break;
+                }
+            }
+            listen(&mut app, 200);
+            app.check_pty_completion(&tx);
+            assert_eq!(
+                status_of(&app),
+                TaskStatus::InProgress,
+                "{screen}: too early"
+            );
+            // A minute later, and it still writes.
+            app.awaiting_completion
+                .get_mut(&agent)
+                .unwrap()
+                .last_output_at = long_ago;
+            listen(&mut app, 400);
+            app.check_pty_completion(&tx);
+            app.check_pty_completion(&tx);
+            assert_eq!(status_of(&app), wanted, "{screen}: {:?}", app.events);
+            let told = app.events.iter().filter(|e| e.contains(said)).count();
+            assert!(said.is_empty() || told == 1, "{screen}: {:?}", app.events);
+            for session in app.pty_sessions.values_mut() {
+                session.kill();
+            }
         }
     }
 
