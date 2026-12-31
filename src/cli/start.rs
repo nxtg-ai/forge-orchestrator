@@ -888,16 +888,15 @@ async fn run_agent_loop(
                         done,
                         stats.total
                     );
-                    match &ending {
-                        Some(Ending::Done(Some(note))) => {
-                            println!("  {tag} {} {note}", "!".yellow());
-                        }
-                        Some(Ending::Empty) => println!(
+                    if let Some(note) = ending.as_ref().and_then(Ending::note) {
+                        println!("  {tag} {} {note}", "!".yellow());
+                    }
+                    if ending == Some(Ending::Empty) {
+                        println!(
                             "  {tag} {} {} completed, but no file changed",
                             "!".yellow(),
                             task.id
-                        ),
-                        _ => {}
+                        );
                     }
                     success = true;
 

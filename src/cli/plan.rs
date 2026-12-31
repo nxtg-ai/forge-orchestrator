@@ -570,8 +570,8 @@ fn say_what_is_there(again: &Again, source_label: &str) {
     if !again.other_kind.is_empty() {
         let ids = &again.other_kind;
         println!(
-            "  {} Planned by an older forge as a review of what is there, which writes nothing: {}. The \
-             heading asks for something new, so change it: `forge task text {}`",
+            "  {} Planned by an older forge as a review, which writes nothing: {}. If you want something \
+             new there, change it: `forge task text {}`. If it is built already, leave it.",
             "!".yellow(),
             ids.join(", "),
             ids.join(" ")

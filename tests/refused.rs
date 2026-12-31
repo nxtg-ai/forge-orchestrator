@@ -171,9 +171,7 @@ fn an_end_without_a_change_is_said_and_makes_no_commit() {
         // The review had nothing to write.
         assert!(!said.contains("T-003 completed, but"), "{way:?}: {said}");
         let commits = git(&["log", "--all", "--format=%s"]);
-        for id in ["T-001", "T-002"] {
-            assert!(!commits.contains(id), "{way:?}: {commits}: {said}");
-        }
+        assert_eq!(commits.trim(), "first", "{way:?}: {said}");
         let result = world.forge_dir().join("results/T-001.txt");
         assert!(result.exists(), "{way:?}: what the agent said");
     }

@@ -58,6 +58,21 @@ impl Drop for Running {
     }
 }
 
+/// End a forge as a test does it. A program that another test starts right now has its lock file open too,
+/// for a moment.
+#[cfg(test)]
+pub(crate) fn ended(running: Running, forge_dir: &Path) {
+    let name = running.name.clone();
+    drop(running);
+    for _ in 0..500 {
+        if !is_running(forge_dir, &name) {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    panic!("{name} still counts as running");
+}
+
 /// The system lock around one change of `state.json`; dropping it ends it.
 pub(crate) struct Exclusive {
     _file: Option<File>,
@@ -1092,7 +1107,7 @@ mod tests {
         assert!(error.contains("stop that one first"), "{error}");
         assert!(state.free_left_behind().unwrap().is_empty());
         assert!(state.free_of_ended().unwrap().is_empty());
-        drop(running);
+        ended(running, &state.forge_dir);
         assert_eq!(state.free_left_behind().unwrap(), ["T-001"]);
 
         for name in [

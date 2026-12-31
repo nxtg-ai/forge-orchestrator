@@ -205,6 +205,8 @@ fn names(agent: &AgentType) -> (&'static str, &'static str) {
 pub(crate) enum Ending {
     /// Done, with a line for the user when the agent was refused something on the way.
     Done(Option<String>),
+    /// The same for a review or a check that changed no file, so there is nothing of it to commit.
+    Read(Option<String>),
     /// The tool could write and says that it is done, but no file changed. It can be right: there may have
     /// been nothing left to do.
     Empty,
@@ -213,6 +215,25 @@ pub(crate) enum Ending {
         /// The tool can write nothing in this project, so the next task that has to would end the same.
         read_only: bool,
     },
+}
+
+impl Ending {
+    pub fn is_done(&self) -> bool {
+        !matches!(self, Self::NotDone { .. })
+    }
+
+    /// Whether a commit in the name of the task is true.
+    pub fn left_work(&self) -> bool {
+        matches!(self, Self::Done(_))
+    }
+
+    /// What the user should know although the task is done.
+    pub fn note(&self) -> Option<&str> {
+        match self {
+            Self::Done(note) | Self::Read(note) => note.as_deref(),
+            _ => None,
+        }
+    }
 }
 
 /// One start of an agent.
@@ -330,6 +351,19 @@ impl Started {
     }
 
     fn judge(&self, project_root: &Path, task: &Task, heard: &Heard) -> Ending {
+        let wrote_here = heard.wrote.iter().any(|file| is_inside(project_root, file));
+        match self.judge_what_it_said(project_root, task, heard) {
+            Ending::Done(note)
+                if !has_to_write(task)
+                    && !self.left_something(project_root, task, heard, wrote_here) =>
+            {
+                Ending::Read(note)
+            }
+            ending => ending,
+        }
+    }
+
+    fn judge_what_it_said(&self, project_root: &Path, task: &Task, heard: &Heard) -> Ending {
         let (tool, _) = names(&self.agent);
         let not_done = |why: String, read_only: bool| Ending::NotDone {
             why: format!("{why}. {}", self.way_out("write")),
@@ -735,15 +769,26 @@ mod tests {
         }
         // A review leaves nothing, and with full permissions the word of the tool counts.
         let ending = project.one("review", "safe", &claude(REFUSED_WRITE));
-        assert!(matches!(ending, Ending::Done(Some(_))), "{ending:?}");
+        assert!(matches!(ending, Ending::Read(Some(_))), "{ending:?}");
+        assert!(ending.note().unwrap().contains("was refused to write"));
         for (kind, permissions, wanted) in [
-            ("review", "safe", Ending::Done(None)),
-            ("review", "yolo", Ending::Done(None)),
+            ("review", "safe", Ending::Read(None)),
+            ("review", "yolo", Ending::Read(None)),
+            ("verify", "yolo", Ending::Read(None)),
             ("implement", "yolo", Ending::Empty),
         ] {
             let ending = project.one(kind, permissions, &silent(AgentType::Claude));
             assert_eq!(ending, wanted);
         }
+        // A review that wrote all the same has something to commit.
+        let wrote = claude(&WROTE_BUT_NO_TESTS.replace(r#""permission_denials":[{"#, r#""x":[{"#));
+        assert_eq!(project.one("review", "yolo", &wrote), Ending::Done(None));
+        let review = task("T-001", "review");
+        project.begin(&review, &AgentType::Codex, "yolo");
+        project.write("report.md");
+        let ending = project.judge(&review, &silent(AgentType::Codex));
+        assert_eq!(ending, Ending::Done(None));
+        std::thread::sleep(std::time::Duration::from_millis(30));
         // Beside others forge cannot know, so it says nothing.
         let (mine, other) = (task("T-001", "implement"), task("T-002", "implement"));
         project.begin(&mine, &AgentType::Codex, "yolo");

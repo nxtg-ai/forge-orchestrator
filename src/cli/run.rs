@@ -121,7 +121,7 @@ pub async fn execute(project_root: &Path, task_id: &str, agent_name: &str) -> an
     let ending = result
         .success
         .then(|| together.judge(project_root, &task, &heard, Some(&running)));
-    let done = matches!(ending, Some(Ending::Done(_) | Ending::Empty));
+    let done = ending.as_ref().is_some_and(Ending::is_done);
 
     // Update task status based on result, and unlock its files
     let by = agent_type.clone();
@@ -139,7 +139,7 @@ pub async fn execute(project_root: &Path, task_id: &str, agent_name: &str) -> an
         sp.finish_and_clear();
         let but = but_empty(ending.as_ref());
         println!("  {} {} completed{but}", "✓".green(), task_id);
-        if let Some(Ending::Done(Some(note))) = &ending {
+        if let Some(note) = ending.as_ref().and_then(Ending::note) {
             println!("  {} {note}", "!".yellow());
         }
 
@@ -580,7 +580,7 @@ pub async fn execute_all(
                                 std::fs::write(file, &result.output)?;
                             }
                             let mut updated = task;
-                            if matches!(ending, Some(Ending::Done(_) | Ending::Empty)) {
+                            if ending.as_ref().is_some_and(Ending::is_done) {
                                 updated.status = TaskStatus::Completed;
                                 updated.completed_at = Some(chrono::Utc::now());
                                 println!(
@@ -590,10 +590,10 @@ pub async fn execute_all(
                                     but_empty(ending.as_ref()),
                                     exit_code
                                 );
-                                if let Some(Ending::Done(Some(note))) = &ending {
+                                if let Some(note) = ending.as_ref().and_then(Ending::note) {
                                     println!("    {} {note}", "!".yellow());
                                 }
-                                if !matches!(ending, Some(Ending::Empty)) {
+                                if ending.as_ref().is_some_and(Ending::left_work) {
                                     git_auto_commit_headless(
                                         &forge_dir,
                                         project_root,

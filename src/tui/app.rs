@@ -815,7 +815,7 @@ impl App {
                         .with_exit_code(exit_code);
                     event_logger.log(&event).ok();
                 } else if success {
-                    if let Ending::Done(Some(note)) = &ending {
+                    if let Some(note) = ending.note() {
                         self.push_event(&format!("{task_id}: {note}"));
                     }
                     // Reset backoff on success
@@ -842,7 +842,7 @@ impl App {
                         }
 
                         // DX-028: Auto-commit after task completion
-                        if !matches!(ending, Ending::Empty) {
+                        if ending.left_work() {
                             self.git_auto_commit(&updated, &agent);
                         }
 
