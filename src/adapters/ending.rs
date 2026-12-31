@@ -38,6 +38,11 @@ pub(crate) struct Heard {
     stopped: bool,
     wrote: Vec<String>,
     ran: Vec<String>,
+    /// The tool names all it does, and there was nothing that can change a file. So a file that changed
+    /// is from somebody else.
+    did_nothing: bool,
+    /// Claude Code: how many calls that can change a file had an answer, also a bad one.
+    answers: usize,
     /// Claude Code: calls without an answer so far.
     calls: HashMap<String, Refused>,
     /// Codex: the last two lines, and how many lines `--------` there were.
@@ -46,6 +51,7 @@ pub(crate) struct Heard {
 }
 
 const WRITING_TOOLS: [&str; 4] = ["Write", "Edit", "MultiEdit", "NotebookEdit"];
+const READING_TOOLS: [&str; 5] = ["Read", "Glob", "Grep", "LS", "TodoWrite"];
 
 impl Heard {
     pub fn new(agent: &AgentType) -> Self {
@@ -59,6 +65,8 @@ impl Heard {
             stopped: false,
             wrote: Vec::new(),
             ran: Vec::new(),
+            did_nothing: false,
+            answers: 0,
             calls: HashMap::new(),
             before: Default::default(),
             rules: 0,
@@ -107,7 +115,12 @@ impl Heard {
             "user" => {
                 for part in parts().filter(|part| part["type"] == "tool_result") {
                     let id = part["tool_use_id"].as_str().unwrap_or_default();
-                    match self.calls.remove(id) {
+                    let call = self.calls.remove(id);
+                    let reads = |name: &String| READING_TOOLS.contains(&name.as_str());
+                    if !matches!(&call, Some(Refused::Command(name)) if reads(name)) {
+                        self.answers += 1;
+                    }
+                    match call {
                         Some(_) if part["is_error"] == true => {}
                         Some(Refused::File(file)) => self.wrote.push(file),
                         Some(Refused::Command(command)) => self.ran.push(command),
@@ -120,6 +133,7 @@ impl Heard {
                 self.refused = denied
                     .map(|denied| call(&denied["tool_name"], &denied["tool_input"]))
                     .collect();
+                self.did_nothing = self.answers <= self.refused.len();
             }
             _ => {}
         }
@@ -191,6 +205,9 @@ fn names(agent: &AgentType) -> (&'static str, &'static str) {
 pub(crate) enum Ending {
     /// Done, with a line for the user when the agent was refused something on the way.
     Done(Option<String>),
+    /// The tool could write and says that it is done, but no file changed. It can be right: there may have
+    /// been nothing left to do.
+    Empty,
     NotDone {
         why: String,
         /// The tool can write nothing in this project, so the next task that has to would end the same.
@@ -325,7 +342,8 @@ impl Started {
         let inside = |file: &str| is_inside(project_root, file);
         // With a shell command, say. Beside others that is no proof, unless the file was reserved.
         let came = |file: &str| {
-            let sure = self.alone || task.locked_files.iter().any(|mine| mine == file);
+            let sure = !heard.did_nothing
+                && (self.alone || task.locked_files.iter().any(|mine| mine == file));
             let there = project_root.join(file);
             sure && there.is_file() && self.at.is_some_and(|at| changed_since(&there, at))
         };
@@ -344,7 +362,7 @@ impl Started {
             let here = file == "a file" || inside(file);
             let why = format!("{tool} was refused to write {}", short(file, project_root));
             // A review may try to leave a note. Its answer is there all the same, unless the tool gave up.
-            let left = || self.left_something(project_root, task, wrote_here);
+            let left = || self.left_something(project_root, task, heard, wrote_here);
             if heard.stopped || (has_to_write(task) && (here || !left())) {
                 return not_done(why, here && !wrote_here);
             }
@@ -364,7 +382,7 @@ impl Started {
             if !has_to_write(task) || self.permissions == "yolo" || heard.can_write == Some(true) {
                 return Ending::Done(Some(why));
             }
-            return match self.left_something(project_root, task, wrote_here) {
+            return match self.left_something(project_root, task, heard, wrote_here) {
                 true => Ending::Done(Some(why)),
                 false => not_run(format!("{why}, and forge sees no file from this task")),
             };
@@ -372,7 +390,7 @@ impl Started {
         if has_to_write(task)
             && self.permissions != "yolo"
             && heard.can_write != Some(true)
-            && !self.left_something(project_root, task, wrote_here)
+            && !self.left_something(project_root, task, heard, wrote_here)
         {
             let others = match self.alone {
                 true => "",
@@ -380,14 +398,23 @@ impl Started {
             };
             return not_done(format!("{tool} ended, no file changed{others}"), false);
         }
+        if has_to_write(task)
+            && self.alone
+            && !self.left_something(project_root, task, heard, wrote_here)
+        {
+            return Ending::Empty;
+        }
         Ending::Done(None)
     }
 
     /// Whether the task left something in the project. A file that somebody else can have written
     /// at the same time is no proof, unless it was reserved for this task.
-    fn left_something(&self, root: &Path, task: &Task, wrote_here: bool) -> bool {
+    fn left_something(&self, root: &Path, task: &Task, heard: &Heard, wrote_here: bool) -> bool {
         if wrote_here {
             return true;
+        }
+        if heard.did_nothing {
+            return false;
         }
         let Some(at) = self.at else {
             return false;
@@ -450,8 +477,10 @@ fn now_in(folder: &Path) -> Option<SystemTime> {
     at.ok()
 }
 
-/// Whether a file at or below `place` is new or was changed since then. Files that git ignores count.
+/// Whether a file at or below `place` is new or was changed since then. Files that git ignores count, but
+/// not the one that forge itself writes to, as in `forge run > log.txt`.
 fn changed_since(place: &Path, at: SystemTime) -> bool {
+    let ours = own_output();
     walkdir::WalkDir::new(place)
         .into_iter()
         .filter_entry(|entry| {
@@ -460,7 +489,40 @@ fn changed_since(place: &Path, at: SystemTime) -> bool {
         .flatten()
         .filter(|entry| !entry.file_type().is_dir())
         .filter_map(|entry| entry.metadata().ok())
+        .filter(|file| !ours.contains(&number(file)))
         .any(|file| last_change(&file).is_some_and(|change| change >= at))
+}
+
+/// The files behind the output of this forge, each by its number on the disk.
+#[cfg(unix)]
+fn own_output() -> Vec<(u64, u64)> {
+    use std::os::fd::AsFd;
+    let (out, err) = (std::io::stdout(), std::io::stderr());
+    [
+        out.as_fd().try_clone_to_owned(),
+        err.as_fd().try_clone_to_owned(),
+    ]
+    .into_iter()
+    .flatten()
+    .filter_map(|fd| std::fs::File::from(fd).metadata().ok())
+    .map(|file| number(&file))
+    .collect()
+}
+
+#[cfg(unix)]
+fn number(file: &std::fs::Metadata) -> (u64, u64) {
+    use std::os::unix::fs::MetadataExt;
+    (file.dev(), file.ino())
+}
+
+#[cfg(not(unix))]
+fn own_output() -> Vec<(u64, u64)> {
+    Vec::new()
+}
+
+#[cfg(not(unix))]
+fn number(_: &std::fs::Metadata) -> (u64, u64) {
+    (0, 0)
 }
 
 /// Also right for a file that was moved here, or that came out of an archive with its old date.
@@ -566,6 +628,16 @@ mod tests {
         heard(AgentType::Claude, Stream::Stdout, text)
     }
 
+    /// The same, where it also ran a command, whose files it does not name.
+    fn with_a_command(text: &str) -> Heard {
+        let (before, end) = text.rsplit_once('\n').unwrap();
+        claude(&format!(
+            "{before}\n{}\n{}\n{end}",
+            r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"c","name":"Bash","input":{"command":"make"}}]}}"#,
+            r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"c","content":""}]}}"#
+        ))
+    }
+
     /// Silent: the program ended well and said nothing about itself.
     fn silent(agent: AgentType) -> Heard {
         Heard::new(&agent)
@@ -664,8 +736,20 @@ mod tests {
         // A review leaves nothing, and with full permissions the word of the tool counts.
         let ending = project.one("review", "safe", &claude(REFUSED_WRITE));
         assert!(matches!(ending, Ending::Done(Some(_))), "{ending:?}");
-        for (kind, permissions) in [("review", "safe"), ("implement", "yolo")] {
+        for (kind, permissions, wanted) in [
+            ("review", "safe", Ending::Done(None)),
+            ("review", "yolo", Ending::Done(None)),
+            ("implement", "yolo", Ending::Empty),
+        ] {
             let ending = project.one(kind, permissions, &silent(AgentType::Claude));
+            assert_eq!(ending, wanted);
+        }
+        // Beside others forge cannot know, so it says nothing.
+        let (mine, other) = (task("T-001", "implement"), task("T-002", "implement"));
+        project.begin(&mine, &AgentType::Codex, "yolo");
+        project.begin(&other, &AgentType::Codex, "yolo");
+        for task in [&mine, &other] {
+            let ending = project.judge(task, &silent(AgentType::Codex));
             assert_eq!(ending, Ending::Done(None));
         }
     }
@@ -681,7 +765,10 @@ mod tests {
                 claude(&WROTE_BUT_NO_TESTS.replace(r#""permission_denials":[{"#, r#""x":[{"#)),
                 None,
             ),
-            (heard(AgentType::Codex, Stream::Stderr, &trusted), None),
+            (
+                heard(AgentType::Codex, Stream::Stderr, &trusted),
+                Some("c.txt"),
+            ),
             // Nothing but the file itself speaks for these.
             (silent(AgentType::Gemini), Some("a.txt")),
             (silent(AgentType::Claude), Some("target/ignored/b.txt")),
@@ -690,6 +777,36 @@ mod tests {
             file.iter().for_each(|file| project.write(file));
             assert_eq!(project.judge(&task, &heard), Ending::Done(None));
         }
+    }
+
+    /// Claude Code names all it does. What an editor or a build writes meanwhile is not from there.
+    #[test]
+    fn a_change_beside_a_claude_that_did_nothing_is_not_its_own() {
+        let project = Project::new();
+        let result = |calls: &str| {
+            claude(&format!(
+                "{calls}\n{}",
+                r#"{"type":"result","permission_denials":[]}"#
+            ))
+        };
+        let read = r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"t","name":"Read","input":{"file_path":"a"}}]}}
+{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t","content":"a"}]}}"#;
+        let shell = read.replace("Read", "Bash");
+        let failed = shell.replace(r#""content":"a""#, r#""is_error":true"#);
+        for (calls, permissions, wanted) in [
+            ("", "yolo", Ending::Empty),
+            (read, "yolo", Ending::Empty),
+            (shell.as_str(), "yolo", Ending::Done(None)),
+            // A command that failed can have written before.
+            (failed.as_str(), "yolo", Ending::Done(None)),
+            (shell.as_str(), "safe", Ending::Done(None)),
+        ] {
+            let task = task("T-001", "implement");
+            project.begin(&task, &AgentType::Claude, permissions);
+            project.write("from-an-editor.txt");
+            assert_eq!(project.judge(&task, &result(calls)), wanted, "{calls}");
+        }
+        why(project.one("implement", "safe", &result(read)));
     }
 
     #[test]
@@ -791,7 +908,7 @@ mod tests {
         let task = task("T-001", "implement");
         project.begin(&task, &AgentType::Claude, "safe");
         project.write("made-by-a-command.txt");
-        let ending = project.judge(&task, &claude(&outside));
+        let ending = project.judge(&task, &with_a_command(&outside));
         assert!(matches!(ending, Ending::Done(Some(_))), "{ending:?}");
         let up = REFUSED_WRITE.replace("hello.txt", "../hello.txt");
         assert!(!why(project.one("implement", "safe", &claude(&up))).1);
@@ -827,14 +944,20 @@ mod tests {
         let mut said = claude(REFUSED_WRITE);
         said.wrote = vec!["hello.txt".into()];
         assert_eq!(project.one("implement", "safe", &said), Ending::Done(None));
-        // Or with a command, which says nothing about files.
+        // Or with a command, which says nothing about files. Without one it is from somebody else.
         let task = task("T-001", "implement");
-        project.begin(&task, &AgentType::Claude, "safe");
-        project.write("hello.txt");
-        assert_eq!(
-            project.judge(&task, &claude(REFUSED_WRITE)),
-            Ending::Done(None)
-        );
+        for (said, done) in [
+            (with_a_command(REFUSED_WRITE), true),
+            (claude(REFUSED_WRITE), false),
+        ] {
+            project.begin(&task, &AgentType::Claude, "safe");
+            project.write("hello.txt");
+            let ending = project.judge(&task, &said);
+            match done {
+                true => assert_eq!(ending, Ending::Done(None)),
+                false => assert!(why(ending).0.contains("refused to write hello.txt")),
+            }
+        }
     }
 
     #[test]

@@ -3,7 +3,7 @@ use crate::adapters::claude::ClaudeAdapter;
 use crate::adapters::codex::CodexAdapter;
 use crate::adapters::ending::{self, Ending, Heard, Stream, Together};
 use crate::adapters::gemini::GeminiAdapter;
-use crate::cli::run::{agent_for, not_done};
+use crate::cli::run::{agent_for, but_empty, not_done, only_forges_own};
 use crate::consent::{agent_settings, checks_allowed, is_allowed};
 use crate::core::event::{EventLogger, EventType, ForgeEvent};
 use crate::core::file_name::{file_in, project_file};
@@ -572,12 +572,12 @@ impl App {
     }
 
     /// How a task ended whose agent said that all went well.
-    fn judge(&self, task_id: &str, piped: &Piped) -> Ending {
+    fn judge(&self, task_id: &str, heard: &Mutex<Heard>) -> Ending {
         let Ok(task) = TaskManager::new(&self.forge_dir).get_task(task_id) else {
             self.together.forget(task_id);
             return Ending::Done(None);
         };
-        let heard = piped.heard.lock().unwrap_or_else(|e| e.into_inner());
+        let heard = heard.lock().unwrap_or_else(|e| e.into_inner());
         self.together.judge(
             &self.project_root,
             &task,
@@ -716,7 +716,11 @@ impl App {
                     return Ok(());
                 };
                 let ending = match self.piped.remove(&task_id) {
-                    Some(piped) if success => self.judge(&task_id, &piped),
+                    Some(piped) if success => self.judge(&task_id, &piped.heard),
+                    // One in a terminal has full permissions, and tells nothing about its run.
+                    None if success => {
+                        self.judge(&task_id, &Arc::new(Mutex::new(Heard::new(&agent))))
+                    }
                     _ => {
                         self.together.forget(&task_id);
                         Ending::Done(None)
@@ -796,11 +800,11 @@ impl App {
                     save_pty_result(&self.forge_dir, &task_id, &output_text);
                 }
 
-                if let Ending::NotDone { why, read_only } = ending {
+                if let Ending::NotDone { why, read_only } = &ending {
                     self.end(&task_id, not_done);
                     let event_msg = format!("{task_id} not completed: {why}");
                     self.push_sentences(&event_msg);
-                    if read_only {
+                    if *read_only {
                         self.push_event(&format!(
                             "{agent} gets no further task that has to write, until this is changed (r: try again)"
                         ));
@@ -838,7 +842,9 @@ impl App {
                         }
 
                         // DX-028: Auto-commit after task completion
-                        self.git_auto_commit(&updated, &agent);
+                        if !matches!(ending, Ending::Empty) {
+                            self.git_auto_commit(&updated, &agent);
+                        }
 
                         // Auto-capture knowledge from completed task
                         let knowledge_mgr = KnowledgeManager::new(&self.forge_dir);
@@ -859,8 +865,12 @@ impl App {
                             .map(|ms| format!("{}s", ms / 1000))
                             .unwrap_or_else(|| "?s".to_string());
                         let event_msg = format!(
-                            "{} completed by {} (exit {}, {})",
-                            task_id, agent, exit_code, dur_str
+                            "{} completed by {}{} (exit {}, {})",
+                            task_id,
+                            agent,
+                            but_empty(Some(&ending)),
+                            exit_code,
+                            dur_str
                         );
                         self.push_event(&event_msg);
                         let mut event = ForgeEvent::new(EventType::TaskCompleted, event_msg)
@@ -1712,7 +1722,7 @@ impl App {
             return;
         }
 
-        if !self.project_root.join(".git").exists() {
+        if !self.project_root.join(".git").exists() || only_forges_own(&self.project_root) {
             return;
         }
 
@@ -5106,6 +5116,39 @@ mod tests {
         app.together.try_again(&agent);
         next.task_type = None;
         assert!(!app.together.would_be_refused(tmp.path(), &next, &agent));
+    }
+
+    /// With full permissions nothing was refused. A commit would claim that there is work of this task.
+    #[test]
+    fn an_end_without_a_change_is_said_and_makes_no_commit() {
+        for wrote in [false, true] {
+            let (tmp, mut app, tx, _rx) = with_a_running_task();
+            std::fs::create_dir_all(tmp.path().join(".git")).unwrap();
+            // What the user had not committed yet is no work of the task. The clock of a disk is coarse.
+            std::fs::write(tmp.path().join("mine.txt"), "mine").unwrap();
+            std::thread::sleep(Duration::from_millis(30));
+            let agent = AgentType::Claude;
+            let task = TaskManager::new(&app.forge_dir).get_task("T-001").unwrap();
+            app.together.begin(tmp.path(), &task, &agent, "yolo");
+            if wrote {
+                std::fs::write(tmp.path().join("work.txt"), "work").unwrap();
+            }
+            let (stop, _stopped) = tokio::sync::oneshot::channel();
+            let runtime = tokio::runtime::Runtime::new().unwrap();
+            let _inside = runtime.enter();
+            let piped = Piped {
+                start: "piped-1".into(),
+                stop: Some(stop),
+                agent: runtime.spawn(async {}).abort_handle(),
+                heard: Arc::new(Mutex::new(Heard::new(&agent))),
+            };
+            app.piped.insert("T-001".into(), piped);
+            app.handle_agent_event(ended("piped-1"), &tx).unwrap();
+            assert_eq!(status_of(&app), TaskStatus::Completed);
+            let said = |what: &str| app.events.iter().any(|e| e.contains(what));
+            assert_eq!(said("but no file changed"), !wrote, "{:?}", app.events);
+            assert_eq!(said("T-001 auto-committed"), wrote, "{:?}", app.events);
+        }
     }
 
     #[test]

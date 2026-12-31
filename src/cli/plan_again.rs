@@ -30,6 +30,9 @@ pub struct Again {
     pub finished_text: Vec<String>,
     /// Open tasks that never took a text over, while the spec has one for them.
     pub no_text: Vec<String>,
+    /// Open tasks that an older forge planned as a review of what is there, while the heading asks for
+    /// something new.
+    pub other_kind: Vec<String>,
     /// Each task that is there with what the default brain would make of its heading now.
     pub pairs: Vec<(String, Task)>,
 }
@@ -48,10 +51,21 @@ fn seen(text: Option<&SpecText>) -> &str {
     text.map_or("", |text| &text.seen)
 }
 
+/// Whether the default brain made a review of this heading once, in its own words, and would not today.
+/// The other way round is no reason for a word: written code makes a review of a heading that is open.
+fn was_a_review(old: &Task, now: &Task) -> bool {
+    let kind = |t: &Task| t.task_type.as_deref() == Some("review");
+    by_default_brain(old) && kind(old) && !kind(now)
+}
+
 /// What the spec says now goes into the task: its text, and the acceptance points and the order as far as
 /// the spec names them or named them before. Returns what was replaced, or `None` when nothing is new.
 pub fn take_text(task: &mut Task, now: &Task) -> Option<Vec<String>> {
     let before = task.clone();
+    if was_a_review(task, now) {
+        task.description = now.description.clone();
+        task.task_type = now.task_type.clone();
+    }
     let named_before = task.spec_text.is_some();
     task.spec_text = Some(now.spec_text.clone().unwrap_or_else(|| SpecText {
         text: String::new(),
@@ -64,6 +78,14 @@ pub fn take_text(task: &mut Task, now: &Task) -> Option<Vec<String>> {
         task.depends_on = now.depends_on.clone();
     }
     let mut gone = Vec::new();
+    if before.description != task.description || before.task_type != task.task_type {
+        let kind = |t: &Task| t.task_type.clone().unwrap_or_default();
+        gone.push(format!(
+            "{} (now a task of type {})",
+            before.description,
+            kind(task)
+        ));
+    }
     let text = |t: &Task| {
         t.spec_text
             .as_ref()
@@ -79,6 +101,8 @@ pub fn take_text(task: &mut Task, now: &Task) -> Option<Vec<String>> {
         gone.push(format!("Depends on: {}", before.depends_on.join(", ")));
     }
     let same = before.spec_text == task.spec_text
+        && before.task_type == task.task_type
+        && before.description == task.description
         && before.acceptance_criteria == task.acceptance_criteria
         && before.depends_on == task.depends_on;
     (!same).then_some(gone)
@@ -245,6 +269,9 @@ pub fn compare(existing: &[Task], wanted: Vec<Task>, next: u32, same_words: bool
             let Some(old) = existing.iter().find(|t| t.id == *id) else {
                 continue;
             };
+            if !is_finished(old) && was_a_review(old, task) {
+                again.other_kind.push(id.clone());
+            }
             let done = old.status == TaskStatus::Completed;
             let list = match (&old.spec_text, &task.spec_text) {
                 _ if old.title == WHOLE_SPEC => continue,
@@ -302,6 +329,43 @@ mod tests {
             format!("{spec}\n\n---\n\nEXISTING CODEBASE INVENTORY:\n\n- login.rs (3 lines)\n");
         let result = again(&there, &with_code);
         assert!(result.new.is_empty() && result.changed.is_empty());
+    }
+
+    /// Up to v1.11.0 one word in common with a file made a review of a heading, and a review writes nothing.
+    #[test]
+    fn a_review_that_an_older_forge_made_of_something_new_is_named_and_can_be_changed() {
+        let spec = "## Tests for calc.py\nAll four.\n## Login\n## Fax\n## Print\n";
+        let mut there = plan(spec, 1);
+        for task in &mut there {
+            task.description = format!("Review existing implementation of: {}", task.title);
+            task.task_type = Some("review".into());
+        }
+        there[2].status = TaskStatus::Completed;
+        there[3].description = "Look at the printer".into(); // by hand
+        let files = "\n\n---\n\nEXISTING CODEBASE INVENTORY:\n\n- calc.py (3 lines)\n- login.py (3 lines)\n";
+        let result = again(&there, &format!("{spec}{files}"));
+        assert_eq!(result.other_kind, ["T-001"]);
+        let now = &result.pairs[0].1;
+        let gone = take_text(&mut there[0], now).unwrap();
+        assert!(
+            gone[0].contains("Review existing") && gone[0].contains("type test"),
+            "{gone:?}"
+        );
+        assert_eq!(there[0].task_type.as_deref(), Some("test"));
+        assert_eq!(there[0].description, "Implement: Tests for calc.py");
+        assert!(take_text(&mut there[0], now).is_none(), "once is enough");
+        assert!(
+            again(&there, &format!("{spec}{files}"))
+                .other_kind
+                .is_empty()
+        );
+        // Written code makes a review of an open heading. That is no reason to stop writing.
+        let mut open = plan("## Login\n", 1);
+        let result = again(&open, &format!("## Login\n{files}"));
+        assert_eq!(result.pairs[0].1.task_type.as_deref(), Some("review"));
+        assert!(result.other_kind.is_empty());
+        assert!(take_text(&mut open[0], &result.pairs[0].1).is_none_or(|gone| gone.is_empty()));
+        assert_eq!(open[0].task_type.as_deref(), Some("implement"));
     }
 
     #[test]

@@ -5,6 +5,7 @@ use crate::adapters::gemini::GeminiAdapter;
 use crate::adapters::{ExecutionResult, ToolAdapter};
 use crate::cli::run::{
     EXIT_LEFT_TO_OTHERS, EXIT_NOT_DONE, agent_for, claim_wait, exit_code, not_done, say_no_more,
+    say_try_again,
 };
 use crate::core::event::{EventLogger, EventType, ForgeEvent};
 use crate::core::file_name::file_in;
@@ -152,6 +153,7 @@ pub async fn execute_loop(project_root: &Path, agent_filter: Option<&str>) -> an
                 "!".yellow(),
                 total_remaining
             );
+            say_try_again(&tasks);
             return Ok(code);
         }
 
@@ -162,6 +164,7 @@ pub async fn execute_loop(project_root: &Path, agent_filter: Option<&str>) -> an
                 total_remaining,
                 MAX_PASSES
             );
+            say_try_again(&tasks);
             return Ok(code);
         }
 
@@ -196,8 +199,14 @@ pub async fn execute_loop(project_root: &Path, agent_filter: Option<&str>) -> an
 /// one task per agent type, with retry, progress tracking, and auto-sync.
 /// Returns the exit code, see [`exit_code`].
 pub async fn execute(project_root: &Path, agent_filter: Option<&str>) -> anyhow::Result<i32> {
-    let together = Together::default();
-    one_pass(project_root, agent_filter, &mut None, &together).await
+    let mut asked = None;
+    let code = one_pass(project_root, agent_filter, &mut asked, &Together::default()).await?;
+    if let Some(asked) = &asked {
+        let tasks = TaskManager::new(project_root.join(".forge")).list_tasks()?;
+        let ours = |t: &&Task| agent_filter.is_none() || asked.contains(&t.id);
+        say_try_again(tasks.iter().filter(ours));
+    }
+    Ok(code)
 }
 
 /// `asked` keeps the tasks it was asked for with `--agent`: those this agent has in the first pass, also
@@ -848,10 +857,11 @@ async fn run_agent_loop(
                 }
             };
 
+            if let Ok((output, _)) = &result {
+                save_result(forge_dir, &task.id, &output.output).ok();
+            }
+
             if let Some(Ending::NotDone { why, read_only }) = ending {
-                if let Ok((output, _)) = &result {
-                    save_result(forge_dir, &task.id, &output.output).ok();
-                }
                 let _guard = lock.lock().await;
                 fail_task(forge_dir, &task, running)?;
                 stats.failed.fetch_add(1, Ordering::Relaxed);
@@ -878,8 +888,16 @@ async fn run_agent_loop(
                         done,
                         stats.total
                     );
-                    if let Some(Ending::Done(Some(note))) = &ending {
-                        println!("  {tag} {} {note}", "!".yellow());
+                    match &ending {
+                        Some(Ending::Done(Some(note))) => {
+                            println!("  {tag} {} {note}", "!".yellow());
+                        }
+                        Some(Ending::Empty) => println!(
+                            "  {tag} {} {} completed, but no file changed",
+                            "!".yellow(),
+                            task.id
+                        ),
+                        _ => {}
                     }
                     success = true;
 
@@ -896,7 +914,6 @@ async fn run_agent_loop(
                 }
                 Ok((output, _)) => {
                     last_output = output.output.clone();
-                    save_result(forge_dir, &task.id, &last_output).ok();
 
                     // DX-034: Check if this is specifically a rate limit error
                     if is_rate_limit_error(&last_output) {

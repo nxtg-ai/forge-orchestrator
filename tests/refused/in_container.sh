@@ -75,6 +75,14 @@ for tool in claude codex gemini; do
     forge run --task T-001 --agent $tool < /dev/null > /w/out 2>&1; is exit $? 0
     is T-001 "$(state T-001)" completed; is file "$(there test_a.py)" yes
   fi
+  if case_ "$tool, yolo, and the model does nothing: said, and no commit"; then
+    for how in "forge run" "forge start --i-accept-subscription-risk" dashboard; do
+      project "Hello page:$tool:implement"; forge config $tool.permissions yolo > /dev/null; allow; cases '{}'
+      if [ "$how" = dashboard ]; then dashboard 15; cp .forge/events.jsonl /w/out; else timeout 100 $how < /dev/null > log.txt 2>&1; is "$how exit" $? 0; cp log.txt /w/out; fi
+      is commits "$(git rev-list --count HEAD)" 1; says "but no file changed"
+      is result "$(there .forge/results/T-001.txt)" yes
+    done
+  fi
   for how in "forge run --parallel 1" "forge start --i-accept-subscription-risk" "forge start --loop --i-accept-subscription-risk" dashboard; do
     if case_ "$tool, default permissions, two tasks, $how: the second is not even started"; then
       project "Hello page:$tool:implement" "Other page:$tool:implement"; allow; cases '{"Hello page": [["write", "@hello.md"]], "Other page": [["write", "@other.md"]]}'

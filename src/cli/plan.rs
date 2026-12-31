@@ -143,17 +143,7 @@ fn generate_plan(
         _ => spec_content,
     };
 
-    // Combine spec + inventory for the brain
-    let brain_input = if inventory.is_empty() {
-        spec_content.clone()
-    } else {
-        format!(
-            "{spec_content}\n\n---\n\n\
-             EXISTING CODEBASE INVENTORY:\n\n{inventory}\n\n---\n\n\
-             Generate tasks ONLY for what is missing, incomplete, or needs updating.\n\
-             Do NOT generate tasks for features that already exist in the codebase."
-        )
-    };
+    let brain_input = with_inventory(&spec_content, &inventory);
 
     // Detect available tools
     let state_mgr = StateManager::new(forge_dir);
@@ -388,6 +378,19 @@ fn may_add(existing: &[Task], why: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// The spec and the source files that are there, for the brain.
+fn with_inventory(spec: &str, inventory: &str) -> String {
+    if inventory.is_empty() {
+        return spec.to_string();
+    }
+    format!(
+        "{spec}\n\n---\n\n\
+         EXISTING CODEBASE INVENTORY:\n\n{inventory}\n\n---\n\n\
+         Generate tasks ONLY for what is missing, incomplete, or needs updating.\n\
+         Do NOT generate tasks for features that already exist in the codebase."
+    )
+}
+
 /// `forge task text <tasks> [--keep]`: the text of the spec goes into tasks that are there, or they keep
 /// their own words.
 pub fn task_text(
@@ -405,6 +408,8 @@ pub fn task_text(
         label != PROJECT_CONTEXT,
         "there is no SPEC.md, so there is no text to take over"
     );
+    // What is there already decides whether a heading is a review.
+    let spec = with_inventory(&spec, &scan_codebase(project_root).0);
     let state_mgr = StateManager::new(&forge_dir);
     let task_mgr = TaskManager::new(&forge_dir);
     for id in ids {
@@ -560,6 +565,16 @@ fn say_what_is_there(again: &Again, source_label: &str) {
             "!".yellow(),
             again.other_text.join(", "),
             take(&again.other_text)
+        );
+    }
+    if !again.other_kind.is_empty() {
+        let ids = &again.other_kind;
+        println!(
+            "  {} Planned by an older forge as a review of what is there, which writes nothing: {}. The \
+             heading asks for something new, so change it: `forge task text {}`",
+            "!".yellow(),
+            ids.join(", "),
+            ids.join(" ")
         );
     }
     if !again.no_text.is_empty() {

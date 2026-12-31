@@ -194,6 +194,35 @@ impl Planned {
     }
 }
 
+/// Up to v1.11.0 "Tests for calc.py" beside `calc.py` was planned as a review, which writes nothing.
+#[test]
+fn a_review_of_an_older_forge_becomes_the_task_that_the_heading_asks_for() {
+    let spec = "# App\n\n## Tests for calc.py\nAll four.\n\n## Login\nAs it is.\n";
+    let world = Planned::new(spec);
+    for file in ["calc.py", "login.py"] {
+        std::fs::write(world.0.path().join(file), "x = 1\n").unwrap();
+    }
+    for id in ["T-001", "T-002"] {
+        world.change(id, |task| {
+            let title = task["title"].as_str().unwrap().to_string();
+            task["description"] = format!("Review existing implementation of: {title}").into();
+            task["task_type"] = "review".into();
+        });
+    }
+    let (works, said) = world.plan(spec);
+    assert!(works && said.contains("`forge task text T-001`"), "{said}");
+    let (works, said) = world.forge(&["task", "text", "T-001", "T-002"]);
+    assert!(works, "{said}");
+    assert_eq!(world.task("T-001")["task_type"], "test", "{said}");
+    assert_eq!(
+        world.task("T-002")["task_type"],
+        "review",
+        "login.py is there"
+    );
+    let (_, said) = world.plan(spec);
+    assert!(!said.contains("older forge"), "{said}");
+}
+
 #[test]
 fn a_second_plan_from_the_same_spec_adds_nothing() {
     let spec = "# App\n\n## Login\nFiles: src/a.rs\n\n## Search\nA list.\n";

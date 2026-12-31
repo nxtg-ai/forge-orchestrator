@@ -1,5 +1,6 @@
 use crate::adapters::claude::ClaudeAdapter;
 use crate::adapters::codex::CodexAdapter;
+use crate::adapters::context_file::without_forge;
 use crate::adapters::ending::{self, Ending, Heard, Together};
 use crate::adapters::gemini::GeminiAdapter;
 use crate::adapters::{ExecutionResult, ToolAdapter};
@@ -120,7 +121,7 @@ pub async fn execute(project_root: &Path, task_id: &str, agent_name: &str) -> an
     let ending = result
         .success
         .then(|| together.judge(project_root, &task, &heard, Some(&running)));
-    let done = matches!(ending, Some(Ending::Done(_)));
+    let done = matches!(ending, Some(Ending::Done(_) | Ending::Empty));
 
     // Update task status based on result, and unlock its files
     let by = agent_type.clone();
@@ -134,17 +135,21 @@ pub async fn execute(project_root: &Path, task_id: &str, agent_name: &str) -> an
             not_done(task);
         }
     })?;
-    if let Some(Ending::Done(note)) = &ending {
+    if done {
         sp.finish_and_clear();
-        println!("  {} {} completed", "✓".green(), task_id);
-        if let Some(note) = note {
+        let but = but_empty(ending.as_ref());
+        println!("  {} {} completed{but}", "✓".green(), task_id);
+        if let Some(Ending::Done(Some(note))) = &ending {
             println!("  {} {note}", "!".yellow());
         }
 
         event_logger.log(
             &ForgeEvent::new(
                 EventType::TaskCompleted,
-                format!("Task {task_id} completed (exit code: {})", result.exit_code),
+                format!(
+                    "Task {task_id} completed{but} (exit code: {})",
+                    result.exit_code
+                ),
             )
             .with_task(task_id)
             .with_agent(agent_type),
@@ -222,6 +227,14 @@ fn build_adapter_command(
     }
 }
 
+/// What to add behind "completed".
+pub(crate) fn but_empty(ending: Option<&Ending>) -> &'static str {
+    match ending {
+        Some(Ending::Empty) => ", but no file changed",
+        _ => "",
+    }
+}
+
 /// The end of an agent: its task, and what it said, unless it could not start.
 type Ended = (String, AgentType, Option<(ExecutionResult, Heard)>);
 
@@ -249,6 +262,42 @@ fn project_git(project_root: &Path) -> std::process::Command {
 
 fn stderr_of(output: &std::process::Output) -> String {
     String::from_utf8_lossy(&output.stderr).trim().to_string()
+}
+
+/// Whether all that git has to commit is what forge itself wrote: its folder, and its part of `CLAUDE.md`
+/// and the like. A commit in the name of a task would say that the task did something.
+pub(crate) fn only_forges_own(project_root: &Path) -> bool {
+    let git = |args: &[&str]| {
+        let output = project_git(project_root).args(args).output().ok()?;
+        output.status.success().then_some(output.stdout)
+    };
+    let Some(changed) = git(&[
+        "status",
+        "--porcelain",
+        "-z",
+        "--no-renames",
+        "--untracked-files=all",
+    ]) else {
+        return false;
+    };
+    let own = |entry: &[u8]| {
+        let entry = String::from_utf8_lossy(entry);
+        let Some(name) = entry.get(3..) else {
+            return false;
+        };
+        if name.starts_with(".forge/") {
+            return true;
+        }
+        if !["CLAUDE.md", "AGENTS.md", "ANTIGRAVITY.md"].contains(&name) {
+            return false;
+        }
+        let rest = |text: &str| without_forge(name, text).trim().to_string();
+        let before = git(&["show", &format!("HEAD:{name}")]).unwrap_or_default();
+        std::fs::read_to_string(project_root.join(name))
+            .is_ok_and(|now| rest(&now) == rest(&String::from_utf8_lossy(&before)))
+    };
+    let mut entries = changed.split(|byte| *byte == 0).filter(|e| !e.is_empty());
+    !changed.is_empty() && entries.all(own)
 }
 
 /// Stage everything in `project_root` and commit it with `message`.
@@ -284,7 +333,7 @@ fn git_auto_commit_headless(forge_dir: &Path, project_root: &Path, task: &Task, 
     let state_mgr = StateManager::new(forge_dir);
     let enabled = state_mgr.load().map(|s| s.git.auto_commit).unwrap_or(true);
 
-    if !enabled || !project_root.join(".git").exists() {
+    if !enabled || !project_root.join(".git").exists() || only_forges_own(project_root) {
         return;
     }
 
@@ -525,25 +574,33 @@ pub async fn execute_all(
                                     None
                                 }
                             };
+                            if let Some((result, _)) = &ended {
+                                std::fs::create_dir_all(forge_dir.join("results"))?;
+                                let file = file_in(&forge_dir.join("results"), &tid, "txt")?;
+                                std::fs::write(file, &result.output)?;
+                            }
                             let mut updated = task;
-                            if let Some(Ending::Done(note)) = ending {
+                            if matches!(ending, Some(Ending::Done(_) | Ending::Empty)) {
                                 updated.status = TaskStatus::Completed;
                                 updated.completed_at = Some(chrono::Utc::now());
                                 println!(
-                                    "  {} {} completed (exit {})",
+                                    "  {} {} completed{} (exit {})",
                                     "✓".green(),
                                     tid,
+                                    but_empty(ending.as_ref()),
                                     exit_code
                                 );
-                                if let Some(note) = note {
+                                if let Some(Ending::Done(Some(note))) = &ending {
                                     println!("    {} {note}", "!".yellow());
                                 }
-                                git_auto_commit_headless(
-                                    &forge_dir,
-                                    project_root,
-                                    &updated,
-                                    &agent,
-                                );
+                                if !matches!(ending, Some(Ending::Empty)) {
+                                    git_auto_commit_headless(
+                                        &forge_dir,
+                                        project_root,
+                                        &updated,
+                                        &agent,
+                                    );
+                                }
                             } else {
                                 not_done(&mut updated);
                                 match ending {
@@ -690,9 +747,33 @@ pub async fn execute_all(
         failed,
         elapsed.as_secs_f64()
     );
+    say_try_again(&tasks);
     println!();
 
     Ok(exit_code(&tasks, left_to_others))
+}
+
+/// The way on for each task that failed, also in an earlier run: no run takes it up by itself.
+pub(crate) fn say_try_again<'a>(tasks: impl IntoIterator<Item = &'a Task>) {
+    let failed: Vec<&Task> = tasks
+        .into_iter()
+        .filter(|t| t.status == TaskStatus::Failed)
+        .collect();
+    if failed.is_empty() {
+        return;
+    }
+    println!();
+    println!("  Not done. When the cause is out of the way:");
+    for task in failed.iter().take(10) {
+        let (id, agent) = (reserve::shown(&task.id), agent_for(task));
+        println!(
+            "    {}",
+            format!("forge run --task {id} --agent {agent}").cyan()
+        );
+    }
+    if failed.len() > 10 {
+        println!("    and {} more, see: forge status", failed.len() - 10);
+    }
 }
 
 /// The agent a task goes to.
@@ -931,6 +1012,36 @@ mod tests {
             AutoCommit::NothingToCommit
         );
         assert_eq!(commit_count(&dir), 1, "a clean tree must not get a commit");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A commit in the name of a task holds work of that task, not only what forge itself writes.
+    #[test]
+    fn forges_own_files_alone_make_no_commit() {
+        let dir = scratch_repo("own");
+        std::fs::create_dir_all(dir.join(".forge")).unwrap();
+        let context = |text: &str| {
+            crate::adapters::context_file::write(&dir, "CLAUDE.md", text).unwrap();
+        };
+        let commits = || {
+            let (forge_dir, task) = (dir.join(".forge"), make_test_task("T-001"));
+            git_auto_commit_headless(&forge_dir, &dir, &task, &AgentType::Claude);
+            commit_count(&dir)
+        };
+        std::fs::write(dir.join(".forge/state.json"), "{}").unwrap();
+        context("tasks\n");
+        assert_eq!(commits(), 0);
+        // A person or an agent wrote this line. It goes in, and forge's files with it.
+        let text = std::fs::read_to_string(dir.join("CLAUDE.md")).unwrap();
+        std::fs::write(dir.join("CLAUDE.md"), format!("{text}\nMy own rule.\n")).unwrap();
+        assert_eq!(commits(), 1);
+        context("other tasks\n");
+        std::fs::write(dir.join(".forge/plan.md"), "").unwrap();
+        assert_eq!(commits(), 1, "only forge's part is new");
+        std::fs::write(dir.join("work.txt"), "work").unwrap();
+        assert_eq!(commits(), 2);
+        std::fs::write(dir.join(".forge-notes"), "").unwrap();
+        assert_eq!(commits(), 3, "that is not forge's folder");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
