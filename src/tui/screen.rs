@@ -21,20 +21,41 @@ pub fn at_work(rows: &[String]) -> bool {
         || in_background(rows)
 }
 
-/// agy has its prompt back while a command of it runs in the background, and goes on by itself when that
-/// command ends. It lists the command above its status line, and counts it there when there is room.
+/// The agent has its prompt back while a command of it runs in the background, and goes on by itself when
+/// that command ends. agy lists the command above its status line, and counts it there when there is room;
+/// Claude Code counts it in the line below its prompt.
 pub fn in_background(rows: &[String]) -> bool {
     rows.iter().any(|row| {
         let row = row.trim();
-        (row.starts_with("● [") && row.ends_with(" running")) || row.ends_with("task(s) · /tasks")
+        (row.starts_with("● [") && row.ends_with(" running"))
+            || row.ends_with("task(s) · /tasks")
+            || (row.starts_with("⏵⏵ ") && row.contains(" shell"))
     })
+}
+
+/// agy shows a list instead of its prompt, such as `/tasks`. Only Esc closes it.
+pub fn list_is_open(rows: &[String]) -> bool {
+    rows.iter()
+        .any(|row| row.trim().starts_with("Keyboard: ↑/↓ navigate"))
 }
 
 /// Why the agent gave up on the last prompt. It is back at its prompt then, as after work that is done.
 pub fn gave_up(rows: &[String]) -> Option<String> {
-    let asked = |row: &String| row.strip_prefix("> ").is_some_and(|t| !t.trim().is_empty());
+    let asked = |row: &String| {
+        let text = row.strip_prefix('>').or_else(|| row.strip_prefix('❯'));
+        text.is_some_and(|text| !text.trim().is_empty())
+    };
     let begin = rows.iter().rposition(asked).map_or(0, |row| row + 1);
     let rows = &rows[begin..];
+    // Claude Code: `∷ API Error: 400 …`, unless it went on after that. The rows of an answer are indented.
+    let mark = |c: char| !c.is_alphanumeric();
+    let its_error = |row: &&String| {
+        !row.starts_with(' ') && row.trim_start_matches(mark).starts_with("API Error:")
+    };
+    let mut last_first = rows.iter().rev().take_while(|row| !row.starts_with('●'));
+    if let Some(row) = last_first.find(its_error) {
+        return Some(row.trim_start_matches(mark).trim().to_string());
+    }
     let first = rows.iter().position(|row| row.contains(GAVE_UP))?;
     let text = rows[first..]
         .iter()
@@ -93,13 +114,36 @@ mod tests {
                 ">\n? for shortcuts  Gemini 4 Neon · high · 3 task(s) · /tasks",
                 true,
             ),
+            // Claude Code 2.1.358.
+            (
+                "❯\n  ⏵⏵ bypass permissions on · 1 shell · ↓ to manage",
+                true,
+            ),
+            (
+                "❯\n  ⏵⏵ bypass permissions on · 2 shells · enter to view tasks",
+                true,
+            ),
         ] {
             assert!(at_work(&rows(screen)), "{screen}");
             assert_eq!(in_background(&rows(screen)), background, "{screen}");
         }
+        let claude = "● done\n❯\n  ⏵⏵ bypass permissions on (shift+tab to cycle)";
+        assert!(!at_work(&rows(claude)));
         // The answer of the agent speaks of such things.
         let answer = IDLE.replace("  done", "  ● the server is running");
         assert!(!at_work(&rows(&answer)));
+    }
+
+    #[test]
+    fn a_list_is_no_prompt() {
+        for keys in [
+            "Keyboard: ↑/↓ navigate  ←/→ page  enter view output  k kill task",
+            "Keyboard: ↑/↓ navigate  ←/→ page  ent",
+        ] {
+            let tasks = format!(">\n────\nTasks\n> ● [13:29:04] sleep 900   cancelled\n{keys}\n");
+            assert!(list_is_open(&rows(&tasks)));
+        }
+        assert!(!list_is_open(&rows(IDLE)));
     }
 
     #[test]
@@ -115,5 +159,21 @@ mod tests {
         let before = failed.split("\n────").next().unwrap();
         assert_eq!(gave_up(&rows(&format!("{before}\n{IDLE}"))), None);
         assert!(gave_up(&rows(ERROR)).is_some());
+
+        // Claude Code 2.1.358, which had written the file by then.
+        let claude =
+            "❯ Write hello.md\n● Write(hello.md)\n  ⎿ Wrote 1 line\n∷ API Error: 400 no such model";
+        let idle = "────\n❯\u{a0}\n────\n  ⏵⏵ bypass permissions on (shift+tab to cycle)";
+        let shows = |text: &str| gave_up(&rows(&format!("{claude}\n{text}\n{idle}")));
+        assert_eq!(shows(""), Some("API Error: 400 no such model".into()));
+        assert_eq!(shows("● done"), None, "it went on");
+        assert_eq!(shows("❯ Again"), None, "the next prompt");
+        for answer in [
+            "API Error: 400, and that is fixed.",
+            "it is an API Error: 400",
+        ] {
+            let answer = format!("❯ Look\n● The log says\n  {answer}\n{idle}");
+            assert_eq!(gave_up(&rows(&answer)), None);
+        }
     }
 }

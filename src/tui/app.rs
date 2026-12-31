@@ -13,7 +13,7 @@ use crate::core::reserve::{Reserved, Running, waits_for, without_files};
 use crate::core::state::StateManager;
 use crate::core::task::{AgentType, CompletedBySource, Task, TaskManager, TaskPhase, TaskStatus};
 use crate::tui::pty_session::{PtySession, key_event_to_bytes};
-use crate::tui::screen::{at_work, bottom, gave_up, in_background};
+use crate::tui::screen::{at_work, bottom, gave_up, in_background, list_is_open};
 use crossterm::event::{KeyCode, KeyEvent};
 use portable_pty::{CommandBuilder, PtySize};
 use rand::Rng;
@@ -1028,7 +1028,15 @@ impl App {
         // DX-024: Attached mode — forward ALL keys (except Esc/Ctrl+F) to the PTY
         if let Some(pane_idx) = self.attached_pane {
             if key.code == KeyCode::Esc {
-                self.attached_pane = None;
+                // It closes a list that agy has open, which nothing else does, and the next one detaches.
+                if let Some(agent) = pane_agent(pane_idx)
+                    && let Some(session) = self.pty_sessions.get(&agent)
+                    && list_is_open(&session.rows())
+                {
+                    session.write(b"\x1b");
+                } else {
+                    self.attached_pane = None;
+                }
                 return;
             }
             // Ctrl+F: toggle expand/collapse while attached
@@ -1408,30 +1416,38 @@ impl App {
             if now.duration_since(awaiting.last_output_at) < Duration::from_secs(3) {
                 continue;
             }
-            // Check if ready-pattern reappears (agent returned to prompt)
-            if let Some(session) = self.pty_sessions.get(agent)
-                && let Some(pat) = pattern
-                && let rows = session.rows()
-                && bottom(&rows).iter().any(|row| row.contains(pat))
-            {
-                if in_background(bottom(&rows)) {
-                    let quiet = now.duration_since(awaiting.last_output_at);
-                    if quiet >= Duration::from_secs(60) && !awaiting.told_background {
-                        awaiting.told_background = true;
-                        said.push(format!(
-                            "{} waits: {agent} still runs a command in the background",
-                            awaiting.task_id
-                        ));
-                    }
-                } else if !at_work(bottom(&rows)) {
-                    let seen = Heard::at_its_prompt(agent, gave_up(&rows));
-                    completed.push((agent.clone(), Some(seen)));
+            let Some(session) = self.pty_sessions.get(agent) else {
+                continue;
+            };
+            let rows = session.rows();
+            if in_background(bottom(&rows)) {
+                let quiet = now.duration_since(awaiting.last_output_at);
+                if quiet >= Duration::from_secs(60) && !awaiting.told_background {
+                    awaiting.told_background = true;
+                    said.push(format!(
+                        "{} waits: {agent} still runs a command in the background. If that never ends by \
+                         itself, as a server, stop it: Tab to its pane, i, {}",
+                        awaiting.task_id,
+                        match agent {
+                            AgentType::Gemini => "type /tasks, then Enter, k, Esc",
+                            _ => "then Down, Enter, x",
+                        }
+                    ));
                 }
+                continue;
+            }
+            // Check if ready-pattern reappears (agent returned to prompt)
+            if let Some(pat) = pattern
+                && bottom(&rows).iter().any(|row| row.contains(pat))
+                && !at_work(bottom(&rows))
+            {
+                let seen = Heard::at_its_prompt(agent, gave_up(&rows));
+                completed.push((agent.clone(), Some(seen)));
             }
         }
 
         for text in said {
-            self.push_event(&text);
+            self.push_sentences(&text);
         }
 
         // Process completions
@@ -5197,6 +5213,38 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn esc_closes_the_list_of_an_agent_before_it_detaches() {
+        let (_tmp, mut app, tx, _rx) = with_a_running_task();
+        let mut cmd = CommandBuilder::new("sh");
+        // It closes the list when it gets the key.
+        let script = "stty raw -echo; echo 'Keyboard: ↑/↓ navigate  k kill task'; head -c 1 | od -An -tx1; \
+                      printf '\\033[2J? for shortcuts'; sleep 20";
+        cmd.args(["-c", script]);
+        let size = PtySize {
+            rows: 24,
+            cols: 100,
+            pixel_width: 0,
+            pixel_height: 0,
+        };
+        let agent = AgentType::Gemini;
+        let session = PtySession::spawn(cmd, size, tx.clone(), "pty-1".into(), agent.clone(), 500);
+        app.pty_sessions.insert(agent.clone(), session.unwrap());
+        app.attached_pane = agent_pane_index(&agent);
+        for (shows, attached) in [("Keyboard:", true), ("? for shortcuts", false)] {
+            let there = || app.pty_sessions[&agent].has_pattern_in_last_n(shows, 24);
+            let begin = Instant::now();
+            while !there() && begin.elapsed() < Duration::from_secs(10) {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            assert!(there(), "{shows}");
+            app.handle_key(KeyEvent::from(KeyCode::Esc), &tx);
+            assert_eq!(app.attached_pane.is_some(), attached, "{shows}");
+        }
+        app.pty_sessions.get_mut(&agent).unwrap().kill();
+    }
+
     /// agy 1.6.7 in a terminal. At its prompt it repeats the modes of its terminal, which changes nothing on
     /// the screen, and it gives the prompt back also after an error and while a command still runs.
     #[cfg(unix)]
@@ -5207,6 +5255,7 @@ mod tests {
         const ERROR: &str =
             "⚠ agent executor error: Error 500, Message: internal, Status: INTERNAL,";
         let running = "  done\\r\\n>\\r\\n  ● [12:20:20] sleep 20 running";
+        let claude = "  done\\r\\n❯\\r\\n  ⏵⏵ bypass permissions on · 1 shell · ↓ to manage";
         let failed = TaskStatus::Failed;
         for (screen, after, wrote, wanted, said) in [
             (
@@ -5236,7 +5285,14 @@ mod tests {
                 IDLE,
                 true,
                 TaskStatus::InProgress,
-                "runs a command in the background",
+                "type /tasks, then Enter, k, Esc",
+            ),
+            (
+                claude,
+                IDLE,
+                true,
+                TaskStatus::InProgress,
+                "then Down, Enter, x",
             ),
             ("esc to cancel", IDLE, true, TaskStatus::InProgress, ""),
             (
@@ -5248,7 +5304,10 @@ mod tests {
             ),
         ] {
             let (tmp, mut app, tx, mut events) = with_a_running_task();
-            let agent = AgentType::Gemini;
+            let agent = match screen.contains("⏵⏵") {
+                true => AgentType::Claude,
+                false => AgentType::Gemini,
+            };
             app.pty_mode = true;
             app.agent_running_task = [(agent.clone(), "T-001".into())].into();
             let task = TaskManager::new(&app.forge_dir).get_task("T-001").unwrap();
