@@ -12,6 +12,50 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 Generated from the conventional-commit subjects merged since the last release tag (`.github/scripts/changelog.py`); CI fails if this block drifts from them.
 
 <!-- changelog:generated unreleased -->
+<!-- changelog:end -->
+
+## [1.11.0] - 2027-01-01
+
+**Without an OpenAI account, the agents now get what you wrote in SPEC.md.** Up to v1.10.0 forge took only the name of a heading and its line `Files:`, and an agent was told `Implement: Login` and no more.
+
+**What a plan takes from SPEC.md now:**
+- **The text below a heading** goes to the agent that works on the task. You find it in `.forge/tasks/T-001.md`.
+- **The list under "Acceptance criteria"** becomes the acceptance criteria of the task.
+- **`Depends on: Login`** at the start of a line makes the task wait for the one of that heading.
+- Of the text and of the list up to 4,000 characters each go along. If there is more, the task says where the rest is.
+
+**After the upgrade, for a plan you already have:** run `forge plan --generate` once more. No task comes twice. Forge names the open tasks that have no text yet; `forge task text T-001 T-002` takes it over. With `--keep` a task stays as it is.
+
+**After the upgrade, if you use `forge pod`:** run `forge pod reload mypod` once for each pod that runs. Only then does every window have the new protection, and every pane its right command. A reload stops the pod and starts it anew, so whatever runs in its panes ends, the conversations of agents too. Pick a moment when that is fine. If you ran `forge pod adopt` before, run it once more: it takes over the windows that v1.10.0 missed.
+
+**When you change SPEC.md later,** the next plan names the tasks with another text and changes none of them. `forge task text T-001` takes the new text and shows what it replaced.
+
+**What changes for scripts:**
+- **A line `Depends on:` with a name that no heading has,** or two tasks that wait for each other, end `forge plan --generate` with 1, and nothing is written. If the line means something else, use other words, such as `Needs: Stripe account`.
+- **`forge pod start`, `stop` and `reload` beside a cosmux without an adoption** end with 1 before they touch a session. Up to v1.10.0 they acted first and failed then.
+- **MCP clients:** the answer of `forge_claim_task` ends with the text of the task. `forge_get_tasks` says in `spec_text` where to read it.
+- **Rust library:** `Task` has the new public field `spec_text`. Code that builds a `Task` by hand has to name it.
+
+**Fixed:**
+- **A pane that dies comes back in every window of a pod, with its own command.** Up to v1.10.0 only one window was looked after. And with the default setting of tmux every pane but the first came back with the command, and in the folder, of the pane before it. If forge is not sure which pane it is, it starts nothing and writes the reason into `/tmp/forge-pod-<name>.log`.
+- **`forge pod adopt` and `unadopt` see every window.** They saw only the one in front, and said that all was done. A hook of your own beside that of cosmux stays; v1.10.0 lost it.
+- **`forge pod unadopt` works after a tmux session has ended,** and after a restart of the computer. Up to v1.10.0 it stopped with an error. An adoption that v1.10.0 left half undone can be finished now.
+- **`forge pod` works on a computer without cosmux,** with no adoption. The first `forge pod start` ended with an error, although the pod ran. If you have such a pod: `forge pod start` puts it on the list and starts nothing in it again.
+- **Two programs no longer write the list of pods.** When cosmux is installed again after an adoption, forge changes nothing and says how to go on. If you adopted with v1.9.1 or older and had a cosmux of your own, you can meet this message at the next start or stop.
+- **An agent in `forge dashboard --pty` keeps its files until it has really stopped.** They were free as soon as it said that it was done, and the next task on the same file could start beside it. In a terminal of 40 lines or fewer a task can take up to 15 seconds longer for that.
+- **`forge pod reload` with the path of the file** restarts the pod. It failed before.
+
+**Good to know:**
+- A `## ` inside a code block is no heading any more. A task that came from one stays, and forge names it.
+- A SPEC.md without headings stays one task. Text beyond its first 500 characters now goes along too, and is taken from SPEC.md at every plan.
+- If you removed cosmux and its list of pods is still there, run `forge pod adopt` once.
+- With tmux 3.2a, which comes with Ubuntu 22.04, a pane that died can stay dead until the next one ends. That is tmux; newer versions do not do it.
+
+**Update every forge that works in the same project.** An older one drops the text of a task when it writes it.
+
+**How to upgrade:** install 1.11.0, check that `forge --version` prints it, then restart your AI tool, so that it starts the new server.
+
+<!-- changelog:generated v1.11.0 -->
 ### Added
 - **plan:** a task carries what the spec says under its heading (#207)
 
@@ -905,7 +949,8 @@ Forge 1.0 is the first release where you can type `forge init && forge plan --ge
 - Animated SVG banner for README
 - 51 tests (30 unit + 9 CLI + 12 MCP integration)
 
-[Unreleased]: https://github.com/nxtg-ai/forge-orchestrator/compare/v1.10.0...HEAD
+[Unreleased]: https://github.com/nxtg-ai/forge-orchestrator/compare/v1.11.0...HEAD
+[1.11.0]: https://github.com/nxtg-ai/forge-orchestrator/compare/v1.10.0...v1.11.0
 [1.10.0]: https://github.com/nxtg-ai/forge-orchestrator/compare/v1.9.1...v1.10.0
 [1.9.1]: https://github.com/nxtg-ai/forge-orchestrator/compare/v1.9.0...v1.9.1
 [1.9.0]: https://github.com/nxtg-ai/forge-orchestrator/compare/v1.8.9...v1.9.0

@@ -57,18 +57,25 @@ Only the tools on your PATH are listed. In task files and config, `agy` keeps th
 Create a `SPEC.md` file in your project root. This is your vision document — what you want to build.
 
 ```markdown
-# My Project
+# User accounts
 
-## Vision
 A REST API for managing user accounts.
 
-## Requirements
-- User registration with email/password
-- JWT authentication
-- Profile CRUD endpoints
-- Input validation
-- Unit tests for all endpoints
+## Registration
+A user registers with email and password. Passwords are stored as hashes.
+
+Acceptance criteria:
+- An email can register only once
+- A password shorter than 10 characters is refused
+
+Files: src/register.ts
+
+## Login
+Depends on: Registration
+A user logs in and gets a JWT that is valid for one hour.
 ```
+
+Each heading that starts with `## ` becomes one task. The agent gets the text below it, and the list under "Acceptance criteria" (from v1.11.0 on also without an OpenAI account). `Depends on:` names the heading that comes first, and `Files:` the files that the task touches.
 
 **The more detailed your spec, the better the plan.**
 
@@ -99,7 +106,7 @@ This reads your SPEC.md and decomposes it into tasks with:
 - File locks (which files each task will touch; name them with a line `Files: src/a.rs, src/b.rs` under a heading in SPEC.md, or later with `forge task files T-001 src/a.rs`)
 - Acceptance criteria
 
-Run it again after you changed SPEC.md (from v1.10.0 on): it adds a task for each new heading and leaves the others. A renamed heading is a new task; the old one stays open and forge names it. The `openai` brain words its tasks differently each time, so with it forge asks first; `--add` adds them all without a question.
+Run it again after you changed SPEC.md (from v1.10.0 on): it adds a task for each new heading and leaves the others. A renamed heading is a new task; the old one stays open and forge names it. When only the text below a heading changed, forge names the task, and `forge task text T-001` takes the new text over (from v1.11.0 on). The `openai` brain words its tasks differently each time, so with it forge asks first; `--add` adds them all without a question.
 
 **What you'll see:**
 
